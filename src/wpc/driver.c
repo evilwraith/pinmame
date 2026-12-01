@@ -3641,6 +3641,10 @@ DRIVER(smancp,101)      //Spike 1:  2016    Spider-Man CP (1.01)
 DRIVERNV(procgame)      //P-ROC:    2013-   any P-ROC game (pyprocgame, SkeletonGame), from the folder the host names
 #endif
 
+#if HAS_SPIKE2
+DRIVERNV(spike2)        //Spike 2:  2017-   any SPIKE 2 title as a native process, from the folder the host names (RK3588 cabinets)
+#endif
+
 #ifdef PIN2K_SOUND_TEST
 DRIVERNV(pin2ksnd)      //                  Pinball 2000 PinMAME DCS2 sound board test harness, RFM  (see docs/pin2k_sound.md)
 DRIVERNV(pin2ksw1)      //                  Pinball 2000 PinMAME DCS2 sound board test harness, SWEP1

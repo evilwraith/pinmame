@@ -975,3 +975,14 @@ endif()
 if(TARGET pinmame_static)
    pinmame_enable_procgame(pinmame_static)
 endif()
+
+# --- Stern SPIKE 2 subsystem (src/spike2)
+# On by default for Linux on aarch64, where a SPIKE 2 game can run as a native process beside the
+# host; -DPINMAME_SPIKE2=OFF leaves neither the set nor its CPU registered - see cmake/spike2.cmake
+include(${CMAKE_SOURCE_DIR}/cmake/spike2.cmake)
+if(TARGET pinmame_shared)
+   pinmame_enable_spike2(pinmame_shared)
+endif()
+if(TARGET pinmame_static)
+   pinmame_enable_spike2(pinmame_static)
+endif()

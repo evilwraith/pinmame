@@ -1,0 +1,1125 @@
+// license:BSD-3-Clause
+
+/* PinMAME spike2 subsystem - the game process and its two shared blocks (spike2_public.h).
+
+   This is the SPIKE 2 controller the ALP4K fork of Visual Pinball carried as a class of its own
+   (standalone/inc/pad/PADController.h, itself PAD's vpx/padcontroller.py reduced to the exchange a
+   table needs), moved here so that every host of libpinmame drives a SPIKE 2 game through the
+   ordinary controller calls. The block layouts are PAD's padsw.h and padled.h (versions 5 to 9). */
+
+#include "spike2_public.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+
+namespace {
+
+using std::string;
+
+// ---- block layouts (PAD's padsw.h / padled.h) ---------------------------------------------------
+constexpr int kSwBytes = 4096, kLedBytes = 16384, kMaxId = 256, kNodes = 16, kLedIdx = 96, kCoils = 16;
+constexpr int kSwGen = 4, kSwScrGen = 276, kSwScrHeld = 280, kSwMrg = 540, kSwScrSrc = 800;
+constexpr int kLedVal = 20, kLedCoil = 1556;
+constexpr int kDriveTps = 4780, kDriveUntil = 4784, kDrivePulseT = 5808, kDriveHoldT = 6320;
+constexpr int kRulePwr = 15556, kRuleIn = 15812;
+constexpr int kStepCfg = 16072, kStepPos = 16088, kSteppers = 4; // version 8: a board's steppers, steps from home
+constexpr int kMagMode = 16344;                                 // version 9: the Mag Sensor board's mode
+constexpr int kMinPulseMs = 40;   // a coil pulse shorter than a frame still shows
+constexpr int kSettleMs = 2500;   // the table's balls roll into its trough before the game is handed its switches
+constexpr unsigned kLedMagic = 0x44454C50u; // 'PLED'
+constexpr unsigned kAudioRing = 1u << 16;   // stereo frames
+
+int64_t NowMs()
+{
+   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+unsigned U32(const uint8_t* p, int off) { unsigned v; memcpy(&v, p + off, 4); return v; }
+unsigned U16(const uint8_t* p, int off) { unsigned short v; memcpy(&v, p + off, 2); return v; }
+
+void (*s_logInfo)(const char*) = nullptr;
+void (*s_logError)(const char*) = nullptr;
+
+void Log(bool error, const char* format, ...) __attribute__((format(printf, 2, 3)));
+void Log(bool error, const char* format, ...)
+{
+   char text[1024];
+   va_list arg;
+   va_start(arg, format);
+   vsnprintf(text, sizeof(text), format, arg);
+   va_end(arg);
+   void (*const sink)(const char*) = error ? s_logError : s_logInfo;
+   if (sink)
+      sink(text);
+   else
+      fprintf(stderr, "%s\n", text);
+}
+#define LOGI(...) Log(false, "[spike2] " __VA_ARGS__)
+#define LOGE(...) Log(true, "[spike2] " __VA_ARGS__)
+
+struct LampGroup {
+   std::vector<std::pair<int, int>> leds;
+   string order;
+   bool rgb = false;
+};
+struct Fake { // a motor the table has no object for: its coil, its two end stops, its travel time
+   int node = 0, idx = 0, openId = 0, closedId = 0, travelMs = 400;
+   bool open = false;
+   int64_t movingUntil = 0;
+};
+struct Mech {
+   int node = -1, motor = 0; // node -1: the Mag Sensor board's mode
+};
+// The helper process (s2game.py) of one run
+struct Helper {
+   pid_t pid = 0;
+   string title, dir, stage, lcd;
+   int64_t startMs = 0;
+   time_t startWall = 0;
+};
+struct Setup {
+   string dir, map, stage, lcd, wl, rt, gpu;
+};
+
+struct Bridge {
+   std::mutex mx; // the host's script thread, the machine's thread (start, stop) and a host's loading screen
+
+   bool selected = false;
+   Setup setup;
+
+   // the map
+   string mapName;                       // what the table calls the game
+   string title;                         // the Stern title it runs
+   std::set<string> muted;               // lower-case names of the table's sounds that stay silent
+   std::map<int, int> solNumbers;        // map number -> coil key (node * 16 + index)
+   std::vector<int> coilNumbers[kNodes * kCoils];
+   std::map<int, LampGroup> lampGroups;  // lamp number -> its LEDs
+   std::map<string, int> cabinet;
+   std::map<int, int> switchRewrite;
+   std::map<int, int> swIds;             // node * 64 + input bit -> switch id
+   std::vector<Fake> fakes;
+   std::map<int, Mech> mechs;            // GetMech number -> what it reads
+   int gameOnNumber = 0;
+   std::vector<int> gameOnCoils;
+   int solMax = 68;
+
+   // the run
+   Helper pre;                           // started ahead, not adopted by a machine yet
+   bool started = false;                 // between spike2_start() and spike2_stop()
+   pid_t helperPid = 0;
+   string stage;
+   int64_t startMs = 0, nextAttachMs = 0, lastPollMs = -1;
+   time_t startWall = 0;
+   bool published = false;
+   int64_t playStartMs = 0;              // when the table began to play
+   uint8_t* sw = nullptr;
+   uint8_t* led = nullptr;
+   uint8_t held[kMaxId] = {};
+   bool heldKnown[kMaxId] = {};
+
+   std::map<int, int> lampState, solState;
+   std::set<int> lampPending, solPending, solUnreadOn;
+   std::map<int, std::vector<int>> ruleCoils; // switch id -> the coils its rule fires
+   bool coilSeenValid[kNodes * kCoils] = {};
+   int coilSeenCount[kNodes * kCoils] = {};
+   unsigned coilSeenUntil[kNodes * kCoils] = {};
+   int64_t coilOffAt[kNodes * kCoils] = {};
+   int solLogBudget = 400, swLogBudget = 2000, fakeLogBudget = 40;
+   int magModeSeen = 0;
+   bool firstPollLogged = false;
+
+   // sound: the reader thread fills the ring, the machine's stream empties it
+   std::thread audioThread;
+   std::atomic<bool> audioStop { false };
+   std::mutex audioMx;
+   std::vector<short> ring = std::vector<short>(2 * kAudioRing);
+   unsigned ringHead = 0, ringCount = 0; // frames
+   std::atomic<unsigned> audioRate { 0 }, audioChannels { 0 };
+   uint64_t audioDropped = 0;
+} g;
+
+// ---- the title's map ----------------------------------------------------------------------------
+
+// The Stern title a map file is for: its "game" line, or the file's own name.
+string MapGame(const string& path, const string& name)
+{
+   std::ifstream f(path);
+   string line;
+   while (std::getline(f, line)) {
+      std::istringstream in(line);
+      string word, game;
+      if ((in >> word) && word == "game" && (in >> game))
+         return game;
+   }
+   return name;
+}
+
+// The one title a directory holds: a <map>.padmap whose title has its tree beside it. "" for none or several.
+string OnlyMap(const string& dir, int* count)
+{
+   string found;
+   int titles = 0;
+   if (DIR* const d = opendir(dir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const string name = e->d_name;
+         if (name.size() <= 7 || name.compare(name.size() - 7, 7, ".padmap") != 0)
+            continue;
+         const string map = name.substr(0, name.size() - 7);
+         struct stat st;
+         if (stat((dir + '/' + MapGame(dir + '/' + name, map)).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            found = map;
+            titles++;
+         }
+      }
+      closedir(d);
+   }
+   if (count)
+      *count = titles;
+   return titles == 1 ? found : string();
+}
+
+void LoadMap(const string& name)
+{
+   g.mapName = name;
+   g.title = name;
+   g.solNumbers.clear();
+   g.lampGroups.clear();
+   g.cabinet.clear();
+   g.switchRewrite.clear();
+   g.swIds.clear();
+   g.gameOnNumber = 0;
+   g.gameOnCoils.clear();
+   g.solMax = 68;
+   g.muted.clear();
+   g.fakes.clear();
+   g.mechs.clear();
+   const string path = g.setup.dir + '/' + name + ".padmap";
+   std::ifstream f(path);
+   if (!f.good())
+      LOGE("no map at %s: only the 1000+ numbers will work", path.c_str());
+   string line;
+   while (std::getline(f, line)) {
+      std::istringstream in(line);
+      string word;
+      if (!(in >> word) || word[0] == '#')
+         continue;
+      if (word == "solmax")
+         in >> g.solMax;
+      else if (word == "game") {
+         string game;
+         if (in >> game)
+            g.title = game;
+      }
+      else if (word == "mech") {
+         // mech <n> stepper <node> <motor> | mech <n> magmode
+         Mech m;
+         int n;
+         string kind;
+         if (in >> n >> kind) {
+            if (kind == "magmode")
+               g.mechs[n] = m;
+            else if (kind == "stepper" && (in >> m.node >> m.motor) && m.node >= 0 && m.node < kNodes && m.motor >= 0 && m.motor < kSteppers)
+               g.mechs[n] = m;
+         }
+      }
+      else if (word == "sol") {
+         int n, node, idx;
+         if (in >> n >> node >> idx)
+            g.solNumbers[n] = node * kCoils + idx;
+      }
+      else if (word == "gameon") {
+         int node, idx;
+         in >> g.gameOnNumber;
+         while (in >> node >> idx)
+            g.gameOnCoils.push_back(node * kCoils + idx);
+      }
+      else if (word == "lamp") {
+         LampGroup grp;
+         int n, node, idx;
+         if (!(in >> n >> grp.order))
+            continue;
+         while (in >> node >> idx)
+            grp.leds.emplace_back(node, idx);
+         grp.rgb = (grp.order != "-" && grp.leds.size() == 3);
+         g.lampGroups[n] = grp;
+      }
+      else if (word == "cab") {
+         string what;
+         int n;
+         if (in >> what >> n)
+            g.cabinet[what] = n;
+      }
+      else if (word == "swrw") {
+         int from, to;
+         if (in >> from >> to)
+            g.switchRewrite[from] = to;
+      }
+      else if (word == "mute") {
+         // the rest of the line is a sound's name (names have spaces)
+         string sound;
+         std::getline(in >> std::ws, sound);
+         while (!sound.empty() && (sound.back() == '\r' || sound.back() == ' '))
+            sound.pop_back();
+         for (char& ch : sound)
+            ch = (char)tolower((unsigned char)ch);
+         if (!sound.empty())
+            g.muted.insert(sound);
+      }
+      else if (word == "swid") {
+         int node, bit, id;
+         if (in >> node >> bit >> id)
+            g.swIds[node * 64 + bit] = id;
+      }
+      else if (word == "fake") {
+         // fake <coil node> <coil index> <open switch id> <closed switch id> <travel ms>
+         Fake fk;
+         if (in >> fk.node >> fk.idx >> fk.openId >> fk.closedId >> fk.travelMs && fk.openId > 0 && fk.openId < kMaxId && fk.closedId > 0 && fk.closedId < kMaxId)
+            g.fakes.push_back(fk);
+      }
+   }
+   // every number a coil is reported under: its 1000+ number first, then the map's
+   for (int key = 0; key < kNodes * kCoils; key++) {
+      g.coilNumbers[key].clear();
+      g.coilNumbers[key].push_back(1000 + key);
+   }
+   for (const auto& [n, key] : g.solNumbers)
+      if (key >= 0 && key < kNodes * kCoils)
+         g.coilNumbers[key].push_back(n);
+   LOGI("game %s%s%s: map %s (%s), %d solenoids, %d lamp groups, %d switch ids, sol_max %d, %d sounds muted, %d mechs", name.c_str(),
+      g.title != name ? " on " : "", g.title != name ? g.title.c_str() : "", !g.solNumbers.empty() ? "loaded" : "missing", path.c_str(),
+      (int)g.solNumbers.size(), (int)g.lampGroups.size(), (int)g.swIds.size(), g.solMax, (int)g.muted.size(), (int)g.mechs.size());
+}
+
+// ---- the game process ---------------------------------------------------------------------------
+
+Helper Spawn(const string& title, const string& dir, const string& stage)
+{
+   const string script = dir + "/s2game.py";
+   // Everything the child touches is prepared before the fork: the host has many threads, and between
+   // fork and exec only async-signal-safe calls are allowed.
+   // "nopcm": the helper leaves the game's PCM pipe alone, AudioThread() below is its reader
+   const char* const argv[] = { "python3", script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
+   // The machine's LCD: PAD's GL host draws it as a client of the compositor the host runs under. The
+   // helper starts it and needs to know where: the panel, the compositor's socket and the only GPU
+   // userspace a process may load on these cabinets. They travel under S2_ names because the helper
+   // itself (python3) must not run on that userspace.
+   const bool lcd = !g.setup.lcd.empty() && !g.setup.wl.empty() && !g.setup.rt.empty();
+   const string envLcd = "S2_LCD_OUTPUT=" + (lcd ? g.setup.lcd : string());
+   const string envWl = "S2_WAYLAND_DISPLAY=" + g.setup.wl;
+   const string envRt = "S2_XDG_RUNTIME_DIR=" + g.setup.rt;
+   const string envGpu = "S2_CART_DIR=" + g.setup.gpu;
+   const char* const envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/tmp", envLcd.c_str(), envWl.c_str(), envRt.c_str(), envGpu.c_str(), nullptr };
+   const pid_t pid = fork();
+   if (pid == 0) {
+      setsid();
+      prctl(PR_SET_PDEATHSIG, SIGTERM); // the helper goes with the thread that started it
+      syscall(SYS_close_range, 3u, ~0u, 0u);
+      execve("/usr/bin/python3", const_cast<char* const*>(argv), const_cast<char* const*>(envp));
+      _exit(127);
+   }
+   Helper h;
+   h.pid = pid > 0 ? pid : 0;
+   h.title = title;
+   h.dir = dir;
+   h.stage = stage;
+   h.lcd = lcd ? g.setup.lcd : "no panel";
+   h.startMs = NowMs();
+   h.startWall = time(nullptr);
+   if (pid > 0)
+      LOGI("started %s %s (pid %d), stage %s, LCD on %s", script.c_str(), title.c_str(), (int)pid, stage.c_str(), h.lcd.c_str());
+   else
+      LOGE("could not start %s: fork failed (%s)", script.c_str(), strerror(errno));
+   return h;
+}
+
+void Reap(pid_t pid)
+{
+   kill(pid, SIGTERM); // the helper stops the game, saves its /data and goes
+   std::thread([pid]() { waitpid(pid, nullptr, 0); }).detach();
+}
+
+void StopPrestarted(const char* why)
+{
+   if (g.pre.pid <= 0)
+      return;
+   LOGI("stopping the game started ahead (pid %d): %s", (int)g.pre.pid, why);
+   Reap(g.pre.pid);
+   g.pre = Helper();
+}
+
+string StageDir() { return g.setup.stage.empty() ? string("/tmp/s2stage") : g.setup.stage; }
+
+// ---- the two blocks -----------------------------------------------------------------------------
+
+uint8_t* MapFile(const string& path, int bytes)
+{
+   const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return nullptr;
+   struct stat st;
+   void* p = MAP_FAILED;
+   if (fstat(fd, &st) == 0 && st.st_size >= bytes)
+      p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   close(fd);
+   return p == MAP_FAILED ? nullptr : (uint8_t*)p;
+}
+
+bool Attach()
+{
+   if (g.sw && g.led)
+      return true;
+   if (g.helperPid <= 0)
+      return false;
+   const int64_t now = NowMs();
+   if (now < g.nextAttachMs)
+      return false;
+   g.nextAttachMs = now + 250;
+   if (!g.led) {
+      uint8_t* const led = MapFile(g.stage + "/dump/padled", kLedBytes);
+      if (!led)
+         return false;
+      if (U32(led, 0) != kLedMagic) { // the shim writes the magic when it maps the block
+         munmap(led, kLedBytes);
+         return false;
+      }
+      g.led = led;
+   }
+   if (!g.sw) {
+      g.sw = MapFile(g.stage + "/dump/padsw", kSwBytes);
+      if (!g.sw)
+         return false;
+   }
+   LOGI("attached to the game %.1f s after its start: padled version %u", (double)(now - g.startMs) / 1000.0, U32(g.led, 4));
+   return true;
+}
+
+void Detach()
+{
+   g.published = false;
+   if (g.sw)
+      munmap(g.sw, kSwBytes);
+   if (g.led)
+      munmap(g.led, kLedBytes);
+   g.sw = nullptr;
+   g.led = nullptr;
+   // the next game counts its coil fires from zero again
+   memset(g.coilSeenValid, 0, sizeof(g.coilSeenValid));
+   g.firstPollLogged = false;
+   g.playStartMs = 0;
+   g.lastPollMs = -1;
+}
+
+void WriteSwitch(int sid)
+{
+   g.sw[kSwScrHeld + sid] = g.held[sid];
+   const unsigned gen = U32(g.sw, kSwScrGen) + 1;
+   memcpy(g.sw + kSwScrGen, &gen, 4);
+}
+
+// The hand-over. Until a host has spoken (gen != 0) the shim itself holds the machine at rest: coin door
+// shut and every trough switch made, whatever the table's trough stack says, so a served ball would never
+// leave the trough as far as the game can tell. This is the host: it owns the door (nothing on a table
+// closes it) and hands over the trough as the table has it. Not before the table has played for kSettleMs:
+// its balls roll into the trough during the first second, and a game that has been alive since the
+// loading screen would watch its trough fill switch by switch.
+void Publish()
+{
+   g.published = true;
+   g.sw[kSwScrSrc] = 'v'; // padsw.h's writer tag for Visual Pinball
+   const auto door = g.cabinet.find("coin_door_interlock");
+   if (door != g.cabinet.end() && door->second > 1000 && door->second - 1000 < kMaxId && !g.heldKnown[door->second - 1000]) {
+      g.held[door->second - 1000] = 1;
+      g.heldKnown[door->second - 1000] = true;
+   }
+   for (Fake& f : g.fakes) { // a motor starts on its closed end stop, as the game left it
+      f.open = false;
+      f.movingUntil = 0;
+      g.held[f.closedId] = 1;
+      g.held[f.openId] = 0;
+      g.heldKnown[f.closedId] = g.heldKnown[f.openId] = true;
+   }
+   int handed = 0;
+   for (int sid = 1; sid < kMaxId; sid++)
+      if (g.heldKnown[sid] && g.held[sid]) {
+         WriteSwitch(sid);
+         handed++;
+      }
+   const unsigned one = 1;
+   memcpy(g.sw + kSwGen, &one, 4);
+   LOGI("switches handed to the game %.1f s after its start: %d held", (double)(NowMs() - g.startMs) / 1000.0, handed);
+}
+
+// ---- switches -----------------------------------------------------------------------------------
+
+int SwitchId(int n)
+{
+   if (n >= 9008 && n <= 9011) { // the coin door's service buttons: node 0, bits 8-11 on every SPIKE 2 machine
+      static const char* const names[] = { "service_select", "service_plus", "service_minus", "service_back" };
+      const auto own = g.cabinet.find(names[n - 9008]);
+      if (own != g.cabinet.end())
+         return own->second - 1000;
+      const auto it = g.swIds.find(0 * 64 + (n - 9000));
+      return it != g.swIds.end() ? it->second : 0;
+   }
+   if (n >= 1000)
+      return n - 1000;
+   const auto it = g.switchRewrite.find(n);
+   return it != g.switchRewrite.end() ? it->second : 0;
+}
+
+bool Made(int sid)
+{
+   if (sid <= 0 || sid >= kMaxId)
+      return false;
+   return g.heldKnown[sid] ? g.held[sid] != 0 : (g.sw && g.sw[kSwMrg + sid] != 0);
+}
+
+// ---- lamps and coils ----------------------------------------------------------------------------
+
+void LampSet(int n, int on)
+{
+   auto it = g.lampState.find(n);
+   if (it == g.lampState.end()) {
+      g.lampState[n] = on;
+      if (on)
+         g.lampPending.insert(n);
+   }
+   else if (it->second != on) {
+      it->second = on;
+      g.lampPending.insert(n);
+   }
+}
+
+void SolSet(int n, int on)
+{
+   int& state = g.solState[n];
+   if (state == on)
+      return;
+   state = on;
+   g.solPending.insert(n);
+   if (on)
+      g.solUnreadOn.insert(n);
+   if (n <= g.solMax && g.solLogBudget > 0) {
+      g.solLogBudget--;
+      LOGI("sol %d -> %d", n, on);
+   }
+}
+
+void CoilSet(int key, int on)
+{
+   for (const int n : g.coilNumbers[key])
+      SolSet(n, on);
+}
+
+void FakeSwitch(int sid, int level)
+{
+   g.held[sid] = (unsigned char)level;
+   g.heldKnown[sid] = true;
+   if (g.fakeLogBudget > 0) {
+      g.fakeLogBudget--;
+      LOGI("motor end stop: switch id %d -> %d", sid, level);
+   }
+   if (g.sw && g.published)
+      WriteSwitch(sid);
+}
+
+// A lit RGB insert's lamp value: its colour as VBScript's RGB() makes it, brightest channel at 255, never
+// 0 or 1, which a table reads as off / on.
+int RgbValue(int r, int gr, int b)
+{
+   const int top = std::max({ r, gr, b, 1 });
+   r = std::min(255, r * 255 / top);
+   gr = std::min(255, gr * 255 / top);
+   b = std::min(255, b * 255 / top);
+   return std::max(r | (gr << 8) | (b << 16), 2);
+}
+
+void Poll()
+{
+   if (!Attach())
+      return;
+   const int64_t now = NowMs();
+   if (!g.published) {
+      if (g.playStartMs == 0)
+         g.playStartMs = now;
+      if (now - g.playStartMs >= kSettleMs)
+         Publish();
+   }
+   if (now == g.lastPollMs)
+      return;
+   g.lastPollMs = now;
+   const uint8_t* const led = g.led;
+   const unsigned ver = U32(led, 4);
+
+   // lamps: the map's groups (several LEDs = one insert, three = its R, G, B), then every LED by its own number
+   for (const auto& [n, grp] : g.lampGroups) {
+      int lv[3] = { 0, 0, 0 }, top = 0;
+      for (size_t i = 0; i < grp.leds.size(); i++) {
+         const int node = grp.leds[i].first, idx = grp.leds[i].second;
+         const int v = (node >= 0 && node < kNodes && idx >= 0 && idx < kLedIdx) ? led[kLedVal + node * kLedIdx + idx] : 0;
+         if (i < 3)
+            lv[i] = v;
+         top = std::max(top, v);
+      }
+      if (top < 1)
+         LampSet(n, 0);
+      else if (grp.rgb) {
+         // the LEDs are listed in grp.order ("RGB" when the map's rgb is plain true)
+         int rgb[3] = { lv[0], lv[1], lv[2] };
+         if (grp.order.size() == 3 && grp.order != "RGB")
+            for (int c = 0; c < 3; c++) {
+               const size_t at = grp.order.find("RGB"[c]);
+               rgb[c] = (at != string::npos) ? lv[at] : 0;
+            }
+         LampSet(n, RgbValue(rgb[0], rgb[1], rgb[2]));
+      }
+      else
+         LampSet(n, 1);
+   }
+   for (int node = 0; node < kNodes; node++)
+      for (int idx = 0; idx < kLedIdx; idx++) {
+         const int n = 1000 + node * 100 + idx;
+         if (!g.lampGroups.empty() && g.lampGroups.count(n))
+            continue;
+         LampSet(n, led[kLedVal + node * kLedIdx + idx] >= 1 ? 1 : 0);
+      }
+
+   // coils
+   const unsigned tps = (ver >= 5) ? U32(led, kDriveTps) : 0;
+   std::map<int, std::vector<int>> ruleCoils;
+   for (int key = 0; key < kNodes * kCoils; key++) {
+      const int count = led[kLedCoil + key];
+      const unsigned until = (ver >= 5) ? U32(led, kDriveUntil + 4 * key) : 0;
+      int on = g.solState.count(1000 + key) ? g.solState[1000 + key] : 0;
+      if (!g.coilSeenValid[key]) {
+         g.coilSeenValid[key] = true;
+         g.coilSeenCount[key] = count;
+         g.coilSeenUntil[key] = until;
+         continue;
+      }
+      // A drive command with a power and no time is the game configuring the coil, not firing it: at
+      // about 38 s into its boot the machine sends one per coil (810b40 <idx> 2a 00 00 00 00 00 ...). The
+      // shim keeps those out of its fire counter but they move drive_until, and read as fires they pulsed
+      // every coil the moment a host attached: the trough served a ball into an attract-mode playfield.
+      const unsigned ticks = U16(led, kDrivePulseT + 2 * key) + U16(led, kDriveHoldT + 2 * key);
+      if (count != g.coilSeenCount[key] || (until && until != g.coilSeenUntil[key] && ticks > 0)) {
+         // a fire landed: on for the command's pulse + hold
+         int length = 0;
+         if (tps)
+            length = (int)(U16(led, kDrivePulseT + 2 * key) * 1000u / tps + U16(led, kDriveHoldT + 2 * key) * 1000u / tps);
+         g.coilOffAt[key] = now + std::max(length, kMinPulseMs);
+         on = 1;
+      }
+      else if (until == 0 && g.coilSeenUntil[key] != 0)
+         on = 0; // an OFF landed
+      else if (on && now >= g.coilOffAt[key])
+         on = 0;
+      g.coilSeenCount[key] = count;
+      g.coilSeenUntil[key] = until;
+      // A board-fired coil (padled v7): the game installed a rule naming the input that fires it and the
+      // board does the rest - flippers, slingshots, pop bumpers. The coil is on exactly while that switch
+      // is made and the rule is live; the switch is one this bridge wrote.
+      if (ver >= 7) {
+         const int power = led[kRulePwr + key], raw = led[kRuleIn + key];
+         if (power && (raw & 0x40)) {
+            const auto it = g.swIds.find((key / kCoils) * 64 + (raw & 0x3F));
+            if (it != g.swIds.end() && it->second > 0) {
+               ruleCoils[it->second].push_back(key);
+               if (Made(it->second))
+                  on = 1;
+               else if (g.coilOffAt[key] <= now)
+                  on = 0;
+            }
+         }
+      }
+      CoilSet(key, on);
+   }
+   g.ruleCoils.swap(ruleCoils);
+   // A motor the table has no object for (the map's "fake"): when its coil fires, the end stop it leaves
+   // opens at once and the other closes travel ms later.
+   if (g.published)
+      for (Fake& f : g.fakes) {
+         const auto it = g.solState.find(1000 + f.node * kCoils + f.idx);
+         const bool on = it != g.solState.end() && it->second != 0;
+         if (on && !f.movingUntil) {
+            f.movingUntil = now + f.travelMs;
+            FakeSwitch(f.open ? f.openId : f.closedId, 0);
+         }
+         if (f.movingUntil && now >= f.movingUntil) {
+            f.movingUntil = 0;
+            f.open = !f.open;
+            FakeSwitch(f.open ? f.openId : f.closedId, 1);
+         }
+      }
+   if (g.gameOnNumber > 0) { // "flippers armed": any of the map's game-on coils has a live rule
+      int armed = 0;
+      for (const int key : g.gameOnCoils)
+         if (key >= 0 && key < kNodes * kCoils && (ver < 7 || led[kRulePwr + key]))
+            armed = 1;
+      SolSet(g.gameOnNumber, armed);
+   }
+   if (!g.firstPollLogged) {
+      g.firstPollLogged = true;
+      int lit = 0;
+      for (const auto& kv : g.lampState)
+         lit += kv.second ? 1 : 0;
+      LOGI("first poll: %d lamps lit, %d rule coils", lit, (int)g.ruleCoils.size());
+   }
+}
+
+// Everything pending, up to max entries. For solenoids: only numbers the table's core script can index
+// (maxNumber), and a pulse that came and went between two reads is reported on now and off at the next.
+int Changed(std::set<int>& pending, std::map<int, int>& state, int maxNumber, std::set<int>* unreadOn, int* numbers, int* states, int max)
+{
+   std::set<int> again;
+   int count = 0;
+   for (const int n : pending) {
+      if (n > maxNumber)
+         continue;
+      if (count >= max) { // no room: it stays pending, as it is
+         again.insert(n);
+         continue;
+      }
+      int on = state[n];
+      if (unreadOn && !on && unreadOn->count(n)) {
+         on = 1;
+         again.insert(n);
+      }
+      numbers[count] = n;
+      states[count] = on;
+      count++;
+   }
+   pending.swap(again);
+   if (unreadOn)
+      unreadOn->clear();
+   return count;
+}
+
+// ---- the machine's sound ------------------------------------------------------------------------
+// The game's ALSA is PAD's stub: it writes what the sound board would play (s16le, the rate and channel
+// count in dump/audio.fmt) to dump/audio.fifo, without blocking, dropping what a reader does not take.
+// This thread is that reader; the machine's sound stream takes the frames from the ring.
+void AudioThread(string stage, time_t startWall, int64_t startMs)
+{
+   const string fifo = stage + "/dump/audio.fifo", fmt = stage + "/dump/audio.fmt";
+   const time_t since = startWall - 2; // the helper may have been started well before this thread
+   int fd = -1;
+   // the helper wipes dump/ and makes the pipe anew for every run: wait for this run's
+   while (!g.audioStop.load() && fd < 0) {
+      struct stat st;
+      if (stat(fifo.c_str(), &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ctime >= since)
+         fd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      if (fd < 0)
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+   }
+   std::vector<uint8_t> buf(32768);
+   // The helper keeps the pipe open so the game's stub can open it whenever it likes; what the stub wrote
+   // before this reader came (a pipe's worth at most) is stale.
+   if (fd >= 0) {
+      size_t stale = 0;
+      for (ssize_t n; (n = read(fd, buf.data(), buf.size())) > 0;)
+         stale += (size_t)n;
+      if (stale > 0)
+         LOGI("audio: dropped %zu bytes written before the reader", stale);
+   }
+   size_t held = 0; // bytes of an unfinished frame kept from the last read
+   unsigned frameBytes = 4, channels = 0;
+   uint64_t total = 0;
+   int64_t nextLog = NowMs() + 30000;
+   while (!g.audioStop.load()) {
+      struct pollfd pfd = { fd, POLLIN, 0 };
+      if (poll(&pfd, 1, 50) <= 0)
+         continue;
+      const ssize_t n = read(fd, buf.data() + held, buf.size() - held);
+      if (n <= 0) {
+         if (n == 0) // no writer (yet, or the game went): poll() would return at once
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+         continue;
+      }
+      if (!channels) {
+         unsigned rate = 44100;
+         channels = 2;
+         if (FILE* const f = fopen(fmt.c_str(), "r")) {
+            if (fscanf(f, "%u %u", &rate, &channels) != 2 || rate < 8000 || rate > 192000 || channels < 1 || channels > 2)
+               rate = 44100, channels = 2;
+            fclose(f);
+         }
+         frameBytes = channels * 2;
+         g.audioRate.store(rate);
+         g.audioChannels.store(channels);
+         LOGI("audio: the game plays %.1f s after its start: %u Hz, %u channel(s)", (double)(NowMs() - startMs) / 1000.0, rate, channels);
+      }
+      const size_t have = held + (size_t)n, whole = have - have % frameBytes;
+      {
+         const std::lock_guard<std::mutex> lock(g.audioMx);
+         const short* const src = (const short*)buf.data();
+         const unsigned frames = (unsigned)(whole / frameBytes);
+         for (unsigned i = 0; i < frames; i++) {
+            if (g.ringCount == kAudioRing) { // the stream is not taking them: the oldest goes
+               g.ringHead = (g.ringHead + 1) % kAudioRing;
+               g.ringCount--;
+               g.audioDropped++;
+            }
+            const unsigned at = (g.ringHead + g.ringCount) % kAudioRing;
+            g.ring[2 * at] = src[channels * i];
+            g.ring[2 * at + 1] = src[channels * i + channels - 1];
+            g.ringCount++;
+         }
+      }
+      total += whole;
+      held = have - whole;
+      if (held)
+         memmove(buf.data(), buf.data() + whole, held);
+      if (NowMs() >= nextLog) {
+         nextLog += 30000;
+         LOGI("audio: %llu bytes so far", (unsigned long long)total);
+      }
+   }
+   if (fd >= 0)
+      close(fd);
+}
+
+void StopAudio()
+{
+   if (g.audioThread.joinable()) {
+      g.audioStop.store(true);
+      g.audioThread.join();
+   }
+   g.audioRate.store(0);
+   g.audioChannels.store(0);
+   const std::lock_guard<std::mutex> lock(g.audioMx);
+   g.ringHead = g.ringCount = 0;
+}
+
+} // namespace
+
+// ---- spike2_public.h ----------------------------------------------------------------------------
+
+extern "C" {
+
+void spike2_set_log(void (*info)(const char* text), void (*error)(const char* text))
+{
+   s_logInfo = info;
+   s_logError = error;
+}
+
+int spike2_set_game(const spike2_setup* setup)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (g.started)
+      return 0;
+   const auto str = [](const char* s) { return string(s ? s : ""); };
+   if (!setup) {
+      StopPrestarted("no game is named any more");
+      g.selected = false;
+      g.setup = Setup();
+      return 1;
+   }
+   g.setup.dir = str(setup->dir);
+   g.setup.map = str(setup->map);
+   g.setup.stage = str(setup->stage);
+   g.setup.lcd = str(setup->lcd_output);
+   g.setup.wl = str(setup->wayland_display);
+   g.setup.rt = str(setup->xdg_runtime_dir);
+   g.setup.gpu = str(setup->gpu_dir);
+   g.selected = !g.setup.dir.empty();
+   return 1;
+}
+
+int spike2_selected(void) { return g.selected ? 1 : 0; }
+
+int spike2_prestart(void)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (g.started || g.pre.pid > 0)
+      return 1;
+   if (!g.selected)
+      return 0;
+   const string& dir = g.setup.dir;
+   if (access((dir + "/s2game.py").c_str(), R_OK) != 0)
+      return 0;
+   string map = g.setup.map;
+   if (map.empty()) {
+      int titles = 0;
+      map = OnlyMap(dir, &titles);
+      if (map.empty()) {
+         LOGI("%s holds %d titles: the game starts when the table names one", dir.c_str(), titles);
+         return 0;
+      }
+   }
+   const string title = MapGame(dir + '/' + map + ".padmap", map);
+   g.pre = Spawn(title, dir, StageDir());
+   if (g.pre.pid <= 0)
+      return 0;
+   LOGI("game %s started ahead of the machine", title.c_str());
+   return 1;
+}
+
+void spike2_cancel_prestart(const char* why)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   StopPrestarted(why ? why : "cancelled");
+}
+
+int spike2_start(char* error, unsigned error_size)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (error && error_size)
+      error[0] = 0;
+   if (g.started)
+      return 1;
+   if (!g.selected) {
+      if (error)
+         snprintf(error, error_size, "no game is named (PinmameSetSpike2Game)");
+      return 0;
+   }
+   const string& dir = g.setup.dir;
+   string map = g.setup.map;
+   if (map.empty()) {
+      int titles = 0;
+      map = OnlyMap(dir, &titles);
+      if (map.empty()) {
+         if (error)
+            snprintf(error, error_size, "%s holds %d titles and no map is named", dir.c_str(), titles);
+         return 0;
+      }
+   }
+   LoadMap(map);
+   struct stat st;
+   if (stat((dir + '/' + g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+      if (error)
+         snprintf(error, error_size, "the title %s is not in %s", g.title.c_str(), dir.c_str());
+      return 0;
+   }
+   if (access((dir + "/s2game.py").c_str(), R_OK) != 0) {
+      if (error)
+         snprintf(error, error_size, "no s2game.py in %s", dir.c_str());
+      return 0;
+   }
+   g.stage = StageDir();
+   if (g.pre.pid > 0 && (g.pre.title != g.title || g.pre.dir != dir || g.pre.stage != g.stage))
+      StopPrestarted("the table runs another title");
+   Helper h;
+   if (g.pre.pid > 0) {
+      h = g.pre;
+      g.pre = Helper();
+      LOGI("the game was started ahead of the machine, %.1f s ago", (double)(NowMs() - h.startMs) / 1000.0);
+   }
+   else
+      h = Spawn(g.title, dir, g.stage);
+   if (h.pid <= 0) {
+      if (error)
+         snprintf(error, error_size, "the game's helper did not start");
+      return 0;
+   }
+   g.helperPid = h.pid;
+   g.startMs = h.startMs;
+   g.startWall = h.startWall;
+   g.nextAttachMs = 0;
+   g.started = true;
+   g.audioStop.store(false);
+   g.audioThread = std::thread(AudioThread, g.stage, g.startWall, g.startMs);
+   return 1;
+}
+
+void spike2_stop(void)
+{
+   StopAudio(); // joins the reader: not under the lock a poll may hold
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (!g.started)
+      return;
+   g.started = false;
+   if (g.helperPid > 0) {
+      const pid_t pid = g.helperPid;
+      g.helperPid = 0;
+      Reap(pid);
+      LOGI("stopped the game helper (pid %d)", (int)pid);
+   }
+   Detach();
+}
+
+int spike2_running(char* reason, unsigned reason_size)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (reason && reason_size)
+      reason[0] = 0;
+   if (!g.started)
+      return 0;
+   if (g.helperPid > 0) {
+      int status = 0;
+      if (waitpid(g.helperPid, &status, WNOHANG) != g.helperPid)
+         return 1;
+      LOGE("the game helper ended by itself (status 0x%x)", status);
+      g.helperPid = 0;
+   }
+   if (reason)
+      snprintf(reason, reason_size, "the game has stopped (see %s/log/%s-helper.log)", g.setup.dir.c_str(), g.title.c_str());
+   return 0;
+}
+
+int spike2_ready(void)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   return g.started && Attach() ? 1 : 0;
+}
+
+void spike2_play_starts(void)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   g.playStartMs = NowMs();
+}
+
+void spike2_set_switch(int number, int closed)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   const int sid = SwitchId(number);
+   if (sid <= 0 || sid >= kMaxId)
+      return;
+   const unsigned char level = closed ? 1 : 0;
+   if (g.held[sid] == level && g.heldKnown[sid])
+      return;
+   g.held[sid] = level;
+   g.heldKnown[sid] = true;
+   if (g.swLogBudget > 0) {
+      g.swLogBudget--;
+      LOGI("sw %d (id %d) -> %d", number, sid, level);
+   }
+   if (!g.sw || !g.published)
+      return; // the game is not up yet, or the table has not settled: Publish() hands it over
+   WriteSwitch(sid);
+   // A board-fired coil (a flipper) follows its switch now, not at the next poll.
+   const auto rc = g.ruleCoils.find(sid);
+   if (rc != g.ruleCoils.end()) {
+      const int64_t now = NowMs();
+      for (const int key : rc->second) {
+         if (level)
+            CoilSet(key, 1);
+         else if (g.coilOffAt[key] <= now)
+            CoilSet(key, 0);
+      }
+   }
+}
+
+int spike2_get_switch(int number)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   return Made(SwitchId(number)) ? 1 : 0;
+}
+
+int spike2_get_lamp(int number)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   const auto it = g.lampState.find(number);
+   return it != g.lampState.end() ? it->second : 0;
+}
+
+int spike2_get_solenoid(int number)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   const auto it = g.solState.find(number);
+   return it != g.solState.end() ? it->second : 0;
+}
+
+int spike2_changed_lamps(int* numbers, int* states, int max)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (!g.started)
+      return 0;
+   Poll();
+   return Changed(g.lampPending, g.lampState, 0x7FFFFFFF, nullptr, numbers, states, max);
+}
+
+int spike2_changed_solenoids(int* numbers, int* states, int max)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (!g.started)
+      return 0;
+   Poll();
+   return Changed(g.solPending, g.solState, g.solMax, &g.solUnreadOn, numbers, states, max);
+}
+
+// Where the game last sent a board's stepper (steps from home, 0 until it has been homed or moved), or the
+// Mag Sensor board's mode (Metallica: 3 = grab, 0 = off). 0 for a number the map does not name.
+int spike2_get_mech(int number)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   const auto it = g.mechs.find(number);
+   if (it == g.mechs.end() || !g.led)
+      return 0;
+   const Mech& m = it->second;
+   if (m.node < 0) {
+      const int mode = U32(g.led, 4) >= 9 ? (int)U32(g.led, kMagMode) : 0;
+      // A mode lasts as long as a catch, a few a game: each change is said, it is the only record of one.
+      if (mode != g.magModeSeen) {
+         g.magModeSeen = mode;
+         LOGI("mech %d: Mag Sensor mode -> %d", number, mode);
+      }
+      return mode;
+   }
+   if (U32(g.led, 4) < 8 || !(g.led[kStepCfg + m.node] & (1 << m.motor)))
+      return 0;
+   int pos;
+   memcpy(&pos, g.led + kStepPos + (m.node * kSteppers + m.motor) * 4, 4);
+   return pos;
+}
+
+int spike2_sound_muted(const char* name)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (!name || g.muted.empty())
+      return 0;
+   string key = name;
+   for (char& ch : key)
+      ch = (char)tolower((unsigned char)ch);
+   return g.muted.count(key) ? 1 : 0;
+}
+
+unsigned spike2_audio_rate(void) { return g.audioRate.load(); }
+unsigned spike2_audio_channels(void) { return g.audioChannels.load() ? 2 : 0; } // the ring is stereo whatever the game plays
+
+unsigned spike2_audio(short* dst, unsigned frames)
+{
+   const std::lock_guard<std::mutex> lock(g.audioMx);
+   // a backlog the game built up while the host stalled is dropped, not played late
+   const unsigned rate = g.audioRate.load(), most = rate ? rate / 5 : kAudioRing;
+   if (g.ringCount > most + frames) {
+      const unsigned drop = g.ringCount - most - frames;
+      g.ringHead = (g.ringHead + drop) % kAudioRing;
+      g.ringCount -= drop;
+      g.audioDropped += drop;
+   }
+   const unsigned n = std::min(frames, g.ringCount);
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned at = (g.ringHead + i) % kAudioRing;
+      dst[2 * i] = g.ring[2 * at];
+      dst[2 * i + 1] = g.ring[2 * at + 1];
+   }
+   g.ringHead = (g.ringHead + n) % kAudioRing;
+   g.ringCount -= n;
+   return n;
+}
+
+} // extern "C"

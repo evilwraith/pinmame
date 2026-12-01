@@ -1,0 +1,108 @@
+// license:BSD-3-Clause
+
+/* PinMAME spike2 subsystem - the contract with PinMAME's half of the build (src/wpc/spike2.c) and
+   with libpinmame.
+
+   A Stern SPIKE 2 game (2017-: Guardians of the Galaxy, Iron Maiden, Godzilla, ...) is a 32-bit ARM
+   Linux program. On the RK3588 cabinets it runs natively, as itself, in a sandbox beside the host,
+   with the hardware shim of the Pinball Asset Decryptor project (PAD, MIT,
+   github.com/davidvanderburgh/pinball-asset-decryptor) loaded into it: the shim answers for the
+   machine's boards and publishes what the game does with them in two blocks of shared memory, "padsw"
+   (switches in) and "padled" (LEDs, coils, steppers out). This subsystem is the other side of those
+   two blocks. Plain C, and it includes no PinMAME header; src/spike2/spike2_bridge.cpp implements it.
+   Plan and measurements: the fork's notes, spike2-pinmame-driver-plan.md.
+
+   There is no ROM: the game is a directory the host names before it starts the machine,
+
+       <dir>/<title>/            the title's tree from the machine's SD card, as it is
+       <dir>/stage-os.tar        the card's OS partition with the shim in it
+       <dir>/<title>.conf        the shim's switches for this title
+       <dir>/<map>.padmap        the table's numbers (below); "game <title>" in it names the title
+                                 when the map has a name of its own
+       <dir>/s2game.py           the helper that builds the sandbox and runs the game
+       <dir>/host/               the LCD and video hosts
+       <dir>/data/<title>.tar    the machine's saved data, kept across runs
+
+   Numbers are Stern's own, as PAD's table maps use them:
+     switches   1000 + the game's switch id (1-255); 9008-9011 the coin door's service buttons;
+                a small number the map rewrites ("swrw")
+     solenoids  1000 + node * 16 + the coil's index on its board, and the small number the map gives
+                a coil ("sol"); the map's "gameon" number is on while the flippers are armed
+     lamps      1000 + node * 100 + the LED's index on its board, 1 lit / 0 dark; a map group
+                ("lamp <n> <order> <node> <idx> ...") is one insert under its own number, and a group
+                of three is an RGB insert whose value is its colour (0xBBGGRR, never 0 or 1)
+     mechs      the map's ("mech <n> stepper <node> <motor>": steps from home; "mech <n> magmode":
+                the Mag Sensor board's mode)
+
+   Every call below but spike2_start() and spike2_stop() is a memory read or write and does not
+   wait; the switch, lamp, solenoid and mech calls are made by the host's script thread. */
+
+#pragma once
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The game the machine runs, named by the host (PinmameSetSpike2Game). Strings are copied; NULL
+   members read as "" */
+typedef struct {
+  const char *dir;             /* the title's place (above) */
+  const char *map;             /* the map's name, what the table calls the game; "" = the directory's only map */
+  const char *stage;           /* where the sandbox is built, a tmpfs directory; "" = /tmp/s2stage */
+  const char *lcd_output;      /* the panel the machine's LCD goes to (a connector name); "" = no LCD */
+  const char *wayland_display; /* the compositor the LCD host joins as a client, */
+  const char *xdg_runtime_dir; /*   and where its socket is */
+  const char *gpu_dir;         /* the directory of the GPU userspace the LCD host may load */
+} spike2_setup;
+
+/* Where the subsystem's log lines go (libpinmame's log); stderr until set */
+void spike2_set_log(void (*info)(const char *text), void (*error)(const char *text));
+
+/* Names the game; NULL: none. 0 while the machine runs (it keeps the game it has) */
+int spike2_set_game(const spike2_setup *setup);
+/* 1 once a game is named: from then on switches written before the machine runs are kept for it */
+int spike2_selected(void);
+
+/* Starts the named game's process now, ahead of the machine: a SPIKE 2 game boots for most of a
+   minute, and a host that knows its table early (the table file is being opened) can let it boot
+   meanwhile. spike2_start() adopts it. 1 when a game process runs afterwards */
+int spike2_prestart(void);
+/* Stops a game started ahead that no machine adopted */
+void spike2_cancel_prestart(const char *why);
+
+/* The machine's init and stop. spike2_start() loads the map, adopts the game started ahead or
+   starts it, and starts reading its sound; 0 with the reason in error when it cannot */
+int spike2_start(char *error, unsigned error_size);
+void spike2_stop(void);
+/* 1 while the game's helper process runs; when it has gone, why, in reason */
+int spike2_running(char *reason, unsigned reason_size);
+/* 1 once the game is alive: its shim has published the two blocks and they are attached */
+int spike2_ready(void);
+/* The table begins to play now (a host that waited for spike2_ready() behind its loading screen
+   says so): the table's switches are handed to the game a moment later, once its balls have
+   settled. Without this call that moment counts from the first lamp or solenoid read */
+void spike2_play_starts(void);
+
+void spike2_set_switch(int number, int closed);
+int spike2_get_switch(int number);
+int spike2_get_lamp(int number);
+int spike2_get_solenoid(int number);
+/* What changed since the last call, up to max entries (the rest at the next call); the count */
+int spike2_changed_lamps(int *numbers, int *states, int max);
+int spike2_changed_solenoids(int *numbers, int *states, int max);
+int spike2_get_mech(int number);
+
+/* 1 if the map says the table's own sound of that name stays silent ("mute <name>": the machine
+   plays its own music and voices, and a table made for another ROM still carries that ROM's) */
+int spike2_sound_muted(const char *name);
+
+/* Sound: what the game's sound board would play, 16-bit interleaved at spike2_audio_rate() with
+   spike2_audio_channels() channels (0 until the game has opened its sound device). Takes up to
+   frames frames and returns how many; a backlog beyond 200 ms is dropped, not played late */
+unsigned spike2_audio_rate(void);
+unsigned spike2_audio_channels(void);
+unsigned spike2_audio(short *dst, unsigned frames);
+
+#ifdef __cplusplus
+}
+#endif

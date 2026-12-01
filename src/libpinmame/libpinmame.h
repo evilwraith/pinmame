@@ -625,3 +625,42 @@ PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
 // whose game did not start runs with nothing behind it, so a host should check this and stop it.
 // PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
 PINMAMEAPI PINMAME_STATUS PinmameGetProcGameError(char* const p_buffer, const int size);
+
+// A Stern SPIKE 2 game, run by the "spike2" set as a native process beside the host (64-bit ARM Linux hosts that run
+// 32-bit ARM programs; src/spike2/spike2_public.h says what the directory holds and how the numbers run: switches
+// 1000 + the game's id, solenoids 1000 + node * 16 + index or the map's small numbers, lamps 1000 + node * 100 + LED
+// index or the map's groups, an RGB group's state being its colour). NULL strings read as ""
+typedef struct {
+	const char* p_dir;            // the title's place: its tree, the OS stage, the helper, the map, the saved data
+	const char* p_map;            // the map's name, what the table calls the game; "" = the directory's only map
+	const char* p_stage;          // where the game's sandbox is built, a tmpfs directory; "" = /tmp/s2stage
+	const char* p_lcdOutput;      // the panel the machine's LCD goes to (a connector name); "" = no LCD
+	const char* p_waylandDisplay; // the compositor the LCD host joins as a client,
+	const char* p_xdgRuntimeDir;  //   and where its socket is
+	const char* p_gpuDir;         // the directory of the GPU userspace the LCD host may load
+} PinmameSpike2Game;
+
+// Name the game the "spike2" set runs. It applies to every following PinmameRun() of that set until replaced or
+// cleared with NULL; set it before the game is started (PINMAME_STATUS_GAME_ALREADY_RUNNING otherwise). From then on
+// PinmameSetSwitch() keeps what a table sets before the machine runs. PINMAME_STATUS_GAME_NOT_FOUND in a build
+// without SPIKE 2
+PINMAMEAPI PINMAME_STATUS PinmameSetSpike2Game(const PinmameSpike2Game* const p_game);
+
+// Start the named game's process now, ahead of PinmameRun(): a SPIKE 2 game boots for most of a minute, and a host
+// that knows its table early can let it boot while the table loads. PinmameRun("spike2") adopts it;
+// PinmameCancelSpike2Prestart() stops one that no run adopted. PINMAME_STATUS_GAME_NOT_FOUND when nothing was started
+// (no game named, or the directory holds several titles and no map is named)
+PINMAMEAPI PINMAME_STATUS PinmamePrestartSpike2Game();
+PINMAMEAPI void PinmameCancelSpike2Prestart(const char* const p_why);
+
+// 1 once the running spike2 machine's game is alive (it answers switches and drives lamps). playStarts != 0: the
+// table begins to play now, as a host says that waited for this behind its loading screen - the table's switches go
+// to the game a moment later, once its balls have settled
+PINMAMEAPI int PinmameIsSpike2GameReady(const int playStarts);
+
+// Why the spike2 set's game did not start, once the machine runs (PinmameIsRunning() == 1): an empty string when it
+// started. PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without SPIKE 2
+PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size);
+
+// 1 if the named game's map says the table's own sound of that name stays silent (the machine plays its own)
+PINMAMEAPI int PinmameIsSpike2SoundMuted(const char* const p_name);

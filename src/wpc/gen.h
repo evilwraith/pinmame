@@ -70,6 +70,7 @@
 #define GEN_CAPCOM      U64(0x20000000000000)/* Capcom */
 #define GEN_SPIKE1      U64(0x40000000000000)/* Stern SPIKE 1 */
 #define GEN_PROCGAME    U64(0x80000000000000)/* P-ROC game (pyprocgame, SkeletonGame) */
+#define GEN_SPIKE2      U64(0x100000000000000)/* Stern SPIKE 2, the game a native process (src/spike2) */
 
 #define GEN_ALLWPC      U64(0x00000000000ff) /* All WPC */
 #define GEN_ALLS11      U64(0x000008000ff00) /* All Sys11 */

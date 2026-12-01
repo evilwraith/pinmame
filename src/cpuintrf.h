@@ -45,6 +45,9 @@ enum
 #if defined(PINMAME) && (HAS_PROCGAME)
 	CPU_PROCGAME,
 #endif
+#if defined(PINMAME) && (HAS_SPIKE2)
+	CPU_SPIKE2,
+#endif
 #if defined(PINMAME) && (HAS_PPS4)
 	CPU_PPS4,
 #endif

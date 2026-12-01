@@ -56,6 +56,13 @@ PINMAME_DMD_MODE g_fDmdMode = PINMAME_DMD_MODE_BRIGHTNESS;
 char g_szGameName[256] = {}; // String containing requested game name (may be different from ROM if aliased), set by PinmameRun
 }
 
+#if HAS_SPIKE2
+#include "../spike2/spike2_public.h"
+extern "C" {
+#include "spike2.h"
+}
+#endif
+
 // Run state: 0 stopped, 2 starting (PinmameRun), 1 running (end of the core's machine init), 3 stopping (start of its
 // machine stop). The API only touches the emulation in state 1, under a shared lock of _stateMutex: the game thread
 // takes it exclusively to change the state, so it can't leave state 1 (and tear down) while an API call is in flight
@@ -64,6 +71,13 @@ static char _recordName[256] = {};   // PinmameSetRecord()
 static char _playbackName[256] = {}; // PinmameSetPlayback()
 static std::shared_mutex _stateMutex;
 static inline bool IsEmulationRunning() { return _isRunning == 1; }
+#if HAS_SPIKE2
+// A SPIKE 2 machine's numbers are not a matrix's (src/wpc/spike2.c): while the spike2 set runs, the switch, lamp,
+// solenoid and mech calls go to src/spike2 as they are. Switches also before it runs, once a game is named: a
+// table sets its trough before it starts the machine, and they are handed to the game when it is alive
+static inline bool Spike2Runs() { return _isRunning == 1 && spike2_machine_running(); }
+static inline bool Spike2TakesSwitches() { return spike2_selected() && (_isRunning == 0 || strcmp(g_szGameName, "spike2") == 0); }
+#endif
 static std::atomic<int> _timeToQuit = 0; // written by PinmameStop on the host thread, polled by the game thread
 static PinmameConfig* _p_Config = nullptr;
 static std::thread* _p_gameThread = nullptr;
@@ -1736,6 +1750,10 @@ PINMAMEAPI PINMAME_HARDWARE_GEN PinmameGetHardwareGen()
 PINMAMEAPI int PinmameGetSwitch(const int swNo)
 {
 	const std::shared_lock lock(_stateMutex);
+#if HAS_SPIKE2
+	if (Spike2TakesSwitches())
+		return spike2_get_switch(swNo);
+#endif
 	return IsEmulationRunning() ? vp_getSwitch(swNo) : 0;
 }
 
@@ -1746,6 +1764,12 @@ PINMAMEAPI int PinmameGetSwitch(const int swNo)
 PINMAMEAPI void PinmameSetSwitch(const int swNo, const int state)
 {
 	const std::shared_lock lock(_stateMutex);
+#if HAS_SPIKE2
+	if (Spike2TakesSwitches()) {
+		spike2_set_switch(swNo, state ? 1 : 0);
+		return;
+	}
+#endif
 	if (!IsEmulationRunning())
 		return;
 
@@ -1759,6 +1783,13 @@ PINMAMEAPI void PinmameSetSwitch(const int swNo, const int state)
 PINMAMEAPI void PinmameSetSwitches(const PinmameSwitchState* const p_states, const int numSwitches)
 {
 	const std::shared_lock lock(_stateMutex);
+#if HAS_SPIKE2
+	if (Spike2TakesSwitches()) {
+		for (int i = 0; i < numSwitches; ++i)
+			spike2_set_switch(p_states[i].swNo, p_states[i].state ? 1 : 0);
+		return;
+	}
+#endif
 	if (!IsEmulationRunning())
 		return;
 
@@ -1827,6 +1858,10 @@ PINMAMEAPI int PinmameGetMaxSolenoids()
 PINMAMEAPI int PinmameGetSolenoid(const int solNo)
 {
 	const std::shared_lock lock(_stateMutex);
+#if HAS_SPIKE2
+	if (Spike2Runs())
+		return spike2_get_solenoid(solNo);
+#endif
 	if (!IsEmulationRunning() || solNo < 1 || solNo > CORE_MODOUT_SOL_MAX)
 		return 0;
 
@@ -1845,6 +1880,18 @@ PINMAMEAPI int PinmameGetChangedSolenoids(PinmameSolenoidState* const p_changedS
 	const std::shared_lock lock(_stateMutex);
 	if (!IsEmulationRunning())
 		return -1;
+
+#if HAS_SPIKE2
+	if (Spike2Runs()) {
+		int numbers[CORE_MODOUT_SOL_MAX], states[CORE_MODOUT_SOL_MAX];
+		const int count = spike2_changed_solenoids(numbers, states, CORE_MODOUT_SOL_MAX);
+		for (int i = 0; i < count; i++) {
+			p_changedStates[i].solNo = numbers[i];
+			p_changedStates[i].state = states[i];
+		}
+		return count;
+	}
+#endif
 
 	core_update_pwm_solenoids();
 
@@ -1874,6 +1921,11 @@ PINMAMEAPI int PinmameGetLamp(const int lampNo)
 	if (!IsEmulationRunning())
 		return 0;
 
+#if HAS_SPIKE2
+	if (Spike2Runs())
+		return spike2_get_lamp(lampNo);
+#endif
+
 	core_update_pwm_lamps();
 
 	return vp_getLamp(lampNo);
@@ -1888,6 +1940,18 @@ PINMAMEAPI int PinmameGetChangedLamps(PinmameLampState* const p_changedStates)
 	const std::shared_lock lock(_stateMutex);
 	if (!IsEmulationRunning())
 		return -1;
+
+#if HAS_SPIKE2
+	if (Spike2Runs()) {
+		static int numbers[CORE_MODOUT_LAMP_MAX], states[CORE_MODOUT_LAMP_MAX]; // one caller: the host's script thread
+		const int count = spike2_changed_lamps(numbers, states, CORE_MODOUT_LAMP_MAX);
+		for (int i = 0; i < count; i++) {
+			p_changedStates[i].lampNo = numbers[i];
+			p_changedStates[i].state = states[i];
+		}
+		return count;
+	}
+#endif
 
 	core_update_pwm_lamps();
 
@@ -1985,6 +2049,10 @@ PINMAMEAPI int PinmameGetMaxMechs()
 PINMAMEAPI int PinmameGetMech(const int mechNo)
 {
 	const std::shared_lock lock(_stateMutex);
+#if HAS_SPIKE2
+	if (Spike2Runs())
+		return spike2_get_mech(mechNo);
+#endif
 	return IsEmulationRunning() ? vp_getMech(mechNo) : 0;
 }
 
@@ -4233,5 +4301,89 @@ PINMAMEAPI PINMAME_STATUS PinmameGetProcGameError(char* const p_buffer, const in
 	return PINMAME_STATUS_OK;
 #else
 	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+#if HAS_SPIKE2
+static void Spike2LogInfo(const char* text) { libpinmame_log_info("%s", text); }
+static void Spike2LogError(const char* text) { libpinmame_log_error("%s", text); }
+#endif
+
+PINMAMEAPI PINMAME_STATUS PinmameSetSpike2Game(const PinmameSpike2Game* const p_game)
+{
+#if HAS_SPIKE2
+	// read by the spike2 driver's machine init, on the game thread
+	if (_isRunning && strcmp(g_szGameName, "spike2") == 0) {
+		libpinmame_log_error("PinmameSetSpike2Game(): cannot change the SPIKE 2 game while it is running");
+		return PINMAME_STATUS_GAME_ALREADY_RUNNING;
+	}
+	spike2_set_log(Spike2LogInfo, Spike2LogError);
+	if (!p_game) {
+		spike2_set_game(nullptr);
+		return PINMAME_STATUS_OK;
+	}
+	const spike2_setup setup = { p_game->p_dir, p_game->p_map, p_game->p_stage, p_game->p_lcdOutput, p_game->p_waylandDisplay,
+		p_game->p_xdgRuntimeDir, p_game->p_gpuDir };
+	return spike2_set_game(&setup) ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_ALREADY_RUNNING;
+#else
+	(void)p_game;
+	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+PINMAMEAPI PINMAME_STATUS PinmamePrestartSpike2Game()
+{
+#if HAS_SPIKE2
+	return spike2_prestart() ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_NOT_FOUND;
+#else
+	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+PINMAMEAPI void PinmameCancelSpike2Prestart(const char* const p_why)
+{
+#if HAS_SPIKE2
+	spike2_cancel_prestart(p_why);
+#else
+	(void)p_why;
+#endif
+}
+
+PINMAMEAPI int PinmameIsSpike2GameReady(const int playStarts)
+{
+#if HAS_SPIKE2
+	const int ready = Spike2Runs() && spike2_ready();
+	if (playStarts)
+		spike2_play_starts();
+	return ready;
+#else
+	(void)playStarts;
+	return 0;
+#endif
+}
+
+PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size)
+{
+	if (p_buffer && size > 0)
+		p_buffer[0] = 0;
+#if HAS_SPIKE2
+	// written in the driver's machine init, before the running state
+	if (PinmameIsRunning() != 1)
+		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
+	if (p_buffer && size > 0 && strcmp(Machine->gamedrv->name, "spike2") == 0)
+		snprintf(p_buffer, size, "%s", spike2_start_error());
+	return PINMAME_STATUS_OK;
+#else
+	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+PINMAMEAPI int PinmameIsSpike2SoundMuted(const char* const p_name)
+{
+#if HAS_SPIKE2
+	return spike2_selected() ? spike2_sound_muted(p_name) : 0;
+#else
+	(void)p_name;
+	return 0;
 #endif
 }
