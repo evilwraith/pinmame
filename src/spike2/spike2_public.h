@@ -12,6 +12,9 @@
    two blocks. Plain C, and it includes no PinMAME header; src/spike2/spike2_bridge.cpp implements it.
    Plan and measurements: the fork's notes, spike2-pinmame-driver-plan.md.
 
+   The game's sandbox is built, and the game run and stopped, by a helper process, spike2-run, which
+   lies beside the library (src/spike2/spike2_run.cpp).
+
    There is no ROM: the game is a directory the host names before it starts the machine,
 
        <dir>/<title>/            the title's tree from the machine's SD card, as it is
@@ -19,7 +22,8 @@
        <dir>/<title>.conf        the shim's switches for this title
        <dir>/<map>.padmap        the table's numbers (below); "game <title>" in it names the title
                                  when the map has a name of its own
-       <dir>/s2game.py           the helper that builds the sandbox and runs the game
+       <dir>/s2game.py           (titles prepared before spike2-run existed) the script that helper was
+                                 ported from; used only when no spike2-run lies beside the library
        <dir>/host/               the LCD and video hosts
        <dir>/data/<title>.tar    the machine's saved data, kept across runs
 

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -315,13 +316,33 @@ void LoadMap(const string& name)
 
 // ---- the game process ---------------------------------------------------------------------------
 
+// The helper that builds the game's sandbox and runs it: spike2-run, beside this library (src/spike2/
+// spike2_run.cpp). A title prepared before it existed carries the script it was ported from, s2game.py,
+// which is used when the library has no helper beside it.
+string NativeHelper()
+{
+   Dl_info info = {};
+   if (!dladdr((const void*)&spike2_set_log, &info) || !info.dli_fname)
+      return string();
+   string path = info.dli_fname;
+   const size_t slash = path.find_last_of('/');
+   path = (slash == string::npos ? string(".") : path.substr(0, slash)) + "/spike2-run";
+   return access(path.c_str(), X_OK) == 0 ? path : string();
+}
+
+bool HaveHelper(const string& dir) { return !NativeHelper().empty() || access((dir + "/s2game.py").c_str(), R_OK) == 0; }
+
 Helper Spawn(const string& title, const string& dir, const string& stage)
 {
-   const string script = dir + "/s2game.py";
+   const string native = NativeHelper();
+   const string script = native.empty() ? dir + "/s2game.py" : native;
    // Everything the child touches is prepared before the fork: the host has many threads, and between
    // fork and exec only async-signal-safe calls are allowed.
    // "nopcm": the helper leaves the game's PCM pipe alone, AudioThread() below is its reader
-   const char* const argv[] = { "python3", script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
+   const char* const argvScript[] = { "python3", script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
+   const char* const argvNative[] = { script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
+   const char* const program = native.empty() ? "/usr/bin/python3" : script.c_str();
+   const char* const* const argv = native.empty() ? argvScript : argvNative;
    // The machine's LCD: PAD's GL host draws it as a client of the compositor the host runs under. The
    // helper starts it and needs to know where: the panel, the compositor's socket and the only GPU
    // userspace a process may load on these cabinets. They travel under S2_ names because the helper
@@ -337,7 +358,7 @@ Helper Spawn(const string& title, const string& dir, const string& stage)
       setsid();
       prctl(PR_SET_PDEATHSIG, SIGTERM); // the helper goes with the thread that started it
       syscall(SYS_close_range, 3u, ~0u, 0u);
-      execve("/usr/bin/python3", const_cast<char* const*>(argv), const_cast<char* const*>(envp));
+      execve(program, const_cast<char* const*>(argv), const_cast<char* const*>(envp));
       _exit(127);
    }
    Helper h;
@@ -859,7 +880,7 @@ int spike2_prestart(void)
    if (!g.selected)
       return 0;
    const string& dir = g.setup.dir;
-   if (access((dir + "/s2game.py").c_str(), R_OK) != 0)
+   if (!HaveHelper(dir))
       return 0;
    string map = g.setup.map;
    if (map.empty()) {
@@ -914,9 +935,9 @@ int spike2_start(char* error, unsigned error_size)
          snprintf(error, error_size, "the title %s is not in %s", g.title.c_str(), dir.c_str());
       return 0;
    }
-   if (access((dir + "/s2game.py").c_str(), R_OK) != 0) {
+   if (!HaveHelper(dir)) {
       if (error)
-         snprintf(error, error_size, "no s2game.py in %s", dir.c_str());
+         snprintf(error, error_size, "no spike2-run beside libpinmame and no s2game.py in %s", dir.c_str());
       return 0;
    }
    g.stage = StageDir();

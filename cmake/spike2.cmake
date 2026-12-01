@@ -49,5 +49,14 @@ function(pinmame_enable_spike2 target)
       $<TARGET_OBJECTS:spike2>
    )
    target_compile_definitions(${target} PRIVATE HAS_SPIKE2=1)
-   target_link_libraries(${target} PRIVATE pthread)
+   target_link_libraries(${target} PRIVATE pthread dl)
+   # The helper process that builds the game's sandbox and runs it. The library looks for it beside
+   # itself. Statically linked: it is started with a bare environment, away from the host's libraries.
+   if(NOT TARGET spike2-run)
+      add_executable(spike2-run ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_run.cpp)
+      set_target_properties(spike2-run PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+      target_link_options(spike2-run PRIVATE -static)
+      target_link_libraries(spike2-run PRIVATE pthread)
+   endif()
+   add_dependencies(${target} spike2-run)
 endfunction()
