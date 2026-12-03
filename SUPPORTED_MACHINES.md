@@ -31,12 +31,12 @@ onwards** is listed separately below as not expected rather than as missing.
 
 | Status                           | Machines | Share |
 | -------------------------------- | -------: | ----: |
-| Fully working                    |      584 | 69.7% |
+| Fully working                    |      584 | 69.6% |
 | Partially working                |       31 |  3.7% |
 | Emulated but not working         |        0 |  0.0% |
-| Not emulated                     |      143 | 17.1% |
-| Not emulated — released recently |       80 |  9.5% |
-| **Total**                        |  **838** |       |
+| Not emulated                     |      143 | 17.0% |
+| Not emulated — released recently |       81 |  9.7% |
+| **Total**                        |  **839** |       |
 
 ### By decade
 
@@ -47,7 +47,7 @@ onwards** is listed separately below as not expected rather than as missing.
 | 1990s  |   148 |           142 |       3 |           0 |            3 |
 | 2000s  |    25 |            24 |       0 |           0 |            1 |
 | 2010s  |    73 |            24 |       0 |           0 |           49 |
-| 2020s  |    92 |             1 |       0 |           0 |           91 |
+| 2020s  |    93 |             1 |       0 |           0 |           92 |
 
 ## Fully working (584)
 
@@ -505,7 +505,7 @@ Every known ROM set runs, and the driver flags nothing wrong with any of them.
 | The Getaway: High Speed II                     | 1992 | Williams               | DMD          | `gw_d1`, `gw_d2`, `gw_d3` + 11 more                  | full        |       |
 | Adventures of Rocky and Bullwinkle and Friends | 1993 | Data East              | DMD          | `rab_103`, `rab_103it`, `rab_110be` + 2 more         |             |       |
 | Bram Stoker's Dracula                          | 1993 | Williams               | DMD          | `drac_d1`, `drac_l1`, `drac_p11` + 2 more            | full        |       |
-| Bushido                                        | 1993 | Inder                  | DMD          | `bushido`, `bushidoa`, `bushidob`                    |             |       |
+| Bushido                                        | 1993 | Inder                  | DMD          | `bushido`, `bushidoa`, `bushidob` + 3 more           |             |       |
 | Gladiators                                     | 1993 | Gottlieb               | DMD          | `gladiatr`                                           |             |       |
 | Indiana Jones: The Pinball Adventure           | 1993 | Williams               | DMD          | `ij_d3`, `ij_d4`, `ij_d5` + 12 more                  | full        |       |
 | Judge Dredd                                    | 1993 | Bally                  | DMD          | `jd_d1`, `jd_d4`, `jd_d5` + 9 more                   | full        |       |
@@ -525,7 +525,7 @@ Every known ROM set runs, and the driver flags nothing wrong with any of them.
 | Demolition Man                                 | 1994 | Williams               | DMD          | `dm_da1`, `dm_dx3`, `dm_dx4` + 17 more               | full        |       |
 | Freddy: A Nightmare On Elm Street              | 1994 | Gottlieb               | DMD          | `freddy`, `freddy4`                                  |             |       |
 | Guns N' Roses                                  | 1994 | Data East              | DMD          | `gnr_300`, `gnr_300d`, `gnr_300f`                    |             |       |
-| Mach 2                                         | 1994 | Spinball               | DMD          | `mach2`, `mach2a`                                    |             |       |
+| Mach 2                                         | 1994 | Spinball               | DMD          | `mach2`, `mach2a`, `mach2am` + 1 more                |             |       |
 | Maverick                                       | 1994 | Data East              | DMD          | `mav_100`, `mav_200`, `mav_400` + 3 more             |             |       |
 | Popeye Saves the Earth                         | 1994 | Bally                  | DMD          | `pop_pa3`, `pop_pa4`, `pop_dx5` + 3 more             | preliminary |       |
 | Red & Ted's Road Show                          | 1994 | Williams               | DMD          | `rs_da4`, `rs_da5`, `rs_dx2` + 12 more               | full        |       |
@@ -546,7 +546,7 @@ Every known ROM set runs, and the driver flags nothing wrong with any of them.
 | Indianapolis 500                               | 1995 | Bally                  | DMD          | `i500_10r`, `i500_11b`, `i500_11r`                   | preliminary |       |
 | Jack•Bot                                       | 1995 | Williams               | DMD          | `jb_04a`, `jb_101b`, `jb_101r` + 2 more              | preliminary |       |
 | Johnny Mnemonic                                | 1995 | Williams               | DMD          | `jm_05r`, `jm_12b`, `jm_12r`                         | preliminary |       |
-| Jolly Park                                     | 1995 | Spinball               | DMD          | `jolypark`                                           |             |       |
+| Jolly Park                                     | 1995 | Spinball               | DMD          | `jolypark`, `jolyparkm`                              |             |       |
 | Mario Andretti                                 | 1995 | Gottlieb               | DMD          | `andrett4`, `andretti`                               |             |       |
 | Mary Shelley's Frankenstein                    | 1995 | Sega                   | DMD          | `frankst`, `frankstg`, `franksti`                    |             |       |
 | No Fear: Dangerous Sports                      | 1995 | Williams               | DMD          | `nf_08x`, `nf_101`, `nf_10f` + 6 more                | preliminary |       |
@@ -571,7 +571,7 @@ Every known ROM set runs, and the driver flags nothing wrong with any of them.
 | Space Jam                                      | 1996 | Sega                   | DMD          | `spacejam`, `spacejm2`, `spacejmf` + 2 more          |             |       |
 | Tales of the Arabian Nights                    | 1996 | Williams               | DMD          | `totan_04`, `totan_12`, `totan_13` + 2 more          | preliminary |       |
 | Twister                                        | 1996 | Sega                   | DMD          | `twst_300`, `twst_404`, `twst_405`                   |             |       |
-| Verne's World                                  | 1996 | Spinball               | DMD          | `vrnwrld`, `vrnwrldm`                                | yes         |       |
+| Verne's World                                  | 1996 | Spinball               | DMD          | `vrnwrld`, `vrnwrldm`, `vrnwrldm2`                   | yes         |       |
 | Cirqus Voltaire                                | 1997 | Bally                  | DMD          | `cv_10`, `cv_11`, `cv_13` + 4 more                   | preliminary |       |
 | Medieval Madness                               | 1997 | Williams               | DMD          | `mm_05`, `mm_10`, `mm_109` + 4 more                  | full        |       |
 | NBA Fastbreak                                  | 1997 | Bally                  | DMD          | `nbaf_11`, `nbaf_115`, `nbaf_11a` + 5 more           | full        |       |
@@ -839,7 +839,7 @@ future work.
 | Shoot 'n Scoot                              | 2020 | Multimorphic              | LCD          |
 | Teenage Mutant Ninja Turtles                | 2020 | Stern                     | LCD          |
 
-## Not emulated — released recently (80)
+## Not emulated — released recently (81)
 
 No driver, and not expected to get one soon: see the note on end-of-life machines above.
 
@@ -917,6 +917,7 @@ No driver, and not expected to get one soon: see the note on end-of-life machine
 | Ender's Game                                      | 2026 | Multimorphic             | LCD          |
 | Fallout                                           | 2026 | Stern                    | LCD          |
 | Lost in Space                                     | 2026 | Vector Pinball           | Alphanumeric |
+| Monster League Hockey                             | 2026 | Killdozer Studios        | LCD          |
 | Ned Kelly                                         | 2026 | Vector Pinball           | Alphanumeric |
 | Pokémon                                           | 2026 | Stern                    | LCD          |
 | Sonic the Hedgehog                                | 2026 | Jersey Jack Pinball      | LCD          |
@@ -1154,8 +1155,8 @@ scripts/gen_supported_machines.py
 
 The script reads a cached copy of OPDB and re-downloads only with `--refresh`; `--check`
 fails if this file is out of date. Machine data comes from the OPDB snapshot of
-**2026-11-30**; driver data from `src/wpc` at the commit this file was generated from, on
-**2026-11-30**.
+**2026-12-03**; driver data from `src/wpc` at the commit this file was generated from, on
+**2026-12-03**.
 
 A machine is one OPDB *group*, so a title and its remakes are one row, dated and credited
 to the original. Its status is that of the *worst* of its ROM sets, so "fully working"
