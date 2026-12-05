@@ -835,13 +835,21 @@ static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t&
 // The result goes back into the block (mrg at 540, its generation at 536), where the library reads the
 // switches the host did not set itself: that is how a table follows a mechanism (Iron Maiden's ramp and
 // Guardian). The shim wrote it while it ran the bus; a shim built without its bus leaves it to this.
+//
+// Until the host has published (the block's first generation, at 4: the library sets it when it hands
+// the table's switches over, after the machine is alive) the block is all zeroes, which reads as a
+// machine with its coin door open. The game latches the door (board 0 input 23, on every title) while
+// it starts, and with the door open it leaves the 48 V off and brings up no board, so the host never
+// sees it alive. PAD's shim holds the door shut until that generation is set (sw_rest_pending); so
+// does this. (The shim's set also has six trough switches, by PAD's switch list or Godzilla's ids
+// without one; they are not held here: the game takes its trough when the host hands it.)
 struct SwitchFeed {
    std::vector<GameSwitch> table;
    unsigned char* block = nullptr;
    unsigned char host[256] = {};    // what the host last said
    unsigned char applied[256] = {}; // what the boards were given
    signed char moved[64][64];       // a mechanism's edge not applied yet: 1 closed, 0 open, -1 none
-   bool first = true, started = false;
+   bool first = true, started = false, hostSpoke = false;
    int said = 0;
 
    SwitchFeed() { memset(moved, -1, sizeof(moved)); }
@@ -868,9 +876,17 @@ struct SwitchFeed {
       if (!block || table.empty())
          return;
       bool changed = false;
+      unsigned hostGen;
+      memcpy(&hostGen, block + 4, 4);
+      if (hostGen && !hostSpoke) {
+         hostSpoke = true;
+         Log("node bus model: the host has published its switches, the coin door is its own from here");
+      }
       for (size_t id = 1; id < table.size() && id < 256; id++) {
          const GameSwitch& sw = table[id];
-         const unsigned char h = (block[8 + id] | block[280 + id]) ? 1 : 0;
+         unsigned char h = (block[8 + id] | block[280 + id]) ? 1 : 0;
+         if (!hostSpoke && sw.node == 0 && sw.input == 23)
+            h = 1; // the coin door, shut until the host has spoken
          unsigned char closed = started ? applied[id] : h;
          if (started && h != host[id])
             closed = h;
