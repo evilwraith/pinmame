@@ -2,7 +2,17 @@
 
 /* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
 
-       spike2-run <title> <dir> <stage dir> [nopcm]
+       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [seconds=<n>]
+
+   model=bus (Phase 2 of the plan, in development): the node bus is answered here, by spike2_devices. The
+   game's read and write calls on /dev/ttymxc1 are handed to this process by the kernel (a seccomp user
+   notification; the descriptor is placed at BUS_FD when the game opens the path, so nothing else is
+   trapped but its open calls); the pty stays behind the descriptor for the tty calls. It needs a shim
+   that leaves that path alone (shim=<file> puts one into the stage for the run;
+   backport/tools/spike2-probe/phase0/p0patch.py nobus). ",changed": a poll names a board only when its
+   inputs changed. model=pty: the same model on the master side of the pty, with no trap: it works, but
+   the game reads the bus with a 0.3 s tty time-out, so every frame to a board that is not there costs
+   0.3 s, and it sends 3,150 of them at start (4kp, 2026-12-05). seconds=<n> ends the run by itself.
 
    Started by src/spike2/spike2_bridge.cpp from beside libpinmame, as the user the host runs as, and stopped
    with SIGTERM. A process of its own, so that the game is stopped, its machine's data saved and the stage
@@ -52,6 +62,18 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <termios.h>
+#include <stddef.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+
+#include "spike2_devices.h"
 
 namespace fs = std::filesystem;
 using std::string;
@@ -429,6 +451,269 @@ static pid_t StartHost(std::map<string, string> extra)
    return 0;
 }
 
+// ---- the node bus, answered here (model=bus) ----------------------------------------------------
+
+static std::atomic<bool> g_busStop { false };
+
+// The boards are the list PAD's nbdir.py wrote into the stage; the boards a machine lacks are the conf's
+// NB_SILENT and NB_SILENT_FF, as the shim reads them.
+static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
+{
+   string error;
+   if (!dev.load_node_list(g_stage + "/dump/tables/" + g_title + "/node_ident.txt", error)) {
+      Log("node bus model: %s", error.c_str());
+      return false;
+   }
+   const auto list = [&](const char* key) {
+      std::vector<int> out;
+      const auto it = conf.find(key);
+      if (it == conf.end())
+         return out;
+      for (const char* p = it->second.c_str(); *p;) {
+         char* e;
+         const long v = strtol(p, &e, 10);
+         if (e == p)
+            break;
+         out.push_back((int)v);
+         p = *e ? e + 1 : e;
+      }
+      return out;
+   };
+   const std::vector<int> absent = list("PAD_NB_SILENT"), status = list("PAD_NB_SILENT_FF");
+   string names;
+   for (const int n : absent) {
+      dev.set_absent((uint8_t)n, std::find(status.begin(), status.end(), n) != status.end());
+      names += ' ' + std::to_string(n);
+   }
+   Log("node bus model: %zu boards, absent:%s", dev.boards().size(), names.empty() ? " none" : names.c_str());
+   return true;
+}
+
+// What the game does on the bus, for the helper's log
+struct BusWatch {
+   std::map<unsigned, unsigned long long> coils; // (node << 8 | coil)
+   bool versionAsked = false, lights = false;
+   double last = 0;
+   unsigned long long calls = 0, bytesIn = 0, bytesOut = 0, opens = 0;
+
+   void Install(spike2_devices* dev)
+   {
+      last = Now();
+      dev->on_note = [](const string& s) { Log("%s", s.c_str()); };
+      dev->on_frame = [this](uint64_t, uint8_t node, uint8_t cmd, const uint8_t* data, size_t n) {
+         if (cmd == 0x40 && n >= 1)
+            coils[(unsigned(node) << 8) | data[0]]++;
+         if (cmd == 0xfe && !versionAsked) {
+            versionAsked = true;
+            Log("node bus model: the game asks the boards for their versions");
+         }
+         if (cmd >= 0x80 && cmd <= 0xbf && !lights) {
+            lights = true;
+            Log("node bus model: first light frame (node %d, command %02x)", (int)node, (unsigned)cmd);
+         }
+      };
+   }
+   void Report(const spike2_devices* dev)
+   {
+      if (Now() - last < 30)
+         return;
+      last = Now();
+      const spike2_devices::counters& c = dev->stats();
+      string fired;
+      for (const auto& [k, v] : coils)
+         fired += " (" + std::to_string(k >> 8) + ',' + std::to_string(k & 0xff) + ")x" + std::to_string(v);
+      Log("node bus model: %llu polls, %llu frames, %llu bridge, %llu to absent boards, %llu bad checksum, %llu unframed, %llu not modelled; "
+          "%llu calls, %llu bytes in, %llu out, %llu open calls seen; coils fired:%s",
+         (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge, (unsigned long long)c.unanswered,
+         (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled, calls, bytesIn, bytesOut, opens,
+         fired.empty() ? " none" : fired.c_str());
+   }
+};
+
+static uint64_t MonoNs()
+{
+   timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+}
+
+// model=pty: the master side of the pty
+static void BusThread(int master, spike2_devices* dev)
+{
+   BusWatch watch;
+   watch.Install(dev);
+   unsigned char in[4096], out[4096];
+   while (!g_busStop) {
+      pollfd pf = { master, POLLIN, 0 };
+      const int r = poll(&pf, 1, 100);
+      if (r > 0 && (pf.revents & POLLIN)) {
+         const ssize_t n = read(master, in, sizeof(in));
+         if (n > 0) {
+            watch.calls++;
+            watch.bytesIn += (unsigned long long)n;
+            dev->bus_write(in, (size_t)n, MonoNs());
+            for (size_t have; (have = dev->bus_read(out, sizeof(out))) > 0;) {
+               for (size_t at = 0; at < have;) {
+                  const ssize_t w = write(master, out + at, have - at);
+                  if (w > 0)
+                     at += (size_t)w;
+                  else if (errno != EAGAIN && errno != EINTR)
+                     break;
+               }
+               watch.bytesOut += have;
+            }
+         }
+      }
+      else if (r > 0)
+         Sleep(0.05); // POLLHUP: the game has not opened the bus yet, or has gone
+      watch.Report(dev);
+   }
+}
+
+// model=bus: the game's calls on the bus descriptor, handed over by the kernel. The filter is for the
+// game's own system calls only (32-bit ARM numbers); this helper's calls up to the exec pass.
+constexpr int BUS_FD = 200;
+
+static std::vector<sock_filter> BusFilter()
+{
+   const uint32_t NR_READ = 3, NR_WRITE = 4, NR_OPEN = 5, NR_OPENAT = 322; // ARM EABI
+   const uint32_t arg0 = offsetof(seccomp_data, args);                     // its low word: the 32-bit argument
+   return {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPEN, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPENAT, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_READ, 1, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_WRITE, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)BUS_FD, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+   };
+}
+
+static bool GameRead(pid_t tid, uint32_t addr, void* dst, size_t len)
+{
+   iovec local { dst, len }, remote { reinterpret_cast<void*>(uintptr_t(addr)), len };
+   return len == 0 || process_vm_readv(tid, &local, 1, &remote, 1, 0) == (ssize_t)len;
+}
+
+static bool GameWrite(pid_t tid, uint32_t addr, const void* src, size_t len)
+{
+   iovec local { const_cast<void*>(src), len }, remote { reinterpret_cast<void*>(uintptr_t(addr)), len };
+   return len == 0 || process_vm_writev(tid, &local, 1, &remote, 1, 0) == (ssize_t)len;
+}
+
+// A path the game passed to open: page by page, a string may end just before memory that is not there
+static bool GameString(pid_t tid, uint32_t addr, string& out)
+{
+   out.clear();
+   while (out.size() < 1024) {
+      char chunk[4096];
+      const uint32_t n = 4096 - (addr & 4095);
+      if (!GameRead(tid, addr, chunk, n))
+         return false;
+      for (uint32_t i = 0; i < n; i++) {
+         if (!chunk[i])
+            return true;
+         out.push_back(chunk[i]);
+      }
+      addr += n;
+   }
+   return false;
+}
+
+static void NotifyThread(int listener, string slave, spike2_devices* dev)
+{
+   BusWatch watch;
+   watch.Install(dev);
+   seccomp_notif_sizes sizes = {};
+   syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes);
+   std::vector<unsigned char> reqBuf(std::max<size_t>(sizes.seccomp_notif, sizeof(seccomp_notif)));
+   std::vector<unsigned char> respBuf(std::max<size_t>(sizes.seccomp_notif_resp, sizeof(seccomp_notif_resp)));
+   unsigned char data[4096];
+   bool opened = false, failed = false;
+   while (!g_busStop) {
+      pollfd pf = { listener, POLLIN, 0 };
+      if (poll(&pf, 1, 100) <= 0) {
+         watch.Report(dev);
+         continue;
+      }
+      if (pf.revents & (POLLHUP | POLLERR)) // every task under the filter has gone
+         break;
+      std::fill(reqBuf.begin(), reqBuf.end(), 0);
+      if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, reqBuf.data()) < 0)
+         continue;
+      const seccomp_notif& n = *reinterpret_cast<const seccomp_notif*>(reqBuf.data());
+      std::fill(respBuf.begin(), respBuf.end(), 0);
+      seccomp_notif_resp& r = *reinterpret_cast<seccomp_notif_resp*>(respBuf.data());
+      r.id = n.id;
+      const uint32_t a0 = (uint32_t)n.data.args[0], a1 = (uint32_t)n.data.args[1], a2 = (uint32_t)n.data.args[2];
+      const pid_t tid = (pid_t)n.pid;
+      if (n.data.nr == 5 || n.data.nr == 322) { // open(path, ...), openat(dir, path, ...)
+         watch.opens++;
+         string path;
+         r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE; // every other file is the kernel's business
+         if (GameString(tid, n.data.nr == 5 ? a0 : a1, path) && path == "/dev/ttymxc1") {
+            const int fd = open(slave.c_str(), O_RDWR | O_NOCTTY);
+            seccomp_notif_addfd add = {};
+            add.id = n.id;
+            add.srcfd = (uint32_t)fd;
+            add.flags = SECCOMP_ADDFD_FLAG_SETFD;
+            add.newfd = BUS_FD;
+            const int got = fd < 0 ? -1 : ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
+            const int e = errno;
+            if (fd >= 0)
+               close(fd);
+            r.flags = 0;
+            if (got == BUS_FD) {
+               r.val = BUS_FD;
+               if (!opened)
+                  Log("node bus model: the game opened the bus (descriptor %d)", BUS_FD);
+               opened = true;
+            }
+            else {
+               r.error = -EIO;
+               Log("node bus model: the bus descriptor could not be placed: %s", strerror(e));
+            }
+         }
+      }
+      else if (n.data.nr == 4) { // write(BUS_FD, buf, len)
+         const size_t len = std::min<size_t>(a2, sizeof(data));
+         if (GameRead(tid, a1, data, len)) {
+            dev->bus_write(data, len, MonoNs());
+            watch.bytesIn += len;
+            r.val = (int64_t)len;
+         }
+         else
+            r.error = -EFAULT;
+         watch.calls++;
+      }
+      else if (n.data.nr == 3) { // read(BUS_FD, buf, len): what the boards answered, at once; nothing when no board did
+         const size_t len = dev->bus_read(data, std::min<size_t>(a2, sizeof(data)));
+         if (GameWrite(tid, a1, data, len)) {
+            watch.bytesOut += len;
+            r.val = (int64_t)len;
+         }
+         else
+            r.error = -EFAULT;
+         watch.calls++;
+      }
+      else
+         r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+      if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, respBuf.data()) < 0 && errno != ENOENT && !failed) {
+         failed = true; // ENOENT: the caller has gone (a signal); anything else is worth one line
+         Log("node bus model: answering a call failed: %s", strerror(errno));
+      }
+      watch.Report(dev);
+   }
+   close(listener);
+}
+
 // ---- the game -----------------------------------------------------------------------------------
 
 // Read the title's image.bin through once, in order. The game maps nearly all of its 1.3 GB and faults it in
@@ -469,6 +754,8 @@ struct ChildPlan {
    std::vector<std::pair<string, string>> devBinds; // /dev/<n> -> <stage>/dev/<n>
    std::vector<string> nullBinds, mkdirs;
    std::vector<char*> envp;
+   int notifySock = -1;                // model=bus: where the child sends the filter's listener
+   std::vector<sock_filter> filter;
 };
 
 [[noreturn]] static void Child(const ChildPlan& p)
@@ -514,6 +801,33 @@ struct ChildPlan {
    WriteFile("/var/run/resolv.conf", "nameserver 127.0.0.2\n");
    if (chdir(p.gameDir.c_str()) != 0)
       fail("chdir to the title");
+   if (p.notifySock >= 0) {
+      // the filter, and its listener to the helper. From here every 32-bit call of this process is
+      // judged by it; this code and the exec are 64-bit and pass
+      sock_fprog prog = { (unsigned short)p.filter.size(), const_cast<sock_filter*>(p.filter.data()) };
+      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+         fail("no_new_privs");
+      const int listener = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+      if (listener < 0)
+         fail("seccomp");
+      char byte = 0;
+      iovec iov = { &byte, 1 };
+      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = control;
+      msg.msg_controllen = sizeof(control);
+      cmsghdr* const c = CMSG_FIRSTHDR(&msg);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_RIGHTS;
+      c->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(c), &listener, sizeof(int));
+      if (sendmsg(p.notifySock, &msg, 0) < 0)
+         fail("send the listener");
+      close(listener);
+      close(p.notifySock);
+   }
    const int out = open("/dump/game.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
    if (out >= 0) {
       dup2(out, 1);
@@ -535,8 +849,21 @@ int main(int argc, char** argv)
    g_base = argv[2];
    g_stage = argv[3];
    bool nopcm = false; // the host reads the game's PCM pipe itself
-   for (int i = 4; i < argc; i++)
+   bool modelBus = false, modelPty = false, pollChanged = false;
+   string shimFile;
+   double seconds = 0;
+   for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
+      if (!strncmp(argv[i], "model=", 6)) {
+         modelBus = strstr(argv[i] + 6, "bus") != nullptr;
+         modelPty = strstr(argv[i] + 6, "pty") != nullptr;
+         pollChanged = strstr(argv[i] + 6, "changed") != nullptr;
+      }
+      if (!strncmp(argv[i], "shim=", 5))
+         shimFile = argv[i] + 5;
+      if (!strncmp(argv[i], "seconds=", 8))
+         seconds = atof(argv[i] + 8);
+   }
    const auto env = [](const char* name) { const char* const v = getenv(name); return string(v ? v : ""); };
    g_lcd = env("S2_LCD_OUTPUT");
    g_cart = env("S2_CART_DIR");
@@ -554,6 +881,10 @@ int main(int argc, char** argv)
    Log("title %s, base %s, stage %s, uid %d (spike2-run)", g_title.c_str(), g_base.c_str(), g_stage.c_str(), (int)getuid());
    std::thread(Prefetch).detach();
    Prepare();
+   if (!shimFile.empty()) {
+      const bool ok = CopyFile(shimFile, g_stage + "/lib/hwshim.so");
+      Log("shim for this run: %s%s", shimFile.c_str(), ok ? "" : " (COULD NOT BE COPIED)");
+   }
    std::map<string, string> extra = ConfEnv();
    {
       string all;
@@ -606,6 +937,30 @@ int main(int argc, char** argv)
    }
    chmod(slave, 0666);
    fcntl(master, F_SETFL, O_NONBLOCK);
+   // model=bus: the game's bytes must cross the pty as they are from its first write on (a pty starts
+   // cooked: it would echo, wait for a line end and turn the bridge command 0a into 0d 0a)
+   static spike2_devices dev;
+   std::thread busThread;
+   if ((modelBus || modelPty) && BusBoards(dev, extra)) {
+      const int s = open(slave, O_RDWR | O_NOCTTY);
+      termios tio = {};
+      if (s >= 0 && tcgetattr(s, &tio) == 0) {
+         cfmakeraw(&tio);
+         tio.c_cc[VMIN] = 0;
+         tio.c_cc[VTIME] = 0;
+         tcsetattr(s, TCSANOW, &tio);
+      }
+      if (s >= 0)
+         close(s);
+      if (pollChanged)
+         dev.set_poll_mode(spike2_devices::poll_mode::changed);
+      Log("node bus: answered here by the device model, %s (%s)", modelBus ? "its calls trapped" : "over the pty",
+         pollChanged ? "a poll names a board whose inputs changed" : "a poll names every board in turn");
+      if (modelPty)
+         busThread = std::thread(BusThread, master, &dev);
+   }
+   else
+      modelBus = modelPty = false;
 
    // everything the child needs, made before the fork
    ChildPlan plan;
@@ -638,9 +993,43 @@ int main(int argc, char** argv)
       plan.envp.push_back(const_cast<char*>(e.c_str()));
    plan.envp.push_back(nullptr);
 
+   int notify[2] = { -1, -1 };
+   if (modelBus && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, notify) == 0) {
+      plan.notifySock = notify[1];
+      plan.filter = BusFilter();
+   }
+   else if (modelBus) {
+      Log("no socket pair for the listener: %s", strerror(errno));
+      return 1;
+   }
    pid_t pid = fork();
    if (pid == 0)
       Child(plan);
+   if (modelBus) {
+      close(notify[1]);
+      int listener = -1;
+      char byte = 0;
+      iovec iov = { &byte, 1 };
+      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = control;
+      msg.msg_controllen = sizeof(control);
+      pollfd pf = { notify[0], POLLIN, 0 };
+      if (pid > 0 && poll(&pf, 1, 10000) > 0 && recvmsg(notify[0], &msg, 0) == 1)
+         for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+               memcpy(&listener, CMSG_DATA(c), sizeof(int));
+      close(notify[0]);
+      if (listener < 0) {
+         Log("the game's system call filter gave no listener: stopping");
+         if (pid > 0)
+            kill(-pid, SIGKILL);
+         return 1;
+      }
+      busThread = std::thread(NotifyThread, listener, string(slave), &dev);
+   }
    if (pid < 0) {
       Log("fork: %s", strerror(errno));
       pid = 0;
@@ -654,7 +1043,11 @@ int main(int argc, char** argv)
       Sleep(0.02);
       for (ssize_t n; afd >= 0 && (n = read(afd, buf.data(), buf.size())) > 0;)
          pcm += n;
-      while (read(master, buf.data(), 4096) > 0) { }
+      while (!modelPty && read(master, buf.data(), 4096) > 0) { }
+      if (seconds > 0 && Now() >= seconds) {
+         Log("the run's %.0f s are over", seconds);
+         break;
+      }
       int status = 0;
       if (Exited(pid, &status)) {
          Log("the game exited by itself, status %d", WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
@@ -670,6 +1063,10 @@ int main(int argc, char** argv)
       kill(-pid, SIGKILL);
       while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) { }
       Log("game stopped");
+   }
+   if (busThread.joinable()) {
+      g_busStop = true;
+      busThread.join();
    }
    if (host) {
       kill(host, SIGTERM);
