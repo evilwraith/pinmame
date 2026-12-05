@@ -58,6 +58,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -627,8 +628,175 @@ static bool GameString(pid_t tid, uint32_t addr, string& out)
    return false;
 }
 
+// ---- the title's switch table, read from the running game ----------------------------------------
+//
+// No file carries which board input a switch is on or which level is its rest: the game builds a table
+// of 32-byte records on its heap some seconds into its start, at another address every run. PAD's shim
+// finds it by its shape from inside the game (hwshim.c, sw_find_table_scan and sw_dump: MIT, David
+// Vanderburgh and contributors); this is that search from outside, on a copy of the game's memory.
+//   record: +8 a pointer to the switch's configuration, +12 a pointer to its name object,
+//           +18 u16 the board input (0-63), +20 the board's address (under 16), +24 the level last read
+//   configuration: +20 u16 Stern's switch number, +28 u16 flags, bit 2: closed is the high level
+// The table is a run of at least 24 such records with no (board, input) twice, on 2 to 10 boards. The
+// record before the run is the game's unused entry 0, so a switch's id is its index from there.
+struct GameSwitch {
+   uint8_t node = 0, input = 0;
+   bool restHigh = false; // the level of the open switch
+   uint16_t number = 0;
+   uint32_t config = 0;   // the game's address of the switch's configuration
+};
+
+// A switch's number and resting level, from its configuration. The game fills these in after it has
+// built the table (Metallica, 4kp: the table has its shape at 4 s, seven switches on boards 8 and 11
+// turn "closed is high" some seconds later), so they are read again while the game runs.
+static bool ReadSwitchConfig(pid_t pid, GameSwitch& sw)
+{
+   unsigned char cfg[32] = {};
+   if (!sw.config || !GameRead(pid, sw.config, cfg, sizeof(cfg)))
+      return false;
+   uint16_t number, flags;
+   memcpy(&number, cfg + 20, 2);
+   memcpy(&flags, cfg + 28, 2);
+   const bool restHigh = !(flags & 4), changed = restHigh != sw.restHigh || number != sw.number;
+   sw.number = number;
+   sw.restHigh = restHigh;
+   return changed;
+}
+
+static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t& base)
+{
+   struct Region { uint32_t lo, hi; bool write; };
+   std::vector<Region> regions;
+   {
+      std::ifstream maps("/proc/" + std::to_string((int)pid) + "/maps");
+      string line;
+      while (std::getline(maps, line)) {
+         unsigned long long lo = 0, hi = 0;
+         char perms[8] = {};
+         if (sscanf(line.c_str(), "%llx-%llx %7s", &lo, &hi, perms) != 3 || perms[0] != 'r' || hi > 0xf0000000ull || lo < 0x8000)
+            continue;
+         regions.push_back({ (uint32_t)lo, (uint32_t)hi, perms[1] == 'w' });
+      }
+   }
+   const auto readable = [&](uint32_t p) {
+      if (p < 0x8000u || p >= 0xf0000000u)
+         return false;
+      size_t a = 0, b = regions.size();
+      while (a < b) {
+         const size_t m = (a + b) / 2;
+         if (p >= regions[m].hi) a = m + 1;
+         else if (p < regions[m].lo) b = m;
+         else return true;
+      }
+      return false;
+   };
+   const auto u32 = [](const unsigned char* e) { uint32_t v; memcpy(&v, e, 4); return v; };
+   const auto u16 = [](const unsigned char* e) { uint16_t v; memcpy(&v, e, 2); return v; };
+   const auto entryOk = [&](const unsigned char* e) {
+      return u16(e + 18) < 64 && e[20] < 16 && e[24] <= 1 && readable(u32(e + 8)) && readable(u32(e + 12));
+   };
+   std::vector<unsigned char> mem, best;
+   uint32_t bestAt = 0;
+   for (const Region& r : regions) {
+      const size_t size = r.hi - r.lo;
+      if (!r.write || size >= 0x4000000u || size < 33 * 32)
+         continue;
+      mem.assign(size, 0);
+      for (size_t at = 0; at < size; at += 1u << 20) { // a megabyte a call; what cannot be read stays 0
+         const size_t n = std::min<size_t>(size - at, 1u << 20);
+         iovec local { mem.data() + at, n }, remote { reinterpret_cast<void*>(uintptr_t(r.lo + at)), n };
+         if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0)
+            for (size_t page = 0; page < n; page += 4096) {
+               iovec l { mem.data() + at + page, std::min<size_t>(4096, n - page) }, rm { reinterpret_cast<void*>(uintptr_t(r.lo + at + page)), l.iov_len };
+               process_vm_readv(pid, &l, 1, &rm, 1, 0);
+            }
+      }
+      for (size_t a = 0; a + 32 * 32 < size; a += 4) {
+         if (!entryOk(mem.data() + a))
+            continue;
+         size_t len = 0;
+         while (len < 2048 && a + (len + 1) * 32 <= size && entryOk(mem.data() + a + len * 32))
+            len++;
+         bool seen[16][64] = {};
+         bool distinct = true;
+         int boards = 0;
+         for (size_t i = 0; i < len && distinct; i++) {
+            const unsigned char* const e = mem.data() + a + i * 32;
+            bool& s = seen[e[20]][u16(e + 18)];
+            distinct = !s;
+            s = true;
+         }
+         for (int nd = 0; nd < 16; nd++)
+            boards += std::any_of(std::begin(seen[nd]), std::end(seen[nd]), [](bool b) { return b; }) ? 1 : 0;
+         if (len >= 24 && distinct && boards >= 2 && boards <= 10 && len * 32 > best.size()) {
+            best.assign(mem.begin() + (long)a, mem.begin() + (long)(a + len * 32));
+            bestAt = r.lo + (uint32_t)a;
+         }
+         a += len * 32;
+      }
+   }
+   if (best.empty())
+      return false;
+   base = bestAt - 32;
+   table.assign(best.size() / 32 + 1, GameSwitch());
+   for (size_t i = 0; i < best.size() / 32; i++) {
+      const unsigned char* const e = best.data() + i * 32;
+      GameSwitch& sw = table[i + 1];
+      sw.node = e[20];
+      sw.input = (uint8_t)u16(e + 18);
+      sw.config = u32(e + 8);
+      sw.restHigh = true;
+      ReadSwitchConfig(pid, sw);
+   }
+   return true;
+}
+
+// The host's switches: the block the library writes (PAD's padsw: a byte per switch id at 8 for the
+// keys and at 280 for everything else, 1 = closed), turned into the boards' input levels
+struct SwitchFeed {
+   std::vector<GameSwitch> table;
+   const unsigned char* block = nullptr;
+   unsigned char applied[256] = {};
+   bool first = true;
+   int said = 0;
+
+   void Map(const string& path)
+   {
+      const int fd = open(path.c_str(), O_RDONLY);
+      if (fd < 0)
+         return;
+      void* const m = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
+      close(fd);
+      block = m == MAP_FAILED ? nullptr : static_cast<const unsigned char*>(m);
+   }
+   void Apply(spike2_devices* dev)
+   {
+      if (!block || table.empty())
+         return;
+      for (size_t id = 1; id < table.size() && id < 256; id++) {
+         const unsigned char closed = (block[8 + id] | block[280 + id]) ? 1 : 0;
+         if (!first && closed == applied[id])
+            continue;
+         applied[id] = closed;
+         const GameSwitch& sw = table[id];
+         if ((closed || !first) && said < 80) { // the first changes by name, to check the feed against the game
+            said++;
+            Log("node bus model: switch id %zu (number %u, board %d input %d, rest %s) %s", id, (unsigned)sw.number, (int)sw.node, (int)sw.input,
+               sw.restHigh ? "high" : "low", closed ? "closed" : "open");
+         }
+         if (sw.node) // board 0 is the CPU board's own inputs: the SPI word, still the shim's
+            dev->set_input(sw.node, sw.input, closed ? !sw.restHigh : sw.restHigh);
+      }
+      first = false;
+   }
+};
+
 static void NotifyThread(int listener, string slave, spike2_devices* dev)
 {
+   SwitchFeed feed;
+   feed.Map(g_stage + "/dump/padsw");
+   double nextSearch = 0, nextInputs = 0, nextConfig = 0;
+   pid_t game = 0;
    BusWatch watch;
    watch.Install(dev);
    seccomp_notif_sizes sizes = {};
@@ -654,6 +822,49 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       r.id = n.id;
       const uint32_t a0 = (uint32_t)n.data.args[0], a1 = (uint32_t)n.data.args[1], a2 = (uint32_t)n.data.args[2];
       const pid_t tid = (pid_t)n.pid;
+      if (opened && feed.table.empty() && Now() >= nextSearch && game) {
+         const double t = Now();
+         uint32_t base = 0;
+         if (FindSwitchTable(game, feed.table, base)) {
+            int boards[16] = {}, high = 0;
+            for (size_t id = 1; id < feed.table.size(); id++) {
+               boards[feed.table[id].node & 15]++;
+               high += feed.table[id].restHigh ? 1 : 0;
+            }
+            string per;
+            for (int b = 0; b < 16; b++)
+               if (boards[b])
+                  per += ' ' + std::to_string(b) + ':' + std::to_string(boards[b]);
+            Log("node bus model: switch table at 0x%08x, %zu switches (board:count%s), %d rest high; search took %.0f ms",
+               base, feed.table.size() - 1, per.c_str(), high, (Now() - t) * 1000);
+         }
+         nextSearch = Now() + 1.0;
+      }
+      if (!feed.table.empty() && Now() >= nextConfig) {
+         nextConfig = Now() + 1.0;
+         int changed = 0;
+         for (size_t id = 1; id < feed.table.size(); id++)
+            changed += ReadSwitchConfig(game, feed.table[id]) ? 1 : 0;
+         if (changed) {
+            feed.first = true; // every input again, at its new level
+            int high = 0;
+            for (size_t id = 1; id < feed.table.size(); id++)
+               high += feed.table[id].restHigh ? 1 : 0;
+            Log("node bus model: %d switches changed their configuration, %d rest high now", changed, high);
+         }
+      }
+      feed.Apply(dev);
+      if (!feed.table.empty() && Now() >= nextInputs) { // the boards' input bytes, to set beside the shim's answers
+         nextInputs = Now() + 30;
+         string all;
+         for (const spike2_devices::board& b : dev->boards()) {
+            char text[40];
+            const uint8_t* const in = dev->inputs(b.node);
+            snprintf(text, sizeof(text), " %d=%02x%02x%02x%02x%02x%02x%02x%02x", (int)b.node, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7]);
+            all += text;
+         }
+         Log("node bus model: board inputs%s", all.c_str());
+      }
       if (n.data.nr == 5 || n.data.nr == 322) { // open(path, ...), openat(dir, path, ...)
          watch.opens++;
          string path;
@@ -675,6 +886,9 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
                if (!opened)
                   Log("node bus model: the game opened the bus (descriptor %d)", BUS_FD);
                opened = true;
+               // any thread of the game names its memory; the table search starts a little later
+               game = tid;
+               nextSearch = Now() + 2.0;
             }
             else {
                r.error = -EIO;

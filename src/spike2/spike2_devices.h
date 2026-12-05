@@ -57,6 +57,7 @@ public:
 	// switch that is, and which level is "closed", is the title's table, not the board's.
 	void set_input(uint8_t node, uint8_t position, bool high);
 	bool input(uint8_t node, uint8_t position) const;
+	const uint8_t *inputs(uint8_t node) const { return m_nodes[node & 63].inputs; } // the eight bytes GetInputState answers with
 
 	// Every addressed frame a board accepted, after its checksum was verified: coils, LEDs, motors.
 	// The later steps of Phase 2 decode them here; until then the host can watch them.
