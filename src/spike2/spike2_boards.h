@@ -14,8 +14,8 @@
 // the game grades all three against ./<type>-<processor class>-<version>.hex. The version is the
 // file's name. The variant is byte 14 of the file's first record (a type 06 record of 16 bytes): PAD
 // reads it there for the Mag Sensor and carries values measured on live games for eight other types;
-// all eight are that byte, on every file of the four titles looked at (Iron Maiden, John Wick,
-// Guardians, Metallica: 17 files each), so it is read from the file for every type here.
+// all eight are that byte, on the 17 files of each of the eight titles looked at (firmware 1.33.0,
+// 1.36.0 and 1.42.0), so it is read from the file for every type here.
 //
 // The processor ID of a class is one of several the game accepts (its own table lists 28 processors
 // in classes 0-7: 28-byte records [ID][name][class][flash][RAM][clock][page] in the older binaries).
