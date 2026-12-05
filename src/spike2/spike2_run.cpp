@@ -4,6 +4,10 @@
 
        spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [seconds=<n>]
 
+   model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
+   cabinet switches) and /dev/i2c-1 (the machine's store) are opened here and their ioctl calls answered
+   by spike2_devices, each answer held for the time the transfer takes on the machine (which is all that
+   paces the game's switch thread). Needs a shim that leaves both devices alone.
    model=bus (Phase 2 of the plan, in development): the node bus is answered here, by spike2_devices. The
    game's read and write calls on /dev/ttymxc1 are handed to this process by the kernel (a seccomp user
    notification; the descriptor is placed at BUS_FD when the game opens the path, so nothing else is
@@ -455,6 +459,7 @@ static pid_t StartHost(std::map<string, string> extra)
 // ---- the node bus, answered here (model=bus) ----------------------------------------------------
 
 static std::atomic<bool> g_busStop { false };
+static bool g_devices = false; // model=dev: the CPU board's own devices are answered here as well
 
 // The boards are the list PAD's nbdir.py wrote into the stage; the boards a machine lacks are the conf's
 // NB_SILENT and NB_SILENT_FF, as the shim reads them.
@@ -496,6 +501,7 @@ struct BusWatch {
    bool versionAsked = false, lights = false;
    double last = 0;
    unsigned long long calls = 0, bytesIn = 0, bytesOut = 0, opens = 0;
+   unsigned long long spiCalls = 0, i2cCalls = 0, i2cOpens = 0, storeWrites = 0, heldMost = 0;
 
    void Install(spike2_devices* dev)
    {
@@ -529,6 +535,15 @@ struct BusWatch {
          (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge, (unsigned long long)c.unanswered,
          (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled, calls, bytesIn, bytesOut, opens,
          fired.empty() ? " none" : fired.c_str());
+      timespec cpu;
+      clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+      Log("node bus model: this helper has used %.1f s of CPU so far", cpu.tv_sec + cpu.tv_nsec / 1e9);
+      if (g_devices) {
+         const uint8_t* const in = dev->inputs(0);
+         Log("CPU board model: %llu SPI calls (%llu transfers), %llu I2C calls (%llu messages, %llu opens), %llu writes of the store, cabinet word "
+             "%02x%02x%02x%02x%02x%02x%02x%02x, at most %llu answers held at once",
+            spiCalls, (unsigned long long)c.spi, i2cCalls, (unsigned long long)c.i2c, i2cOpens, storeWrites, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], heldMost);
+      }
       const spike2_padled& b = dev->published().block();
       unsigned lit = 0, seen = 0, rules = 0;
       for (unsigned node = 0; node < spike2_padled::NODES; node++) {
@@ -589,11 +604,40 @@ static void BusThread(int master, spike2_devices* dev)
 // model=bus: the game's calls on the bus descriptor, handed over by the kernel. The filter is for the
 // game's own system calls only (32-bit ARM numbers); this helper's calls up to the exec pass.
 constexpr int BUS_FD = 200;
+// model=dev: the CPU board's devices sit at the numbers above it, and their ioctl and close calls come here too
+constexpr int SPI_FD = 201, I2C_FD = 202, I2C_FDS = 8, DEV_FD_LAST = I2C_FD + I2C_FDS - 1;
+constexpr uint64_t SPI_TRANSFER_NS = 640000; // 8 bytes at 100 kHz: PAD's PAD_SPI_US
+constexpr uint64_t I2C_BYTE_NS = 90000;      // PAD's PAD_I2C_US, a byte (each message counts two more)
 
 static std::vector<sock_filter> BusFilter()
 {
-   const uint32_t NR_READ = 3, NR_WRITE = 4, NR_OPEN = 5, NR_OPENAT = 322; // ARM EABI
+   const uint32_t NR_READ = 3, NR_WRITE = 4, NR_OPEN = 5, NR_CLOSE = 6, NR_IOCTL = 54, NR_OPENAT = 322; // ARM EABI
    const uint32_t arg0 = offsetof(seccomp_data, args);                     // its low word: the 32-bit argument
+   if (g_devices)
+      return {
+         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPEN, 0, 1),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPENAT, 0, 1),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_READ, 4, 0),   // 8: -> 13
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_WRITE, 3, 0),  // 9: -> 13
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_IOCTL, 6, 0),  // 10: -> 17
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_CLOSE, 5, 0),  // 11: -> 17
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),             // 13: read, write: the bus descriptor only
+         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)BUS_FD, 0, 1),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),             // 17: ioctl, close: the devices' descriptors only
+         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)SPI_FD, 0, 2),
+         BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, (uint32_t)DEV_FD_LAST, 1, 0),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+      };
    return {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
@@ -828,7 +872,7 @@ struct SwitchFeed {
             Log("node bus model: switch id %zu (number %u, board %d input %d, rest %s) %s%s", id, (unsigned)sw.number, (int)sw.node, (int)sw.input,
                sw.restHigh ? "high" : "low", closed ? "closed" : "open", byMechanism ? ", by the board's mechanism" : "");
          }
-         if (sw.node) // board 0 is the CPU board's own inputs: the SPI word, still the shim's
+         if (sw.node || g_devices) // board 0 is the CPU board's own inputs, the SPI word: the shim's unless model=dev
             dev->set_input(sw.node, sw.input, closed ? !sw.restHigh : sw.restHigh);
       }
       first = false;
@@ -844,6 +888,45 @@ struct SwitchFeed {
       }
    }
 };
+
+// The machine's store (I2C slave 0x50) lives in the stage's /data as PAD's shim kept it, one file a
+// title, so the saved-data tar of a run is the same whoever answered the device
+static string StorePath() { return g_stage + "/data/nvram-" + g_title + ".bin"; }
+
+static void StoreLoad(spike2_devices* dev)
+{
+   string from = StorePath();
+   int fd = open(from.c_str(), O_RDONLY);
+   if (fd < 0) {
+      from = g_stage + "/data/nvram.bin"; // the shim's seed for a title with no store of its own
+      fd = open(from.c_str(), O_RDONLY);
+   }
+   if (fd < 0) {
+      Log("CPU board model: no saved store (%s), starting blank", StorePath().c_str());
+      return;
+   }
+   uint8_t* const bytes = dev->i2c_bytes(spike2_devices::I2C_STORE);
+   size_t got = 0;
+   for (ssize_t n; got < spike2_devices::I2C_BYTES && (n = read(fd, bytes + got, spike2_devices::I2C_BYTES - got)) > 0;)
+      got += (size_t)n;
+   close(fd);
+   Log("CPU board model: store loaded from %s (%zu bytes)", from.c_str(), got);
+}
+
+static void StoreSave(spike2_devices* dev)
+{
+   const int fd = open(StorePath().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   if (fd < 0)
+      return;
+   const uint8_t* const bytes = dev->i2c_bytes(spike2_devices::I2C_STORE);
+   for (size_t put = 0; put < spike2_devices::I2C_BYTES;) {
+      const ssize_t n = write(fd, bytes + put, spike2_devices::I2C_BYTES - put);
+      if (n <= 0)
+         break;
+      put += (size_t)n;
+   }
+   close(fd);
+}
 
 static void NotifyThread(int listener, string slave, spike2_devices* dev)
 {
@@ -865,9 +948,54 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    std::vector<unsigned char> respBuf(std::max<size_t>(sizes.seccomp_notif_resp, sizeof(seccomp_notif_resp)));
    unsigned char data[4096];
    bool opened = false, failed = false;
+   // model=dev: an answer to a device call is held for the time the transfer takes on the machine. The
+   // caller waits in its call meanwhile; this thread goes on serving the others
+   struct Held { uint64_t due; std::vector<unsigned char> resp; };
+   std::vector<Held> held;
+   bool i2cOpen[I2C_FDS] = {};
+   const auto send = [&](const unsigned char* resp) {
+      if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, resp) < 0 && errno != ENOENT && !failed) {
+         failed = true; // ENOENT: the caller has gone (a signal); anything else is worth one line
+         Log("node bus model: answering a call failed: %s", strerror(errno));
+      }
+   };
+   // a descriptor of this helper's placed in the game at a number of its choosing, as the call's result
+   const auto place = [&](uint64_t id, const char* path, int number) {
+      const int fd = open(path, O_RDWR | O_NOCTTY);
+      seccomp_notif_addfd add = {};
+      add.id = id;
+      add.srcfd = (uint32_t)fd;
+      add.flags = SECCOMP_ADDFD_FLAG_SETFD;
+      add.newfd = (uint32_t)number;
+      const int got = fd < 0 ? -1 : ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
+      const int e = errno;
+      if (fd >= 0)
+         close(fd);
+      errno = e;
+      return got == number;
+   };
+   if (g_devices) {
+      StoreLoad(dev);
+      dev->on_store_written = [&watch, dev] {
+         watch.storeWrites++;
+         StoreSave(dev);
+      };
+   }
    while (!g_busStop) {
+      uint64_t now = MonoNs(), wake = now + 100000000ull;
+      for (size_t i = 0; i < held.size();) {
+         if (held[i].due <= now) {
+            send(held[i].resp.data());
+            held.erase(held.begin() + (long)i);
+         }
+         else
+            wake = std::min(wake, held[i++].due);
+      }
+      now = MonoNs();
+      const uint64_t wait = wake > now ? wake - now : 0;
+      const timespec timeout = { time_t(wait / 1000000000ull), long(wait % 1000000000ull) };
       pollfd pf = { listener, POLLIN, 0 };
-      if (poll(&pf, 1, 100) <= 0) {
+      if (ppoll(&pf, 1, &timeout, nullptr) <= 0) {
          watch.Report(dev);
          continue;
       }
@@ -880,6 +1008,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       std::fill(respBuf.begin(), respBuf.end(), 0);
       seccomp_notif_resp& r = *reinterpret_cast<seccomp_notif_resp*>(respBuf.data());
       r.id = n.id;
+      uint64_t holdNs = 0;
       const uint32_t a0 = (uint32_t)n.data.args[0], a1 = (uint32_t)n.data.args[1], a2 = (uint32_t)n.data.args[2];
       const pid_t tid = (pid_t)n.pid;
       if (opened && feed.table.empty() && Now() >= nextSearch && game) {
@@ -929,19 +1058,39 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          watch.opens++;
          string path;
          r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE; // every other file is the kernel's business
-         if (GameString(tid, n.data.nr == 5 ? a0 : a1, path) && path == "/dev/ttymxc1") {
-            const int fd = open(slave.c_str(), O_RDWR | O_NOCTTY);
-            seccomp_notif_addfd add = {};
-            add.id = n.id;
-            add.srcfd = (uint32_t)fd;
-            add.flags = SECCOMP_ADDFD_FLAG_SETFD;
-            add.newfd = BUS_FD;
-            const int got = fd < 0 ? -1 : ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
-            const int e = errno;
-            if (fd >= 0)
-               close(fd);
+         const bool named = GameString(tid, n.data.nr == 5 ? a0 : a1, path);
+         if (named && g_devices && path.find("/dev/spidev") != string::npos) {
             r.flags = 0;
-            if (got == BUS_FD) {
+            if (place(n.id, "/dev/null", SPI_FD)) {
+               r.val = SPI_FD;
+               Log("CPU board model: the game opened %s (descriptor %d)", path.c_str(), SPI_FD);
+            }
+            else {
+               r.error = -EIO;
+               Log("CPU board model: the SPI descriptor could not be placed: %s", strerror(errno));
+            }
+         }
+         else if (named && g_devices && path.find("/dev/i2c") != string::npos) {
+            int slot = 0;
+            while (slot < I2C_FDS && i2cOpen[slot])
+               slot++;
+            r.flags = 0;
+            if (slot < I2C_FDS && place(n.id, "/dev/null", I2C_FD + slot)) {
+               i2cOpen[slot] = true;
+               r.val = I2C_FD + slot;
+               if (!watch.i2cOpens++)
+                  Log("CPU board model: the game opened %s (descriptor %d)", path.c_str(), I2C_FD + slot);
+            }
+            else {
+               r.error = slot < I2C_FDS ? -EIO : -EMFILE;
+               Log("CPU board model: an I2C descriptor could not be placed: %s", slot < I2C_FDS ? strerror(errno) : "all of them are open");
+            }
+         }
+         else if (named && path == "/dev/ttymxc1") {
+            const bool got = place(n.id, slave.c_str(), BUS_FD);
+            const int e = errno;
+            r.flags = 0;
+            if (got) {
                r.val = BUS_FD;
                if (!opened)
                   Log("node bus model: the game opened the bus (descriptor %d)", BUS_FD);
@@ -977,14 +1126,97 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
             r.error = -EFAULT;
          watch.calls++;
       }
+      else if (n.data.nr == 6 && g_devices) { // close(fd): the kernel's to do; an I2C number is free again
+         if ((int)a0 >= I2C_FD && (int)a0 <= DEV_FD_LAST)
+            i2cOpen[(int)a0 - I2C_FD] = false;
+         r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+      }
+      else if (n.data.nr == 54 && g_devices && (int)a0 == SPI_FD) { // ioctl(SPI_FD, SPI_IOC_MESSAGE(n), transfers)
+         watch.spiCalls++;
+         if (((a1 >> 8) & 0xffu) == 0x6b && (a1 & 0xffu) == 0 && ((a1 >> 16) & 0x3fffu) >= 32 && a2) {
+            // struct spi_ioc_transfer, 32 bytes: [tx, u64][rx, u64][len, u32] ...
+            const uint32_t msgs = std::min<uint32_t>(((a1 >> 16) & 0x3fffu) / 32, 8);
+            unsigned char xfer[8 * 32];
+            if (GameRead(tid, a2, xfer, msgs * 32)) {
+               for (uint32_t k = 0; k < msgs; k++) {
+                  uint32_t tx, rx, len;
+                  memcpy(&tx, xfer + k * 32, 4);
+                  memcpy(&rx, xfer + k * 32 + 8, 4);
+                  memcpy(&len, xfer + k * 32 + 16, 4);
+                  if (!rx || !len)
+                     continue;
+                  len = std::min<uint32_t>(len, 8); // the cabinet word is all there is to read
+                  uint8_t out[8] = {}, in[8] = {};
+                  if (tx)
+                     GameRead(tid, tx, out, len);
+                  dev->spi_transfer(out, in, len);
+                  if (!GameWrite(tid, rx, in, len))
+                     r.error = -EFAULT;
+               }
+               holdNs = SPI_TRANSFER_NS;
+            }
+            else
+               r.error = -EFAULT;
+         } // mode, word size, speed: accepted
+      }
+      else if (n.data.nr == 54 && g_devices) { // ioctl on an I2C descriptor
+         watch.i2cCalls++;
+         if (a1 == 0x0705 && a2) { // I2C_FUNCS: plain I2C, the SMBus byte and word calls
+            const uint32_t funcs = 0x0001 | 0x00080000 | 0x00200000 | 0x03000000;
+            if (!GameWrite(tid, a2, &funcs, 4))
+               r.error = -EFAULT;
+         }
+         else if (a1 == 0x0707 && a2) { // I2C_RDWR: struct i2c_rdwr_ioctl_data [msgs][nmsgs], struct i2c_msg [addr, u16][flags, u16][len, u16][buf] in 12 bytes
+            uint32_t rdwr[2] = {};
+            if (GameRead(tid, a2, rdwr, 8) && rdwr[1] <= 42) {
+               uint32_t bytes = 0;
+               for (uint32_t i = 0; i < rdwr[1] && !r.error; i++) {
+                  unsigned char m[12];
+                  if (!GameRead(tid, rdwr[0] + i * 12, m, 12)) {
+                     r.error = -EFAULT;
+                     break;
+                  }
+                  uint16_t addr, flags, len;
+                  uint32_t buf;
+                  memcpy(&addr, m, 2);
+                  memcpy(&flags, m + 2, 2);
+                  memcpy(&len, m + 4, 2);
+                  memcpy(&buf, m + 8, 4);
+                  std::vector<uint8_t> b(len);
+                  if (flags & 1) { // I2C_M_RD
+                     dev->i2c_message(addr, true, b.data(), len);
+                     if (!GameWrite(tid, buf, b.data(), len))
+                        r.error = -EFAULT;
+                  }
+                  else if (GameRead(tid, buf, b.data(), len))
+                     dev->i2c_message(addr, false, b.data(), len);
+                  else
+                     r.error = -EFAULT;
+                  bytes += len + 2u;
+               }
+               if (!r.error)
+                  r.val = rdwr[1];
+               holdNs = I2C_BYTE_NS * bytes;
+            }
+            else
+               r.error = -EFAULT;
+         } // I2C_SLAVE and the SMBus calls of the slave at 0x5b: accepted, nothing to hand back
+      }
       else
          r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-      if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, respBuf.data()) < 0 && errno != ENOENT && !failed) {
-         failed = true; // ENOENT: the caller has gone (a signal); anything else is worth one line
-         Log("node bus model: answering a call failed: %s", strerror(errno));
+      if (holdNs) {
+         held.push_back({ MonoNs() + holdNs, respBuf });
+         watch.heldMost = std::max<unsigned long long>(watch.heldMost, held.size());
       }
+      else
+         send(respBuf.data());
       watch.Report(dev);
    }
+   for (const Held& h : held) // nobody is left waiting in a call
+      send(h.resp.data());
+   dev->on_store_written = nullptr; // these name this thread's own objects
+   dev->mechanisms().on_switch = nullptr;
+   dev->mechanisms().switch_id = nullptr;
    close(listener);
 }
 
@@ -1129,7 +1361,8 @@ int main(int argc, char** argv)
    for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
       if (!strncmp(argv[i], "model=", 6)) {
-         modelBus = strstr(argv[i] + 6, "bus") != nullptr;
+         g_devices = strstr(argv[i] + 6, "dev") != nullptr;
+         modelBus = g_devices || strstr(argv[i] + 6, "bus") != nullptr;
          modelPty = strstr(argv[i] + 6, "pty") != nullptr;
          pollChanged = strstr(argv[i] + 6, "changed") != nullptr;
       }
@@ -1161,7 +1394,8 @@ int main(int argc, char** argv)
    // and no library has to change while the model is being proven. Arguments win.
    if (const auto it = extra.find("PAD_HELPER_MODEL"); it != extra.end()) {
       if (!modelBus && !modelPty) {
-         modelBus = it->second.find("bus") != string::npos;
+         g_devices = it->second.find("dev") != string::npos;
+         modelBus = g_devices || it->second.find("bus") != string::npos;
          modelPty = it->second.find("pty") != string::npos;
          pollChanged = it->second.find("changed") != string::npos;
       }
@@ -1177,7 +1411,7 @@ int main(int argc, char** argv)
       Log("shim for this run: %s%s", shimFile.c_str(), ok ? "" : " (COULD NOT BE COPIED)");
       if (!ok && (modelBus || modelPty)) {
          Log("node bus: the stage's own shim answers it, the device model is not used");
-         modelBus = modelPty = false;
+         modelBus = modelPty = g_devices = false;
       }
    }
    {
