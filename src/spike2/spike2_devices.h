@@ -15,6 +15,8 @@
 //            does not answer
 #pragma once
 
+#include "spike2_publish.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -59,8 +61,14 @@ public:
 	bool input(uint8_t node, uint8_t position) const;
 	const uint8_t *inputs(uint8_t node) const { return m_nodes[node & 63].inputs; } // the eight bytes GetInputState answers with
 
-	// Every addressed frame a board accepted, after its checksum was verified: coils, LEDs, motors.
-	// The later steps of Phase 2 decode them here; until then the host can watch them.
+	// What the boards were told, as the block the library's bridge reads (LED levels, coil fires and
+	// times, coil rules): every addressed frame with a good checksum is decoded into it, whether or not
+	// a board answers at that address, as PAD's shim does
+	spike2_publisher &published() { return m_pub; }
+	const spike2_publisher &published() const { return m_pub; }
+
+	// Every addressed frame a present board accepted, after its checksum was verified, for a host that
+	// wants to watch them
 	std::function<void(uint64_t now_ns, uint8_t node, uint8_t cmd, const uint8_t *data, size_t n)> on_frame;
 	// One line per message the model did not understand, once per kind
 	std::function<void(const std::string &)> on_note;
@@ -100,4 +108,5 @@ private:
 	std::deque<uint8_t> m_reply;
 	std::vector<uint32_t> m_noted;
 	counters m_stats;
+	spike2_publisher m_pub;
 };

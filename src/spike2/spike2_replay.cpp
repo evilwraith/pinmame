@@ -9,7 +9,10 @@
 // switch read (the rig held switches down). For those the tool feeds the model what the shim
 // answered, so everything after them is compared on the same state.
 //
-// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp
+// A recording made with the rec2 shim also carries what the shim published (its padled block, as the
+// bytes that changed before each bus write): the model's block is compared with it at every such point.
+//
+// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp spike2_publish.cpp
 
 #include "spike2_devices.h"
 
@@ -55,6 +58,60 @@ std::string hex(const std::vector<uint8_t> &v, size_t most = 40)
 
 struct tally { uint64_t n = 0, same = 0, form = 0; std::string first_diff; };
 
+// The published block (spike2_padled.h), field by field, for the comparison with the shim's own ('L'
+// records of a rec2 recording). Times are compared within a few ms: the shim read its clock when it
+// decoded a frame, the replay has the time the frame was recorded at.
+struct field { const char *name; size_t off, len; int unit; enum { bytes, ms32, fades, skip } how; };
+#define F(m, how) { #m, offsetof(spike2_padled, m), sizeof(spike2_padled::m), 1, field::how }
+const field FIELDS[] = {
+	F(magic, bytes), F(version, bytes), F(gen, bytes), F(decoded, bytes), F(skipped, bytes), F(val, bytes), F(coil, bytes), F(lvl, bytes), F(coil_gen, bytes),
+	F(coil_decoded, bytes), F(fade_head, bytes), F(fade, fades), F(seen, bytes), F(wide_decoded, bytes), F(wide_skipped, bytes),
+	F(drive_t0, skip), F(drive_tps, bytes), F(drive_until, ms32), F(drive_pulse_t, bytes), F(drive_hold_t, bytes),
+	F(drive_pulse_pwr, bytes), F(drive_hold_pwr, bytes), F(drive_fires, bytes), F(drive_offs, bytes), F(drive_rule_fires, bytes),
+	F(hi, bytes), F(rule_pwr, bytes), F(rule_in, bytes), F(rule_sets, bytes),
+	F(step_cfg, skip), F(step_pos, skip), // the motors: step (d)
+	F(mag_mode, bytes),
+};
+#undef F
+constexpr uint32_t MS_SLACK = 5;
+
+uint32_t u32at(const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+
+// The first place a field differs, "" when it does not
+std::string field_diff(const field &f, const uint8_t *shim, const uint8_t *model)
+{
+	char line[200];
+	if (f.how == field::skip) return "";
+	if (f.how == field::bytes) {
+		if (!std::memcmp(shim + f.off, model + f.off, f.len)) return "";
+		size_t i = 0;
+		while (shim[f.off + i] == model[f.off + i]) i++;
+		if (f.len <= 4) std::snprintf(line, sizeof(line), "shim %u, model %u", u32at(shim + f.off), u32at(model + f.off));
+		else std::snprintf(line, sizeof(line), "at [%zu] (of %zu): shim %02x, model %02x", i, f.len, shim[f.off + i], model[f.off + i]);
+		return line;
+	}
+	if (f.how == field::ms32) {
+		for (size_t i = 0; i < f.len; i += 4) {
+			const uint32_t a = u32at(shim + f.off + i), b = u32at(model + f.off + i);
+			if ((a == 0) != (b == 0) || (a > b ? a - b : b - a) > MS_SLACK) {
+				std::snprintf(line, sizeof(line), "at [%zu]: shim %u, model %u", i / 4, a, b);
+				return line;
+			}
+		}
+		return "";
+	}
+	for (size_t i = 0; i < f.len; i += 12) { // fades: [ms][node, start, end, from, to, rise, fall, pad]
+		const uint32_t a = u32at(shim + f.off + i), b = u32at(model + f.off + i);
+		if (std::memcmp(shim + f.off + i + 4, model + f.off + i + 4, 8) || (a > b ? a - b : b - a) > MS_SLACK) {
+			std::snprintf(line, sizeof(line), "entry %zu: shim %u ms %s, model %u ms %s", i / 12, a,
+				hex(std::vector<uint8_t>(shim + f.off + i + 4, shim + f.off + i + 12)).c_str(), b,
+				hex(std::vector<uint8_t>(model + f.off + i + 4, model + f.off + i + 12)).c_str());
+			return line;
+		}
+	}
+	return "";
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -77,12 +134,41 @@ int main(int argc, char **argv)
 	dev.on_note = [&](const std::string &s) { notes.push_back(s); };
 	const std::vector<record> recs = load(argv[1]);
 
+	// the published block: PAD's shim v0.4.0 counts coil fires on boards 8 and 9 only
+	dev.published().set_coil_count_as_shim(true);
+	std::vector<uint8_t> shim_block(spike2_padled::BYTES, 0);
+	const uint8_t *model_block = reinterpret_cast<const uint8_t *>(&dev.published().block());
+	bool block_moved = false;
+	uint64_t snapshots = 0, snapshots_differ = 0;
+	struct field_tally { uint64_t differ = 0; uint32_t first_ms = 0, last_ms = 0; std::string first; };
+	std::map<std::string, field_tally> block_by;
+
 	// the node bus as request / answer pairs: a write, then every read up to the next write
 	std::map<std::string, tally> by;
 	uint64_t frames = 0, same = 0, form = 0, differ = 0;
 	for (size_t i = 0; i < recs.size(); i++) {
 		const record &w = recs[i];
+		if (w.cls == 'T' && w.kind == 'L') { // bytes of the shim's block that changed before this point
+			if (w.aux + w.payload.size() <= shim_block.size()) std::memcpy(shim_block.data() + w.aux, w.payload.data(), w.payload.size());
+			block_moved = true;
+			continue;
+		}
 		if (w.cls != 'T' || w.kind != 'w') continue;
+		if (block_moved) { // the shim's block as it stood before this write: the model has seen the same frames
+			block_moved = false;
+			snapshots++;
+			bool any = false;
+			for (const field &f : FIELDS) {
+				const std::string d = field_diff(f, shim_block.data(), model_block);
+				if (d.empty()) continue;
+				any = true;
+				field_tally &t = block_by[f.name];
+				if (!t.differ++) { t.first_ms = w.ms; t.first = d; }
+				t.last_ms = w.ms;
+				if (verbose) std::printf("block %u ms  %s: %s\n", w.ms, f.name, d.c_str());
+			}
+			snapshots_differ += any;
+		}
 		std::vector<uint8_t> shim;
 		for (size_t j = i + 1; j < recs.size() && !(recs[j].cls == 'T' && recs[j].kind == 'w'); j++)
 			if (recs[j].cls == 'T' && recs[j].kind == 'r') shim.insert(shim.end(), recs[j].payload.begin(), recs[j].payload.end());
@@ -127,5 +213,19 @@ int main(int argc, char **argv)
 		dev.boards().size(), (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge,
 		(unsigned long long)c.unanswered, (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled);
 	for (const std::string &s : notes) std::printf("note: %s\n", s.c_str());
-	return differ ? 1 : 0;
+	if (snapshots) {
+		std::printf("published block: %llu snapshots of the shim's block compared, %llu with a difference\n",
+			(unsigned long long)snapshots, (unsigned long long)snapshots_differ);
+		for (const field &f : FIELDS) {
+			const auto it = block_by.find(f.name);
+			if (f.how == field::skip) std::printf("  %-16s not compared\n", f.name);
+			else if (it == block_by.end()) std::printf("  %-16s same\n", f.name);
+			else std::printf("  %-16s DIFFERS in %llu snapshots, %u to %u ms; first: %s\n", f.name, (unsigned long long)it->second.differ,
+				it->second.first_ms, it->second.last_ms, it->second.first.c_str());
+		}
+		const spike2_padled &b = dev.published().block();
+		std::printf("  model at the end: gen %u, %u LED levels decoded, %u skipped, %u wide frames (%u refused), %u coil fires, %u coil commands, %u offs, %u rules\n",
+			b.gen, b.decoded, b.skipped, b.wide_decoded, b.wide_skipped, b.coil_decoded, b.drive_fires, b.drive_offs, b.rule_sets);
+	}
+	return differ || snapshots_differ ? 1 : 0;
 }

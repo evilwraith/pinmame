@@ -528,6 +528,20 @@ struct BusWatch {
          (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge, (unsigned long long)c.unanswered,
          (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled, calls, bytesIn, bytesOut, opens,
          fired.empty() ? " none" : fired.c_str());
+      const spike2_padled& b = dev->published().block();
+      unsigned lit = 0, seen = 0, rules = 0;
+      for (unsigned node = 0; node < spike2_padled::NODES; node++) {
+         for (unsigned i = 0; i < spike2_padled::IDX; i++) {
+            lit += b.val[node][i] ? 1 : 0;
+            seen += b.seen[node][i] ? 1 : 0;
+         }
+         for (unsigned i = 0; i < spike2_padled::COILS; i++)
+            rules += b.rule_pwr[node][i] ? 1 : 0;
+      }
+      Log("node bus model published: magic %s, %u LED levels decoded (%u frames of the wide family, %u refused, %u skipped), %u of %u LEDs lit, "
+          "%u coil fires, %u coil commands, %u offs, %u coils under a board rule",
+         b.magic == spike2_padled::MAGIC ? "written" : "not yet", b.decoded, b.wide_decoded, b.wide_skipped, b.skipped, lit, seen,
+         b.coil_decoded, b.drive_fires, b.drive_offs, rules);
    }
 };
 
@@ -1095,11 +1109,31 @@ int main(int argc, char** argv)
    Log("title %s, base %s, stage %s, uid %d (spike2-run)", g_title.c_str(), g_base.c_str(), g_stage.c_str(), (int)getuid());
    std::thread(Prefetch).detach();
    Prepare();
+   std::map<string, string> extra = ConfEnv();
+   // A title can opt into the device model from its own folder (<title>.conf: HELPER_MODEL=bus and
+   // HELPER_SHIM=<a file in that folder>, the shim that leaves the node bus alone), so that no cart
+   // and no library has to change while the model is being proven. Arguments win.
+   if (const auto it = extra.find("PAD_HELPER_MODEL"); it != extra.end()) {
+      if (!modelBus && !modelPty) {
+         modelBus = it->second.find("bus") != string::npos;
+         modelPty = it->second.find("pty") != string::npos;
+         pollChanged = it->second.find("changed") != string::npos;
+      }
+      extra.erase(it);
+   }
+   if (const auto it = extra.find("PAD_HELPER_SHIM"); it != extra.end()) {
+      if (shimFile.empty() && !it->second.empty())
+         shimFile = g_base + '/' + it->second;
+      extra.erase(it);
+   }
    if (!shimFile.empty()) {
       const bool ok = CopyFile(shimFile, g_stage + "/lib/hwshim.so");
       Log("shim for this run: %s%s", shimFile.c_str(), ok ? "" : " (COULD NOT BE COPIED)");
+      if (!ok && (modelBus || modelPty)) {
+         Log("node bus: the stage's own shim answers it, the device model is not used");
+         modelBus = modelPty = false;
+      }
    }
-   std::map<string, string> extra = ConfEnv();
    {
       string all;
       for (const auto& [k, v] : extra)
@@ -1168,6 +1202,19 @@ int main(int argc, char** argv)
          close(s);
       if (pollChanged)
          dev.set_poll_mode(spike2_devices::poll_mode::changed);
+      // what the boards are told (LED levels, coils, coil rules) goes into the block the library reads:
+      // written here now, where PAD's shim wrote it from inside the game
+      {
+         const string path = g_stage + "/dump/padled";
+         const int fd = open(path.c_str(), O_RDWR);
+         void* const m = fd >= 0 ? mmap(nullptr, spike2_padled::BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+         if (fd >= 0)
+            close(fd);
+         if (m != MAP_FAILED)
+            dev.published().attach(static_cast<spike2_padled*>(m));
+         else
+            Log("node bus model: %s could not be mapped (%s): lights and coils are not published", path.c_str(), strerror(errno));
+      }
       Log("node bus: answered here by the device model, %s (%s)", modelBus ? "its calls trapped" : "over the pty",
          pollChanged ? "a poll names a board whose inputs changed" : "a poll names every board in turn");
       if (modelPty)

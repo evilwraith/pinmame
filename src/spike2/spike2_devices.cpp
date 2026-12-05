@@ -72,6 +72,7 @@ void spike2_devices::add_board(const board &b)
 	m_nodes[b.node].board = m_boards.size();
 	m_boards.push_back(b);
 	m_poll_order.push_back(b.node);
+	if (b.type == "magsensornode") m_pub.set_mag_sensor(b.node);
 }
 
 void spike2_devices::set_absent(uint8_t node, bool status_only)
@@ -207,6 +208,7 @@ void spike2_devices::frame(const uint8_t *p, size_t n, uint64_t now_ns)
 		return;
 	}
 	m_stats.frames++;
+	m_pub.frame(p, n, uint32_t(now_ns / 1000000u));
 	node_state &s = m_nodes[node];
 	// node 0 is every board at once (a broadcast, never answered); a board that is not there is silence,
 	// which is how the game finds out which of the 31 addresses are fitted
