@@ -838,6 +838,19 @@ uint32_t ProcBridge::ReadAudio(uint8_t* dst, uint32_t maxBytes)
    if (available == 0)
       return 0;
 
+   // A writer behind the reader is not an overrun, it is a counter caught while it was being written: nothing is
+   // new, and the next poll reads it whole. The game's side wrote these words with Python's struct.pack_into,
+   // which clears the destination before it packs, so now and then this read saw 0. Taken as "4 GB ahead", that
+   // went into the resync below twice in a row (once on the 0, once on the real value against the read index the
+   // first had left) and handed out 8 KB of the ring's oldest sound and then the newest 200 ms again: about
+   // 225 ms more sound than was made, two to three times a minute on the cabinets (HDP, 2026-12-04). The runtime
+   // writes the word in one piece since then; this guard is for a runtime that does not, and for any other tear.
+   // A true overrun is far from this range: 2 GB is over three hours of sound against a ring of 370 ms.
+   if (available > 0x80000000u) {
+      m_tornReads++;
+      return 0;
+   }
+
    // Anything beyond a short backlog is stale and must be thrown away, not
    // played. When VPX's script thread stalls, the child keeps mixing at
    // wall-clock rate and the ring fills; handing all of that to the audio
