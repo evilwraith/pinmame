@@ -25,8 +25,13 @@
 // A recording made with the rec2 shim also carries what the shim published (its padled block, as the
 // bytes that changed before each bus write): the model's block is compared with it at every such point.
 //
-// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp spike2_publish.cpp spike2_motors.cpp
+// spike2_replay boards <game binary> <folder of its .hex files> [<node list>]: the title's boards as
+// spike2_boards reads them from the title, one line each, and with a list of PAD's nbdir.py every
+// field the model answers with compared against it.
+//
+// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp spike2_publish.cpp spike2_motors.cpp spike2_boards.cpp
 
+#include "spike2_boards.h"
 #include "spike2_devices.h"
 
 #include <algorithm>
@@ -138,8 +143,45 @@ std::string field_diff(const field &f, const uint8_t *shim, const uint8_t *model
 
 } // namespace
 
+// The boards read from the title, and against a list of nbdir.py's
+int boards(int argc, char **argv)
+{
+	spike2_board_list list;
+	std::string error;
+	if (!spike2_read_boards(argv[2], argv[3], list, error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 2; }
+	for (const spike2_board_list::row &r : list.boards)
+		std::printf("node=%u type=%s code=%u part=0x%08x partno=%u class=%u variant=0x%02x hexver=%u.%u.%u hex=%s group=%u name=%s\n", r.board.node, r.board.type.c_str(), r.code,
+			r.board.part, r.board.part_number, r.cls, r.board.variant, r.board.version[0], r.board.version[1], r.board.version[2], r.file.c_str(), r.group, r.board.name.c_str());
+	for (const std::string &s : list.left_out) std::printf("# left out: %s\n", s.c_str());
+	if (argc < 5) return 0;
+	spike2_devices pad;
+	if (!pad.load_node_list(argv[4], error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 2; }
+	unsigned apart = 0;
+	const auto differ = [&](unsigned node, const char *what, const std::string &ours, const std::string &theirs) {
+		std::printf("DIFFERENT node %u %s: the title %s, the list %s\n", node, what, ours.c_str(), theirs.c_str());
+		apart++;
+	};
+	const auto hex = [](uint32_t v) { char s[16]; std::snprintf(s, sizeof(s), "0x%x", v); return std::string(s); };
+	for (const spike2_board_list::row &r : list.boards) {
+		const spike2_devices::board &a = r.board;
+		const auto it = std::find_if(pad.boards().begin(), pad.boards().end(), [&](const spike2_devices::board &b) { return b.node == a.node; });
+		if (it == pad.boards().end()) { differ(a.node, "board", a.type, "none"); continue; }
+		if (a.type != it->type) differ(a.node, "type", a.type, it->type);
+		if (a.part != it->part) differ(a.node, "processor", hex(a.part), hex(it->part));
+		if (a.part_number != it->part_number) differ(a.node, "part number", std::to_string(a.part_number), std::to_string(it->part_number));
+		if (a.variant != it->variant) differ(a.node, "variant", hex(a.variant), hex(it->variant));
+		if (std::memcmp(a.version, it->version, 3)) differ(a.node, "version", hex(a.version[0] << 16 | a.version[1] << 8 | a.version[2]), hex(it->version[0] << 16 | it->version[1] << 8 | it->version[2]));
+		if (a.name != it->name) differ(a.node, "name", a.name, it->name);
+	}
+	for (const spike2_devices::board &b : pad.boards())
+		if (std::none_of(list.boards.begin(), list.boards.end(), [&](const spike2_board_list::row &r) { return r.board.node == b.node; })) differ(b.node, "board", "none", b.type);
+	std::printf("%zu boards from the title, %zu in the list, %u fields apart\n", list.boards.size(), pad.boards().size(), apart);
+	return apart ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 4 && !std::strcmp(argv[1], "boards")) return boards(argc, argv);
 	if (argc < 3) { std::fprintf(stderr, "usage: spike2_replay <bus.rec> <node list> [-v]\n"); return 2; }
 	bool verbose = false, seeded = false;
 	spike2_devices dev;

@@ -78,6 +78,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#include "spike2_boards.h"
 #include "spike2_devices.h"
 
 namespace fs = std::filesystem;
@@ -461,14 +462,31 @@ static pid_t StartHost(std::map<string, string> extra)
 static std::atomic<bool> g_busStop { false };
 static bool g_devices = false; // model=dev: the CPU board's own devices are answered here as well
 
-// The boards are the list PAD's nbdir.py wrote into the stage; the boards a machine lacks are the conf's
-// NB_SILENT and NB_SILENT_FF, as the shim reads them.
+// The boards are read from the title: its game binary names them and its firmware files say what they
+// run (spike2_boards.h). The boards a machine lacks are the conf's NB_SILENT and NB_SILENT_FF, as the
+// shim reads them.
 static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
 {
    string error;
-   if (!dev.load_node_list(g_stage + "/dump/tables/" + g_title + "/node_ident.txt", error)) {
-      Log("node bus model: %s", error.c_str());
-      return false;
+   spike2_board_list title;
+   const string tree = g_base + '/' + g_title;
+   if (spike2_read_boards(tree + "/game", tree, title, error)) {
+      for (const spike2_board_list::row& r : title.boards) {
+         dev.add_board(r.board);
+         Log("node bus model: node %u %s (%s), %u.%u.%u variant %02x from %s", r.board.node, r.board.type.c_str(), r.board.name.c_str(), r.board.version[0], r.board.version[1],
+            r.board.version[2], r.board.variant, r.file.c_str());
+      }
+      for (const string& s : title.left_out)
+         Log("node bus model: left out: %s", s.c_str());
+   } else {
+      // A binary the search does not read: the list PAD's nbdir.py wrote into the stage, when there is one
+      Log("node bus model: the title's boards were not read (%s)", error.c_str());
+      const string list = g_stage + "/dump/tables/" + g_title + "/node_ident.txt";
+      if (!dev.load_node_list(list, error)) {
+         Log("node bus model: %s", error.c_str());
+         return false;
+      }
+      Log("node bus model: boards from %s", list.c_str());
    }
    const auto list = [&](const char* key) {
       std::vector<int> out;

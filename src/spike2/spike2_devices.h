@@ -51,10 +51,11 @@ public:
 		std::string name;
 	};
 
-	// The title's boards. Until the model reads them from the title itself (plan, Phase 2 step 1) they
-	// come from the list PAD's nbdir.py writes: one "node=N type=... part=0x... partno=... variant=0x..
-	// hexver=a.b.c ... name=..." line per board. Lines starting with '#' name boards the list leaves
-	// out; "# skipped node=N ... type=magsensornode" boards are on the bus all the same and are kept.
+	// The title's boards: add_board for each one spike2_boards reads from the title, or the list PAD's
+	// nbdir.py writes of them (what a recording of the shim was made with): one "node=N type=...
+	// part=0x... partno=... variant=0x.. hexver=a.b.c ... name=..." line per board. Lines starting with
+	// '#' name boards the list leaves out; "# skipped node=N ... type=magsensornode" boards are on the
+	// bus all the same and are kept.
 	bool load_node_list(const std::string &path, std::string &error);
 	void add_board(const board &b);
 	const std::vector<board> &boards() const { return m_boards; }
