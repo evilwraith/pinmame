@@ -36,6 +36,9 @@ public:
 
 	// One addressed frame, checksum verified, as the game wrote it: [0x80 | node][n][cmd] ... [sum][answer length]
 	void frame(const uint8_t *p, size_t n, uint32_t now_ms);
+	// Where a board's stepper (or a motor run to a named input) is: step_pos, and its bit in step_cfg.
+	// The mechanisms' model (spike2_motors) calls this; nothing is written before the block carries its magic
+	void stepper(unsigned node, unsigned k, int32_t pos);
 
 private:
 	static constexpr unsigned N = spike2_padled::NODES, I = spike2_padled::IDX;

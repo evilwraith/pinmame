@@ -203,6 +203,13 @@ void spike2_publisher::attach(spike2_padled *block)
 // The shim maps the block the first time a frame has something to publish, and writes the magic then;
 // the library's bridge takes the magic for "the game is talking to its boards" (spike2_ready). Until
 // then nothing is written, as in the shim, whose writes all wait for the mapping.
+void spike2_publisher::stepper(unsigned node, unsigned k, int32_t pos)
+{
+	if (!m_mapped || node >= N || k >= 4) return;
+	m_b->step_pos[node][k] = pos;
+	m_b->step_cfg[node] |= uint8_t(1u << k);
+}
+
 void spike2_publisher::led_map_now()
 {
 	m_mapped = true;

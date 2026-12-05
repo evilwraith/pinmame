@@ -208,7 +208,9 @@ void spike2_devices::frame(const uint8_t *p, size_t n, uint64_t now_ns)
 		return;
 	}
 	m_stats.frames++;
-	m_pub.frame(p, n, uint32_t(now_ns / 1000000u));
+	const uint32_t now_ms = uint32_t(now_ns / 1000000u);
+	m_pub.frame(p, n, now_ms);
+	m_mot.frame(p, n, now_ms);
 	node_state &s = m_nodes[node];
 	// node 0 is every board at once (a broadcast, never answered); a board that is not there is silence,
 	// which is how the game finds out which of the 31 addresses are fitted
@@ -233,9 +235,12 @@ void spike2_devices::frame(const uint8_t *p, size_t n, uint64_t now_ns)
 		note_once(0xfffc0000u | cmd, "node bus: answer longer than any known: " + hex_bytes(p, n));
 		return;
 	}
+	if (m_mot.status(p, n, r, want, now_ms)) { reply(r, want); return; } // a motor's or a stepper's own state
 	switch (cmd) {
 	case 0x11: // GetInputState: eight input bytes (input i = byte i / 8, bit i % 8), then a u16 the game does not use
+		if (want >= 8) m_mot.scan(node, now_ms); // a mechanism that has arrived closes its switch before the read
 		std::memcpy(r, s.inputs, std::min<size_t>(want, 8));
+		if (want >= 8) m_mot.scanned(node, s.inputs);
 		s.inputs_changed = false;
 		break;
 	case 0xfe: // GetVersion: [0: running its application][major][minor][patch][MCU part ID, 4][tick rate, u16][variant]

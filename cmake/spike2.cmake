@@ -55,7 +55,8 @@ function(pinmame_enable_spike2 target)
    if(NOT TARGET spike2-run)
       add_executable(spike2-run ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_run.cpp
          ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_devices.cpp
-         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_publish.cpp)
+         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_publish.cpp
+         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_motors.cpp)
       set_target_properties(spike2-run PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
       target_link_options(spike2-run PRIVATE -static)
       target_link_libraries(spike2-run PRIVATE pthread)

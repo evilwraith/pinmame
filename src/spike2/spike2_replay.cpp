@@ -1,5 +1,5 @@
 // license:BSD-3-Clause
-// spike2_replay <bus.rec> <node list> [-v] [absent=<node>,<node>] [status=<node>,...]: a recording of one game's device traffic, replayed through
+// spike2_replay <bus.rec> <node list> [-v] [absent=<node>,<node>] [status=<node>,...] [padmap=<file>]: a recording of one game's device traffic, replayed through
 // the device model, every answer compared with the one PAD's shim gave (Phase 2 of
 // backport/spike2-pinmame-driver-plan.md; the recording comes from a `record` build of the shim,
 // backport/tools/spike2-probe/phase0/p0patch.py, and busrec.py reads the same file).
@@ -9,10 +9,16 @@
 // switch read (the rig held switches down). For those the tool feeds the model what the shim
 // answered, so everything after them is compared on the same state.
 //
+// A board's mechanisms (spike2_motors) move switches, and the shim's switch reads carry the result: at
+// every read the level of each input a mechanism has moved is set beside the model's state of it. The
+// recording does not say at which level a switch reads closed, so the tally is given both ways; a
+// mechanism that is modelled as the shim's moves in step with one of them. padmap= gives the title's
+// switch ids ("swid <node> <input> <id>" lines), which the sweep between two stops asks for.
+//
 // A recording made with the rec2 shim also carries what the shim published (its padled block, as the
 // bytes that changed before each bus write): the model's block is compared with it at every such point.
 //
-// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp spike2_publish.cpp
+// Build: g++ -std=c++17 -O2 -o spike2_replay spike2_replay.cpp spike2_devices.cpp spike2_publish.cpp spike2_motors.cpp
 
 #include "spike2_devices.h"
 
@@ -61,7 +67,7 @@ struct tally { uint64_t n = 0, same = 0, form = 0; std::string first_diff; };
 // The published block (spike2_padled.h), field by field, for the comparison with the shim's own ('L'
 // records of a rec2 recording). Times are compared within a few ms: the shim read its clock when it
 // decoded a frame, the replay has the time the frame was recorded at.
-struct field { const char *name; size_t off, len; int unit; enum { bytes, ms32, fades, skip } how; };
+struct field { const char *name; size_t off, len; int unit; enum { bytes, ms32, fades, steps, skip } how; };
 #define F(m, how) { #m, offsetof(spike2_padled, m), sizeof(spike2_padled::m), 1, field::how }
 const field FIELDS[] = {
 	F(magic, bytes), F(version, bytes), F(gen, bytes), F(decoded, bytes), F(skipped, bytes), F(val, bytes), F(coil, bytes), F(lvl, bytes), F(coil_gen, bytes),
@@ -69,11 +75,12 @@ const field FIELDS[] = {
 	F(drive_t0, skip), F(drive_tps, bytes), F(drive_until, ms32), F(drive_pulse_t, bytes), F(drive_hold_t, bytes),
 	F(drive_pulse_pwr, bytes), F(drive_hold_pwr, bytes), F(drive_fires, bytes), F(drive_offs, bytes), F(drive_rule_fires, bytes),
 	F(hi, bytes), F(rule_pwr, bytes), F(rule_in, bytes), F(rule_sets, bytes),
-	F(step_cfg, skip), F(step_pos, skip), // the motors: step (d)
+	F(step_cfg, bytes), F(step_pos, steps),
 	F(mag_mode, bytes),
 };
 #undef F
 constexpr uint32_t MS_SLACK = 5;
+constexpr int32_t STEP_SLACK = 100; // a position on its way is a function of the time it was asked at
 
 uint32_t u32at(const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 
@@ -89,6 +96,16 @@ std::string field_diff(const field &f, const uint8_t *shim, const uint8_t *model
 		if (f.len <= 4) std::snprintf(line, sizeof(line), "shim %u, model %u", u32at(shim + f.off), u32at(model + f.off));
 		else std::snprintf(line, sizeof(line), "at [%zu] (of %zu): shim %02x, model %02x", i, f.len, shim[f.off + i], model[f.off + i]);
 		return line;
+	}
+	if (f.how == field::steps) {
+		for (size_t i = 0; i < f.len; i += 4) {
+			const int32_t a = int32_t(u32at(shim + f.off + i)), b = int32_t(u32at(model + f.off + i));
+			if ((a > b ? a - b : b - a) > STEP_SLACK) {
+				std::snprintf(line, sizeof(line), "at [%zu]: shim %d, model %d", i / 4, a, b);
+				return line;
+			}
+		}
+		return "";
 	}
 	if (f.how == field::ms32) {
 		for (size_t i = 0; i < f.len; i += 4) {
@@ -123,8 +140,18 @@ int main(int argc, char **argv)
 	if (!dev.load_node_list(argv[2], error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 2; }
 	// absent= and status= are a title's NB_SILENT and NB_SILENT_FF (its .conf): boards this machine lacks
 	std::vector<int> absent, status;
+	std::map<unsigned, unsigned> swids; // node * 64 + input -> the title's switch id
 	for (int i = 3; i < argc; i++) {
 		if (!std::strcmp(argv[i], "-v")) { verbose = true; continue; }
+		if (!std::strncmp(argv[i], "padmap=", 7)) {
+			std::ifstream in(argv[i] + 7);
+			std::string word;
+			unsigned node, input, id;
+			for (std::string line; std::getline(in, line);)
+				if (std::sscanf(line.c_str(), "swid %u %u %u", &node, &input, &id) == 3 && node < 64 && input < 64) swids[node * 64 + input] = id;
+			if (swids.empty()) { std::fprintf(stderr, "no swid line in %s\n", argv[i] + 7); return 2; }
+			continue;
+		}
 		const bool a = !std::strncmp(argv[i], "absent=", 7), s = !std::strncmp(argv[i], "status=", 7);
 		if (!a && !s) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
 		for (const char *p = argv[i] + 7; *p;) { char *e; const long v = std::strtol(p, &e, 10); if (e == p) break; (a ? absent : status).push_back(int(v)); p = *e ? e + 1 : e; }
@@ -133,6 +160,19 @@ int main(int argc, char **argv)
 	std::vector<std::string> notes;
 	dev.on_note = [&](const std::string &s) { notes.push_back(s); };
 	const std::vector<record> recs = load(argv[1]);
+
+	// the mechanisms: what they say, and the inputs they move beside the shim's reads of them
+	struct moved { int made = -1; uint64_t edges = 0, reads = 0, closed_high = 0, closed_low = 0; uint32_t last_ms = 0; bool last_agree[2] = { true, true }; uint64_t runs[2] = {}; };
+	std::map<unsigned, moved> moves;
+	std::vector<std::string> mech_notes;
+	dev.mechanisms().on_note = [&](const std::string &s) { mech_notes.push_back(s); };
+	dev.mechanisms().on_switch = [&](uint8_t node, uint8_t input, bool made) {
+		moved &m = moves[node * 64u + input];
+		if (m.made != int(made)) m.edges++;
+		m.made = made;
+	};
+	if (!swids.empty())
+		dev.mechanisms().switch_id = [&](uint8_t node, uint8_t input) { const auto it = swids.find(node * 64u + input); return it == swids.end() ? 0u : it->second; };
 
 	// the published block: PAD's shim v0.4.0 counts coil fires on boards 8 and 9 only
 	dev.published().set_coil_count_as_shim(true);
@@ -183,6 +223,17 @@ int main(int argc, char **argv)
 		dev.bus_write(q.data(), q.size(), uint64_t(w.ms) * 1000000ull);
 		std::vector<uint8_t> model(dev.bus_readable());
 		dev.bus_read(model.data(), model.size());
+		if (addressed && cmd == 0x11 && shim.size() >= 8) // the inputs a mechanism has moved, as the shim read them just now
+			for (auto &kv : moves) {
+				if (kv.first / 64 != node || kv.second.made < 0) continue;
+				moved &m = kv.second;
+				const unsigned pos = kv.first % 64;
+				const bool high = (shim[pos >> 3] >> (pos & 7)) & 1;
+				m.reads++;
+				const bool agree[2] = { high == bool(m.made), high != bool(m.made) };
+				(agree[0] ? m.closed_high : m.closed_low)++;
+				for (int k = 0; k < 2; k++) { if (!agree[k] && m.last_agree[k]) m.runs[k]++; m.last_agree[k] = agree[k]; }
+			}
 		char key[32];
 		if (is_poll) std::snprintf(key, sizeof(key), "poll");
 		else if (addressed) std::snprintf(key, sizeof(key), "%02x", cmd);
@@ -213,6 +264,14 @@ int main(int argc, char **argv)
 		dev.boards().size(), (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge,
 		(unsigned long long)c.unanswered, (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled);
 	for (const std::string &s : notes) std::printf("note: %s\n", s.c_str());
+	for (const std::string &s : mech_notes) std::printf("mechanism: %s\n", s.c_str());
+	for (const auto &kv : moves) {
+		const moved &m = kv.second;
+		const int k = m.closed_high >= m.closed_low ? 0 : 1; // the reading that fits
+		std::printf("moved input: node %u input %u (switch id %u): %llu edges in the model, %llu reads by the shim: closed reads %s in %llu, the other way in %llu (%llu stretches)\n",
+			kv.first / 64, kv.first % 64, swids.count(kv.first) ? swids[kv.first] : 0, (unsigned long long)m.edges, (unsigned long long)m.reads,
+			k ? "low" : "high", (unsigned long long)(k ? m.closed_low : m.closed_high), (unsigned long long)(k ? m.closed_high : m.closed_low), (unsigned long long)m.runs[k]);
+	}
 	if (snapshots) {
 		std::printf("published block: %llu snapshots of the shim's block compared, %llu with a difference\n",
 			(unsigned long long)snapshots, (unsigned long long)snapshots_differ);

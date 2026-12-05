@@ -501,6 +501,7 @@ struct BusWatch {
    {
       last = Now();
       dev->on_note = [](const string& s) { Log("%s", s.c_str()); };
+      dev->mechanisms().on_note = [](const string& s) { Log("node bus model: mechanism: %s", s.c_str()); };
       dev->on_frame = [this](uint64_t, uint8_t node, uint8_t cmd, const uint8_t* data, size_t n) {
          if (cmd == 0x40 && n >= 1)
             coils[(unsigned(node) << 8) | data[0]]++;
@@ -766,42 +767,81 @@ static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t&
 }
 
 // The host's switches: the block the library writes (PAD's padsw: a byte per switch id at 8 for the
-// keys and at 280 for everything else, 1 = closed), turned into the boards' input levels
+// keys and at 280 for everything else, 1 = closed), turned into the boards' input levels. A board's own
+// mechanisms move switches as well (a motor's end stops: spike2_motors); as in PAD's shim the last edge
+// stands, whoever made it. An edge a mechanism makes before the table is found is kept until it is.
+// The result goes back into the block (mrg at 540, its generation at 536), where the library reads the
+// switches the host did not set itself: that is how a table follows a mechanism (Iron Maiden's ramp and
+// Guardian). The shim wrote it while it ran the bus; a shim built without its bus leaves it to this.
 struct SwitchFeed {
    std::vector<GameSwitch> table;
-   const unsigned char* block = nullptr;
-   unsigned char applied[256] = {};
-   bool first = true;
+   unsigned char* block = nullptr;
+   unsigned char host[256] = {};    // what the host last said
+   unsigned char applied[256] = {}; // what the boards were given
+   signed char moved[64][64];       // a mechanism's edge not applied yet: 1 closed, 0 open, -1 none
+   bool first = true, started = false;
    int said = 0;
+
+   SwitchFeed() { memset(moved, -1, sizeof(moved)); }
+   void Moved(uint8_t node, uint8_t input, bool made) { moved[node & 63][input & 63] = made ? 1 : 0; }
+   unsigned Id(uint8_t node, uint8_t input) const
+   {
+      for (size_t id = 1; id < table.size() && id < 256; id++)
+         if (table[id].node == node && table[id].input == input)
+            return (unsigned)id;
+      return 0;
+   }
 
    void Map(const string& path)
    {
-      const int fd = open(path.c_str(), O_RDONLY);
+      const int fd = open(path.c_str(), O_RDWR);
       if (fd < 0)
          return;
-      void* const m = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
+      void* const m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
       close(fd);
-      block = m == MAP_FAILED ? nullptr : static_cast<const unsigned char*>(m);
+      block = m == MAP_FAILED ? nullptr : static_cast<unsigned char*>(m);
    }
    void Apply(spike2_devices* dev)
    {
       if (!block || table.empty())
          return;
+      bool changed = false;
       for (size_t id = 1; id < table.size() && id < 256; id++) {
-         const unsigned char closed = (block[8 + id] | block[280 + id]) ? 1 : 0;
+         const GameSwitch& sw = table[id];
+         const unsigned char h = (block[8 + id] | block[280 + id]) ? 1 : 0;
+         unsigned char closed = started ? applied[id] : h;
+         if (started && h != host[id])
+            closed = h;
+         host[id] = h;
+         signed char& edge = moved[sw.node & 63][sw.input & 63];
+         const bool byMechanism = edge >= 0;
+         if (byMechanism) {
+            closed = (unsigned char)edge;
+            edge = -1;
+         }
          if (!first && closed == applied[id])
             continue;
+         changed = changed || closed != applied[id] || !started;
          applied[id] = closed;
-         const GameSwitch& sw = table[id];
          if ((closed || !first) && said < 80) { // the first changes by name, to check the feed against the game
             said++;
-            Log("node bus model: switch id %zu (number %u, board %d input %d, rest %s) %s", id, (unsigned)sw.number, (int)sw.node, (int)sw.input,
-               sw.restHigh ? "high" : "low", closed ? "closed" : "open");
+            Log("node bus model: switch id %zu (number %u, board %d input %d, rest %s) %s%s", id, (unsigned)sw.number, (int)sw.node, (int)sw.input,
+               sw.restHigh ? "high" : "low", closed ? "closed" : "open", byMechanism ? ", by the board's mechanism" : "");
          }
          if (sw.node) // board 0 is the CPU board's own inputs: the SPI word, still the shim's
             dev->set_input(sw.node, sw.input, closed ? !sw.restHigh : sw.restHigh);
       }
       first = false;
+      started = true;
+      if (changed) {
+         for (size_t id = 1; id < table.size() && id < 256; id++)
+            block[540 + id] = applied[id];
+         __sync_synchronize();
+         unsigned gen;
+         memcpy(&gen, block + 536, 4);
+         gen++;
+         memcpy(block + 536, &gen, 4);
+      }
    }
 };
 
@@ -813,6 +853,12 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    pid_t game = 0;
    BusWatch watch;
    watch.Install(dev);
+   // a mechanism's switch goes to its board at once: the read that made the mechanism arrive answers with it
+   dev->mechanisms().on_switch = [&feed, dev](uint8_t node, uint8_t input, bool made) {
+      feed.Moved(node, input, made);
+      feed.Apply(dev);
+   };
+   dev->mechanisms().switch_id = [&feed](uint8_t node, uint8_t input) { return feed.Id(node, input); };
    seccomp_notif_sizes sizes = {};
    syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes);
    std::vector<unsigned char> reqBuf(std::max<size_t>(sizes.seccomp_notif, sizeof(seccomp_notif)));

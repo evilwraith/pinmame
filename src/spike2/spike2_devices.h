@@ -15,6 +15,7 @@
 //            does not answer
 #pragma once
 
+#include "spike2_motors.h"
 #include "spike2_publish.h"
 
 #include <cstddef>
@@ -27,6 +28,10 @@
 class spike2_devices
 {
 public:
+	spike2_devices() { m_mot.set_publisher(&m_pub); }
+	spike2_devices(const spike2_devices &) = delete;
+	spike2_devices &operator=(const spike2_devices &) = delete;
+
 	struct board {
 		uint8_t node = 0;
 		std::string type;        // "pinnode", "ws2812node", ...: the firmware family
@@ -66,6 +71,11 @@ public:
 	// a board answers at that address, as PAD's shim does
 	spike2_publisher &published() { return m_pub; }
 	const spike2_publisher &published() const { return m_pub; }
+
+	// The mechanisms the boards run by themselves (motors, steppers): they answer their status queries and
+	// publish their positions here; the switches they move are the host's to apply (on_switch: the host
+	// knows which switch a board input is and at which level it reads closed, then calls set_input)
+	spike2_motors &mechanisms() { return m_mot; }
 
 	// Every addressed frame a present board accepted, after its checksum was verified, for a host that
 	// wants to watch them
@@ -109,4 +119,5 @@ private:
 	std::vector<uint32_t> m_noted;
 	counters m_stats;
 	spike2_publisher m_pub;
+	spike2_motors m_mot;
 };
