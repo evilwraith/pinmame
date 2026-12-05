@@ -13,6 +13,14 @@
 //   frame    [0x80 | node][n][cmd][n - 2 data bytes][checksum: the bytes so far sum to 0][answer length]
 //            answer: [answer length - 2 data bytes][checksum][status 0]; a board that is not there
 //            does not answer
+//
+// The CPU board's own devices:
+//   /dev/spidev1.0  8-byte transfers in a loop, 1,390 a second: the answer is the cabinet word, board
+//                   0's inputs (the coin door, the buttons, the DIP switches). What the game sends is
+//                   not used.
+//   /dev/i2c-1      slave 0x50 is the machine's store (64 KB, 16-bit addresses: a write's first two
+//                   bytes set the pointer, a read returns from it), 0x0a and 0x2a two small devices
+//                   that have to read "ready"; the others are asked nothing that needs an answer
 #pragma once
 
 #include "spike2_motors.h"
@@ -22,6 +30,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -72,6 +81,20 @@ public:
 	spike2_publisher &published() { return m_pub; }
 	const spike2_publisher &published() const { return m_pub; }
 
+	// One transfer on /dev/spidev1.0: rx gets the cabinet word, board 0's inputs as set_input(0, ...) gave
+	// them, or the word of a cabinet at rest until the host has given any
+	void spi_transfer(const uint8_t *tx, uint8_t *rx, size_t n);
+	// One message of an I2C_RDWR on /dev/i2c-1: a write is taken from buf, a read fills it
+	void i2c_message(uint16_t addr, bool read, uint8_t *buf, size_t n);
+	// A slave's 64 KB: the host loads the machine's store (0x50) into it before the game runs and saves
+	// it when on_store_written says a write changed it. A store whose identity record is blank (an
+	// unconfigured machine) gets one when the game first talks to it, as PAD's shim wrote it
+	static constexpr uint16_t I2C_STORE = 0x50;
+	static constexpr size_t I2C_BYTES = 65536;
+	uint8_t *i2c_bytes(uint16_t addr) { return slave(addr).bytes.data(); }
+	uint32_t i2c_pointer(uint16_t addr) { return slave(addr).pointer; }
+	std::function<void()> on_store_written;
+
 	// The mechanisms the boards run by themselves (motors, steppers): they answer their status queries and
 	// publish their positions here; the switches they move are the host's to apply (on_switch: the host
 	// knows which switch a board input is and at which level it reads closed, then calls set_input)
@@ -89,7 +112,7 @@ public:
 	enum class poll_mode { scheduled, changed };
 	void set_poll_mode(poll_mode m) { m_poll_mode = m; }
 
-	struct counters { uint64_t polls = 0, frames = 0, bridge = 0, bad_checksum = 0, unframed = 0, unanswered = 0, not_modelled = 0; };
+	struct counters { uint64_t polls = 0, frames = 0, bridge = 0, bad_checksum = 0, unframed = 0, unanswered = 0, not_modelled = 0, spi = 0, i2c = 0; };
 	const counters &stats() const { return m_stats; }
 
 private:
@@ -101,6 +124,11 @@ private:
 		bool inputs_changed = true; // not read yet
 		uint32_t received = 0;     // addressed frames since the last status read (GetStatus word A)
 	};
+
+	struct i2c_slave { std::vector<uint8_t> bytes = std::vector<uint8_t>(I2C_BYTES, 0); uint32_t pointer = 0; };
+	i2c_slave &slave(uint16_t addr);
+	void i2c_first_use();
+	void store_identity_seed();
 
 	void message(const uint8_t *p, size_t n, uint64_t now_ns);
 	void poll();
@@ -120,4 +148,7 @@ private:
 	counters m_stats;
 	spike2_publisher m_pub;
 	spike2_motors m_mot;
+	bool m_cabinet_known = false;
+	std::map<uint16_t, i2c_slave> m_i2c;
+	bool m_i2c_used = false;
 };

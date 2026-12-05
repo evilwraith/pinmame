@@ -85,6 +85,7 @@ void spike2_devices::set_absent(uint8_t node, bool status_only)
 void spike2_devices::set_input(uint8_t node, uint8_t position, bool high)
 {
 	if (node > 63 || position > 63) return;
+	if (!node) m_cabinet_known = true;
 	node_state &s = m_nodes[node];
 	const uint8_t bit = uint8_t(1u << (position & 7));
 	const uint8_t was = s.inputs[position >> 3];
@@ -270,4 +271,80 @@ void spike2_devices::frame(const uint8_t *p, size_t n, uint64_t now_ns)
 		break;
 	}
 	reply(r, want);
+}
+
+// ---- the CPU board's own devices ----------------------------------------------------------------
+
+void spike2_devices::spi_transfer(const uint8_t *, uint8_t *rx, size_t n)
+{
+	// every cabinet switch open: the word PAD's shim hands a game whose switch table it has not found,
+	// "instead of leaving its buffer untouched (which reads as every switch made)"
+	static const uint8_t at_rest[8] = { 0xff, 0x0f, 0x0f, 0, 0, 0, 0, 0 };
+	m_stats.spi++;
+	const uint8_t *word = m_cabinet_known ? m_nodes[0].inputs : at_rest;
+	for (size_t i = 0; i < n && i < 8; i++) rx[i] = word[i];
+}
+
+spike2_devices::i2c_slave &spike2_devices::slave(uint16_t addr)
+{
+	return m_i2c[addr];
+}
+
+// The identity record of the machine's store (hwshim.c nv_ident_seed): twelve bytes [serial, u32][model,
+// 4 characters]["line frequency", u16][checksum, u16], each stored as a 32-bit product with a key from
+// a generator seeded by the first word. Blank on a store that was never a machine's; the game then
+// reads its model from uninitialised memory. Model 999 = the game uses its own build's model.
+void spike2_devices::store_identity_seed()
+{
+	uint8_t *e = slave(I2C_STORE).bytes.data();
+	uint8_t rec[12];
+	uint32_t serial = 0, state, key, sum = 0, w;
+	for (unsigned i = 0; i < 52; i++) if (e[i]) return;
+	for (unsigned i = 0x100; i < 0x120 && e[i]; i++) serial = (e[i] >= '0' && e[i] <= '9') ? serial * 10 + uint32_t(e[i] - '0') : 0;
+	rec[0] = uint8_t(serial); rec[1] = uint8_t(serial >> 8); rec[2] = uint8_t(serial >> 16); rec[3] = uint8_t(serial >> 24);
+	rec[4] = '9'; rec[5] = '9'; rec[6] = '9'; rec[7] = 0;
+	rec[8] = 0; rec[9] = 0;
+	for (unsigned i = 0; i < 10; i++) sum += rec[i];
+	sum = ~sum & 0xffffu;
+	rec[10] = uint8_t(sum); rec[11] = uint8_t(sum >> 8);
+	state = 0x50414400u ^ serial;
+	e[0] = uint8_t(state); e[1] = uint8_t(state >> 8); e[2] = uint8_t(state >> 16); e[3] = uint8_t(state >> 24);
+	for (unsigned i = 0; i < 12; i++) {
+		state = state * 0x19660du + 1u;
+		key = state >> 8;
+		if (!key) key = 1;
+		w = rec[i] * key;
+		e[4 + 4 * i] = uint8_t(w); e[5 + 4 * i] = uint8_t(w >> 8); e[6 + 4 * i] = uint8_t(w >> 16); e[7 + 4 * i] = uint8_t(w >> 24);
+	}
+	if (on_note) on_note("i2c: the store's identity record was blank (an unconfigured machine): wrote one, serial " + std::to_string(serial) + ", model 999");
+}
+
+void spike2_devices::i2c_first_use()
+{
+	m_i2c_used = true;
+	store_identity_seed();
+	for (uint16_t addr : { uint16_t(0x0a), uint16_t(0x2a) }) { // "ready" (hwshim.c i2c_ready_arm)
+		i2c_slave &s = slave(addr);
+		s.bytes[0x24] = 0x01;
+		s.bytes[0x25] = 0x11;
+	}
+}
+
+void spike2_devices::i2c_message(uint16_t addr, bool read, uint8_t *buf, size_t n)
+{
+	if (!m_i2c_used) i2c_first_use();
+	m_stats.i2c++;
+	i2c_slave &s = slave(addr);
+	uint32_t p = s.pointer;
+	if (read) {
+		for (size_t i = 0; i < n; i++) buf[i] = s.bytes[(p + i) % I2C_BYTES];
+		s.pointer = uint32_t((p + n) % I2C_BYTES);
+		return;
+	}
+	size_t off = 0;
+	if (n >= 2) { p = (uint32_t(buf[0]) << 8) | buf[1]; off = 2; }
+	else if (n == 1) { p = buf[0]; off = 1; }
+	for (size_t i = off; i < n; i++) s.bytes[(p + i - off) % I2C_BYTES] = buf[i];
+	s.pointer = uint32_t((p + (n - off)) % I2C_BYTES);
+	if (addr == I2C_STORE && n > off && on_store_written) on_store_written();
 }

@@ -1,5 +1,5 @@
 // license:BSD-3-Clause
-// spike2_replay <bus.rec> <node list> [-v] [absent=<node>,<node>] [status=<node>,...] [padmap=<file>]: a recording of one game's device traffic, replayed through
+// spike2_replay <bus.rec> <node list> [-v] [absent=<node>,<node>] [status=<node>,...] [padmap=<file>] [seeded]: a recording of one game's device traffic, replayed through
 // the device model, every answer compared with the one PAD's shim gave (Phase 2 of
 // backport/spike2-pinmame-driver-plan.md; the recording comes from a `record` build of the shim,
 // backport/tools/spike2-probe/phase0/p0patch.py, and busrec.py reads the same file).
@@ -14,6 +14,13 @@
 // recording does not say at which level a switch reads closed, so the tally is given both ways; a
 // mechanism that is modelled as the shim's moves in step with one of them. padmap= gives the title's
 // switch ids ("swid <node> <input> <id>" lines), which the sweep between two stops asks for.
+//
+// The CPU board's own devices: every SPI transfer ('S' records: what the game sent, then what it was
+// answered) goes through the model with board 0's inputs set from the shim's answer, as a board's
+// switch read is, so that part checks the path and not the word. An I2C message ('I' records) is
+// replayed as it is; the recording does not carry what a slave held when the run began, so bytes the
+// run has not written are taken from the shim the first time they are read, and compared every time
+// after.
 //
 // A recording made with the rec2 shim also carries what the shim published (its padled block, as the
 // bytes that changed before each bus write): the model's block is compared with it at every such point.
@@ -134,7 +141,7 @@ std::string field_diff(const field &f, const uint8_t *shim, const uint8_t *model
 int main(int argc, char **argv)
 {
 	if (argc < 3) { std::fprintf(stderr, "usage: spike2_replay <bus.rec> <node list> [-v]\n"); return 2; }
-	bool verbose = false;
+	bool verbose = false, seeded = false;
 	spike2_devices dev;
 	std::string error;
 	if (!dev.load_node_list(argv[2], error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 2; }
@@ -143,6 +150,7 @@ int main(int argc, char **argv)
 	std::map<unsigned, unsigned> swids; // node * 64 + input -> the title's switch id
 	for (int i = 3; i < argc; i++) {
 		if (!std::strcmp(argv[i], "-v")) { verbose = true; continue; }
+		if (!std::strcmp(argv[i], "seeded")) { seeded = true; continue; }
 		if (!std::strncmp(argv[i], "padmap=", 7)) {
 			std::ifstream in(argv[i] + 7);
 			std::string word;
@@ -183,6 +191,22 @@ int main(int argc, char **argv)
 	struct field_tally { uint64_t differ = 0; uint32_t first_ms = 0, last_ms = 0; std::string first; };
 	std::map<std::string, field_tally> block_by;
 
+	// the CPU board's devices
+	uint64_t spi_n = 0, spi_same = 0, i2c_n = 0, i2c_reads = 0, i2c_same = 0, i2c_learned = 0, i2c_checked = 0, store_writes = 0;
+	std::string spi_first, i2c_first;
+	std::map<uint16_t, std::vector<bool>> i2c_known;
+	const auto known = [&](uint16_t addr) -> std::vector<bool> & {
+		std::vector<bool> &k = i2c_known[addr];
+		if (k.empty()) {
+			k.assign(spike2_devices::I2C_BYTES, false);
+			if (addr == 0x0a || addr == 0x2a) k[0x24] = k[0x25] = true; // the model's own "ready"
+			if (addr == spike2_devices::I2C_STORE && seeded) for (size_t i = 0; i < 52; i++) k[i] = true; // ... and its identity record
+		}
+		return k;
+	};
+	dev.on_store_written = [&] { store_writes++; };
+	// seeded: the run's store had no identity record of a machine, so the shim wrote its own and the model's must equal it
+
 	// the node bus as request / answer pairs: a write, then every read up to the next write
 	std::map<std::string, tally> by;
 	uint64_t frames = 0, same = 0, form = 0, differ = 0;
@@ -191,6 +215,46 @@ int main(int argc, char **argv)
 		if (w.cls == 'T' && w.kind == 'L') { // bytes of the shim's block that changed before this point
 			if (w.aux + w.payload.size() <= shim_block.size()) std::memcpy(shim_block.data() + w.aux, w.payload.data(), w.payload.size());
 			block_moved = true;
+			continue;
+		}
+		if (w.cls == 'S' && w.kind == 'x' && w.payload.size() >= 2) { // [what the game sent][what it was answered]
+			const size_t l = w.payload.size() / 2;
+			const uint8_t *tx = w.payload.data(), *shim = tx + l;
+			for (uint8_t pos = 0; pos < 64 && pos / 8 < l; pos++) dev.set_input(0, pos, (shim[pos >> 3] >> (pos & 7)) & 1);
+			uint8_t rx[64] = {};
+			dev.spi_transfer(tx, rx, l);
+			spi_n++;
+			if (!std::memcmp(rx, shim, std::min<size_t>(l, 8))) spi_same++;
+			else if (spi_first.empty()) spi_first = std::to_string(w.ms) + " ms  shim " + hex(std::vector<uint8_t>(shim, shim + l)) + ", model " + hex(std::vector<uint8_t>(rx, rx + l));
+			continue;
+		}
+		if (w.cls == 'I' && w.kind == 'm') { // one message: aux = slave | flags << 16, the buffer as it was after the call
+			const uint16_t addr = uint16_t(w.aux & 0xffff);
+			const bool read = (w.aux >> 16) & 1;
+			std::vector<uint8_t> buf = w.payload;
+			std::vector<bool> &k = known(addr);
+			i2c_n++;
+			if (read) {
+				const uint32_t p = dev.i2c_pointer(addr);
+				for (size_t j = 0; j < buf.size(); j++) {
+					const size_t at = (p + j) % spike2_devices::I2C_BYTES;
+					if (!k[at]) { dev.i2c_bytes(addr)[at] = buf[j]; k[at] = true; i2c_learned++; } else i2c_checked++;
+				}
+				std::vector<uint8_t> model(buf.size());
+				dev.i2c_message(addr, true, model.data(), model.size());
+				i2c_reads++;
+				if (model == buf) i2c_same++;
+				else if (i2c_first.empty()) {
+					char line[400];
+					std::snprintf(line, sizeof(line), "%u ms  slave %02x read of %zu at %04x\n      shim  %s\n      model %s", w.ms, addr, buf.size(), p, hex(buf).c_str(), hex(model).c_str());
+					i2c_first = line;
+				}
+			} else {
+				dev.i2c_message(addr, false, buf.data(), buf.size());
+				const size_t off = buf.size() >= 2 ? 2 : buf.size();
+				const uint32_t p = buf.size() >= 2 ? (uint32_t(buf[0]) << 8) | buf[1] : buf.empty() ? 0 : buf[0];
+				for (size_t j = off; j < buf.size(); j++) k[(p + j - off) % spike2_devices::I2C_BYTES] = true;
+			}
 			continue;
 		}
 		if (w.cls != 'T' || w.kind != 'w') continue;
@@ -263,6 +327,11 @@ int main(int argc, char **argv)
 	std::printf("model: %zu boards, %llu polls, %llu frames, %llu bridge, %llu to absent boards, %llu bad checksum, %llu unframed, %llu not modelled\n",
 		dev.boards().size(), (unsigned long long)c.polls, (unsigned long long)c.frames, (unsigned long long)c.bridge,
 		(unsigned long long)c.unanswered, (unsigned long long)c.bad_checksum, (unsigned long long)c.unframed, (unsigned long long)c.not_modelled);
+	if (spi_n) std::printf("SPI: %llu transfers, %llu answered with the word the shim gave (board 0's inputs were set from it)%s%s\n",
+		(unsigned long long)spi_n, (unsigned long long)spi_same, spi_first.empty() ? "" : "\n    first: ", spi_first.c_str());
+	if (i2c_n) std::printf("I2C: %llu messages, %llu reads, %llu the same (%llu bytes compared with what the run had read or written before, %llu taken from the shim at their first read), %llu writes into the store%s%s\n",
+		(unsigned long long)i2c_n, (unsigned long long)i2c_reads, (unsigned long long)i2c_same, (unsigned long long)i2c_checked, (unsigned long long)i2c_learned,
+		(unsigned long long)store_writes, i2c_first.empty() ? "" : "\n    first: ", i2c_first.c_str());
 	for (const std::string &s : notes) std::printf("note: %s\n", s.c_str());
 	for (const std::string &s : mech_notes) std::printf("mechanism: %s\n", s.c_str());
 	for (const auto &kv : moves) {
@@ -286,5 +355,5 @@ int main(int argc, char **argv)
 		std::printf("  model at the end: gen %u, %u LED levels decoded, %u skipped, %u wide frames (%u refused), %u coil fires, %u coil commands, %u offs, %u rules\n",
 			b.gen, b.decoded, b.skipped, b.wide_decoded, b.wide_skipped, b.coil_decoded, b.drive_fires, b.drive_offs, b.rule_sets);
 	}
-	return differ || snapshots_differ ? 1 : 0;
+	return differ || snapshots_differ || spi_same != spi_n || i2c_same != i2c_reads ? 1 : 0;
 }
