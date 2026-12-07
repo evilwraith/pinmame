@@ -423,7 +423,71 @@ static pid_t StartVid()
 // card image, and the one element that cannot work there, the i.MX6 decoder, is replaced by ours of the same
 // name (spike2_vpudec.c, built for the game's 32-bit ARM, beside the title's conf). Two plug-ins that both
 // register "vpudec" leave the registry with a mix of the two, so the i.MX one is taken out of the stage.
-static bool StartCardVideo(const string& plugin)
+// The element decodes nothing itself: for every run of units between two seeks it writes one line
+// "start <id> <width> <height>" into the pipe dump/vpudec.ctl and makes two pipes, dump/vpu-<id>.in (the
+// run's H.264 as a byte stream) and dump/vpu-<id>.out (I420 frames back). CardVideoThread starts one decoder
+// per line: the cabinet's own ffmpeg (/usr/bin, which links no GPU userspace). Its options are measured
+// ones (backport tools/spike2-probe/phase3/declag.py): without -probesize 32 -analyzeduration 0 it gives no
+// frame before its input ends, with -fflags nobuffer -flags low_delay it runs 32 units behind and loses a
+// third of the frames; as below it stays two units behind its input.
+struct CardVideo
+{
+   std::thread thread;
+   int ctl = -1;
+   volatile sig_atomic_t stop = 0;
+};
+
+static void CardVideoThread(CardVideo* v)
+{
+   const string dump = g_stage + "/dump";
+   std::vector<pid_t> running;
+   string pending;
+   unsigned started = 0, failed = 0;
+   while (!v->stop && !g_stop) {
+      struct pollfd p = { v->ctl, POLLIN, 0 };
+      if (poll(&p, 1, 200) > 0 && (p.revents & POLLIN)) {
+         char b[1024];
+         const ssize_t n = read(v->ctl, b, sizeof(b));
+         if (n > 0)
+            pending.append(b, (size_t)n);
+      }
+      for (size_t nl; (nl = pending.find('\n')) != string::npos; pending.erase(0, nl + 1)) {
+         char id[64] = {};
+         int w = 0, h = 0;
+         // the id becomes part of two paths: digits and dashes only
+         if (sscanf(pending.substr(0, nl).c_str(), "start %63[0-9-] %d %d", id, &w, &h) != 3 || w < 16 || h < 16) {
+            Log("video: a line on vpudec.ctl that is not a start (%.40s)", pending.substr(0, nl).c_str());
+            continue;
+         }
+         const pid_t pid = Start({ "/usr/bin/ffmpeg", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0", "-threads", "1",
+               "-f", "h264", "-i", dump + "/vpu-" + id + ".in", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-vsync", "passthrough",
+               "-y", dump + "/vpu-" + id + ".out" },
+            { { "PATH", "/usr/bin:/bin" }, { "HOME", "/tmp" } }, dump + "/vpudec-ffmpeg.log");
+         if (pid) {
+            running.push_back(pid);
+            if (++started <= 3)
+               Log("video: decoder %u for run %s, %dx%d (pid %d)%s", started, id, w, h, (int)pid, started == 3 ? "; further ones are counted" : "");
+         }
+         else
+            Log("video: no decoder for run %s: %s", id, strerror(errno));
+      }
+      for (size_t i = 0; i < running.size();) {
+         int status = 0;
+         if (!Exited(running[i], &status)) {
+            i++;
+            continue;
+         }
+         if ((!WIFEXITED(status) || WEXITSTATUS(status) != 0) && ++failed <= 5)
+            Log("video: a decoder (pid %d) ended with %d", (int)running[i], WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+         running.erase(running.begin() + (long)i);
+      }
+   }
+   for (const pid_t pid : running)
+      kill(-pid, SIGKILL);
+   Log("video: %u decoders started, %u ended with an error, %zu still running at the end", started, failed, running.size());
+}
+
+static bool StartCardVideo(CardVideo& v, const string& plugin)
 {
    const string dir = g_stage + "/usr/lib/gstreamer-0.10";
    if (!CopyFile(plugin, dir + "/libgstspike2vpudec.so")) {
@@ -432,8 +496,35 @@ static bool StartCardVideo(const string& plugin)
    }
    const string imx = dir + "/libmfw_vpu.so";
    const bool gone = unlink(imx.c_str()) == 0 || errno == ENOENT;
-   Log("video=card: the card's GStreamer with our vpudec element; the i.MX one is %s", gone ? "out of the stage" : "STILL THERE");
+   // read-write: the pipe never reads as ended between two of the element's lines, and the element's
+   // non-blocking open finds a reader from the game's first clip on
+   const string ctl = g_stage + "/dump/vpudec.ctl";
+   unlink(ctl.c_str());
+   if (mkfifo(ctl.c_str(), 0666) == 0) {
+      chmod(ctl.c_str(), 0666);
+      v.ctl = open(ctl.c_str(), O_RDWR | O_NONBLOCK);
+   }
+   const bool decoder = v.ctl >= 0 && Exists("/usr/bin/ffmpeg");
+   if (decoder)
+      v.thread = std::thread(CardVideoThread, &v);
+   Log("video=card: the card's GStreamer with our vpudec element; the i.MX one is %s; %s", gone ? "out of the stage" : "STILL THERE",
+      decoder ? "decoders are started here" : v.ctl < 0 ? "no control pipe, the element shows test frames" : "no /usr/bin/ffmpeg, the element shows test frames");
+   if (!decoder && v.ctl >= 0) { // without a reader the element falls back at once
+      close(v.ctl);
+      v.ctl = -1;
+      unlink(ctl.c_str());
+   }
    return gone;
+}
+
+static void StopCardVideo(CardVideo& v)
+{
+   v.stop = 1;
+   if (v.thread.joinable())
+      v.thread.join();
+   if (v.ctl >= 0)
+      close(v.ctl);
+   v.ctl = -1;
 }
 
 // "sound=card" (or HELPER_SOUND=card in the title's conf), with a shim built without PAD's ALSA stub: the
@@ -1709,7 +1800,8 @@ int main(int argc, char** argv)
       cardSnd.centreOut = fopen((pcmOut + ".center").c_str(), "wb");
    if (cardSound && !StartCardSound(cardSnd, g_base + "/libasound_module_ctl_spike2.so"))
       Log("sound: the card's library is not set up; a shim without the ALSA stub will play nothing");
-   if (cardVideo && !StartCardVideo(g_base + "/libgstspike2vpudec.so"))
+   CardVideo cardVid;
+   if (cardVideo && !StartCardVideo(cardVid, g_base + "/libgstspike2vpudec.so"))
       Log("video: the card's GStreamer is not set up; a shim without the GStreamer stubs will show no clip");
 
    // the node bus: a pty the shim opens as /dev/ttymxc1 and answers itself
@@ -1870,6 +1962,7 @@ int main(int argc, char** argv)
       Log("game stopped");
    }
    StopCardSound(cardSnd);
+   StopCardVideo(cardVid);
    if (pcmFile) {
       fclose(pcmFile);
       Log("PCM pipe: %lld bytes kept in %s", pcm, pcmOut.c_str());
