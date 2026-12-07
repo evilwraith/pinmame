@@ -39,6 +39,10 @@ typedef struct
    gint output_format, frame_plus;
    guint64 units, bytes, frames;   // since the last line about them
    guint64 total;
+   // who keeps a frame after the sink has had it: each pushed buffer is held here for HELD more frames with
+   // a reference of ours, and its count is read before ours is dropped (1 = nobody else holds it)
+   GstBuffer* held[16];
+   guint heldKept, heldFreed, heldMost;
    int id;
 } Spike2VpuDec;
 
@@ -82,6 +86,28 @@ static void SayUnits(Spike2VpuDec* dec, const char* at)
    Say(dec, "%s: %llu units (%llu bytes) in, %llu frames out, %llu in all", at, (unsigned long long)dec->units,
       (unsigned long long)dec->bytes, (unsigned long long)dec->frames, (unsigned long long)dec->total);
    dec->units = dec->bytes = dec->frames = 0;
+   if (dec->heldKept + dec->heldFreed) {
+      Say(dec, "  %u frames back: %u were referenced by nobody else, %u still were (at most %u references besides ours)",
+         (unsigned)G_N_ELEMENTS(dec->held), dec->heldFreed, dec->heldKept, dec->heldMost);
+      dec->heldKept = dec->heldFreed = dec->heldMost = 0;
+   }
+}
+
+static void Hold(Spike2VpuDec* dec, GstBuffer* buf)
+{
+   GstBuffer** slot = &dec->held[dec->total % G_N_ELEMENTS(dec->held)];
+   if (*slot) {
+      const guint others = (guint)GST_MINI_OBJECT_REFCOUNT_VALUE(*slot) - 1;
+      if (others) {
+         dec->heldKept++;
+         if (others > dec->heldMost)
+            dec->heldMost = others;
+      }
+      else
+         dec->heldFreed++;
+      gst_buffer_unref(*slot);
+   }
+   *slot = buf ? gst_buffer_ref(buf) : NULL;
 }
 
 static gboolean SinkSetCaps(GstPad* pad, GstCaps* caps)
@@ -149,6 +175,7 @@ static GstFlowReturn SinkChain(GstPad* pad, GstBuffer* in)
    GST_BUFFER_OFFSET(out) = dec->total;
    gst_buffer_set_caps(out, GST_PAD_CAPS(dec->srcpad));
    gst_buffer_unref(in);
+   Hold(dec, out);
    dec->total++;
    const GstFlowReturn r = gst_pad_push(dec->srcpad, out);
    if (r == GST_FLOW_OK)
@@ -208,8 +235,14 @@ static GstStateChangeReturn ChangeState(GstElement* element, GstStateChange tran
    Say(dec, "state: %s to %s", gst_element_state_get_name(GST_STATE_TRANSITION_CURRENT(transition)),
       gst_element_state_get_name(GST_STATE_TRANSITION_NEXT(transition)));
    const GstStateChangeReturn r = GST_ELEMENT_CLASS(parent_class)->change_state(element, transition);
-   if (transition == GST_STATE_CHANGE_PAUSED_TO_READY)
+   if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
       dec->width = dec->height = 0;
+      for (guint i = 0; i < G_N_ELEMENTS(dec->held); i++)
+         if (dec->held[i]) {
+            gst_buffer_unref(dec->held[i]);
+            dec->held[i] = NULL;
+         }
+   }
    return r;
 }
 
