@@ -47,7 +47,7 @@ extern void libpinmame_log_error(const char* format, ...);
 #define SPIKE2_AUDIO_RATE 44100   /* the stream's rate until the game opens its sound device */
 
 static struct {
-  int running, warned;
+  int running, warned, backbox;
   unsigned audioRate;
 } locals;
 
@@ -130,6 +130,16 @@ static INTERRUPT_GEN(spike2_vblank)
       stream_set_sample_rate(spike2_stream + 1, rate);
       locals.audioRate = rate;
     }
+    /* GI string 1 follows the CPU board's backbox light: on from half brightness (the game sets 255,
+       and fades to 38 while the coin door is open); off until the game has lit it */
+    {
+      const int lit = spike2_backbox_level() >= 128;
+      if (lit != locals.backbox) {
+        locals.backbox = lit;
+        coreGlobals.gi[0] = lit ? 9 : 0;
+        core_write_pwm_output_8b(CORE_MODOUT_GI0, lit ? 1 : 0);
+      }
+    }
     if (!locals.warned && !spike2_running(reason, sizeof(reason))) {
       locals.warned = 1;
       spike2_problem(reason);
@@ -209,7 +219,11 @@ static MACHINE_INIT(spike2)
      counts, with nothing integrated behind them */
   coreGlobals.nSolenoids = CORE_MAXSOL;
   coreGlobals.nLamps = 8 * CORE_STDLAMPCOLS;
-  coreGlobals.nGI = 0;
+  /* one GI string, the machine's backbox light (spike2_vblank): what a backglass made for the ROM table
+     binds its lit picture to ("GI string 1") */
+  coreGlobals.nGI = 1;
+  coreGlobals.gi[0] = 0;
+  core_set_pwm_output_type(CORE_MODOUT_GI0, coreGlobals.nGI, CORE_MODOUT_LED);
   core_set_pwm_output_type(CORE_MODOUT_SOL0, coreGlobals.nSolenoids, CORE_MODOUT_NONE);
   core_set_pwm_output_type(CORE_MODOUT_LAMP0, coreGlobals.nLamps, CORE_MODOUT_NONE);
 

@@ -226,6 +226,7 @@ int main(int argc, char **argv)
 
 	// the published block: PAD's shim v0.4.0 counts coil fires on boards 8 and 9 only
 	dev.published().set_coil_count_as_shim(true);
+	dev.published().set_cpu_led_as_shim(true); // and nothing for the CPU board's backbox light (bridge command 09)
 	std::vector<uint8_t> shim_block(spike2_padled::BYTES, 0);
 	const uint8_t *model_block = reinterpret_cast<const uint8_t *>(&dev.published().block());
 	bool block_moved = false;

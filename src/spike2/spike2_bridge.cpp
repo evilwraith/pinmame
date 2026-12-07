@@ -44,7 +44,7 @@ using std::string;
 // ---- block layouts (PAD's padsw.h / padled.h) ---------------------------------------------------
 constexpr int kSwBytes = 4096, kLedBytes = 16384, kMaxId = 256, kNodes = 16, kLedIdx = 96, kCoils = 16;
 constexpr int kSwGen = 4, kSwScrGen = 276, kSwScrHeld = 280, kSwMrg = 540, kSwScrSrc = 800;
-constexpr int kLedVal = 20, kLedCoil = 1556;
+constexpr int kLedVal = 20, kLedCoil = 1556, kLedSeen = 3232;
 constexpr int kDriveTps = 4780, kDriveUntil = 4784, kDrivePulseT = 5808, kDriveHoldT = 6320;
 constexpr int kRulePwr = 15556, kRuleIn = 15812;
 constexpr int kStepCfg = 16072, kStepPos = 16088, kSteppers = 4; // version 8: a board's steppers, steps from home
@@ -1055,6 +1055,14 @@ int spike2_get_lamp(int number)
    const std::lock_guard<std::mutex> lock(g.mx);
    const auto it = g.lampState.find(number);
    return it != g.lampState.end() ? it->second : 0;
+}
+
+int spike2_backbox_level(void)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (!g.led || U32(g.led, 0) != kLedMagic || !g.led[kLedSeen])
+      return -1;
+   return g.led[kLedVal];
 }
 
 int spike2_get_solenoid(int number)

@@ -94,6 +94,9 @@ int spike2_get_solenoid(int number);
 /* What changed since the last call, up to max entries (the rest at the next call); the count */
 int spike2_changed_lamps(int *numbers, int *states, int max);
 int spike2_changed_solenoids(int *numbers, int *states, int max);
+/* The CPU board's backbox light (the game's "BACKBOX GI", node 0 LED 0), 0-255; -1 while nothing has
+   published it: before the game lights it, and for a game whose devices PAD's shim answers */
+int spike2_backbox_level(void);
 int spike2_get_mech(int number);
 
 /* 1 if the map says the table's own sound of that name stays silent ("mute <name>": the machine

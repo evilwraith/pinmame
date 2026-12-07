@@ -182,7 +182,28 @@ void spike2_devices::bridge(const uint8_t *p, size_t n)
 	case 0x0a: // state: bit 0 the 48 V supply, bit 1 the interlock: both on
 		m_reply.insert(m_reply.end(), { 0x03, 0x00 });
 		return;
-	case 0x06: case 0x07: case 0x08: case 0x09: case 0x0b: // settings, sent without waiting for an answer
+	case 0x09: // [09][02][level, u16]: the CPU board's backbox light, 0-255. Sent after [0b 01 06] when the
+		// boards are found (255), faded to 38 in a second when the coin door opens and set to 255 again when
+		// it shuts (4kp, Metallica, 2026-12-07: the game's "coin door open backbox brightness"). In the
+		// games' LED tables this light is "BACKBOX GI", node 0 LED 0: published as that
+		if (n >= 4 && p[1] == 2) {
+			const int level = p[2] | (p[3] << 8);
+			if (level != m_bridge_level) {
+				if (on_note && (m_bridge_level < 0 || level == 0 || level >= 255 || m_bridge_notes++ < 6))
+					on_note("node bus: the CPU board's backbox light at " + std::to_string(level) + " of 255");
+				m_bridge_level = level;
+				m_pub.cpu_led(0, uint8_t(level > 255 ? 255 : level));
+			}
+		}
+		return;
+	case 0x06: case 0x07: case 0x08: case 0x0b: // settings, sent without waiting for an answer
+		if (on_note && n >= 3 && n <= 8) { // each value once, as it changes: the work list for what they are
+			const uint32_t v = p[2] | (n > 3 ? uint32_t(p[3]) << 8 : 0);
+			if (m_bridge_set[p[0]] != int(v)) {
+				m_bridge_set[p[0]] = int(v);
+				if (m_bridge_notes++ < 40) on_note("node bus: bridge command " + hex_bytes(p, n));
+			}
+		}
 		return;
 	}
 	m_stats.not_modelled++;

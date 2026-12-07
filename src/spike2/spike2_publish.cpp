@@ -215,6 +215,19 @@ void spike2_publisher::led_map_now()
 	m_mapped = true;
 	m_b->magic = spike2_padled::MAGIC;
 	m_b->version = spike2_padled::VERSION;
+	for (unsigned i = 0; i < I; i++)
+		if (m_cpu_led_set[i]) cpu_led(i, m_cpu_led[i]);
+}
+
+void spike2_publisher::cpu_led(unsigned idx, uint8_t level)
+{
+	if (idx >= I || m_no_cpu_led) return;
+	m_cpu_led[idx] = level;
+	m_cpu_led_set[idx] = 1;
+	if (!m_mapped) return;
+	m_b->val[0][idx] = level;
+	m_b->seen[0][idx] = 1;
+	m_b->gen++;
 }
 
 void spike2_publisher::frame(const uint8_t *p, size_t n, uint32_t now_ms)

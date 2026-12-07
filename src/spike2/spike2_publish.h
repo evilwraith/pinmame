@@ -33,12 +33,18 @@ public:
 	// PAD's shim v0.4.0 counts coil fires on boards 8 and 9 only (its upstream fixed that in 87aefab:
 	// "coil frames are published from every node"). true: as that shim, for comparing with its recordings
 	void set_coil_count_as_shim(bool on) { m_coils_8_9_only = on; }
+	// PAD's shim publishes nothing for the CPU board's own LEDs (cpu_led). true: as that shim
+	void set_cpu_led_as_shim(bool on) { m_no_cpu_led = on; }
 
 	// One addressed frame, checksum verified, as the game wrote it: [0x80 | node][n][cmd] ... [sum][answer length]
 	void frame(const uint8_t *p, size_t n, uint32_t now_ms);
 	// Where a board's stepper (or a motor run to a named input) is: step_pos, and its bit in step_cfg.
 	// The mechanisms' model (spike2_motors) calls this; nothing is written before the block carries its magic
 	void stepper(unsigned node, unsigned k, int32_t pos);
+	// An LED of the CPU board itself, node 0 in the games' own LED tables: its LED 0 is "BACKBOX GI", the
+	// light behind the translite, set through the bridge (spike2_devices: command 09) and not by a frame.
+	// PAD's shim publishes nothing for it. Kept until the block carries its magic
+	void cpu_led(unsigned idx, uint8_t level);
 
 private:
 	static constexpr unsigned N = spike2_padled::NODES, I = spike2_padled::IDX;
@@ -70,7 +76,7 @@ private:
 	spike2_padled *m_b = nullptr;
 	uint32_t m_origin_ms = 0, m_now = 0;
 	bool m_mag_sensor[N] = {};
-	bool m_coils_8_9_only = false;
+	bool m_coils_8_9_only = false, m_no_cpu_led = false;
 	bool m_mapped = false;        // the first frame with something to publish has arrived: the block carries its magic
 
 	// the LEDs a board was told it has (cmd 84 / 85, one each), in the order given
@@ -86,4 +92,5 @@ private:
 	int8_t m_node_verdict[N] = {}; // one board does: 0 not voted yet
 	uint16_t m_node_votes[N] = {}, m_node_yes[N] = {};
 	uint8_t m_coil_configured[N][spike2_padled::COILS] = {};
+	uint8_t m_cpu_led[I] = {}, m_cpu_led_set[I] = {};
 };

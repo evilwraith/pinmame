@@ -113,6 +113,10 @@ public:
 	enum class poll_mode { scheduled, changed };
 	void set_poll_mode(poll_mode m) { m_poll_mode = m; }
 
+	// The CPU board's backbox light, bridge command 09: 0-255, -1 before the game has set it. Also
+	// published as node 0's LED 0 (spike2_publisher::cpu_led)
+	int backbox_level() const { return m_bridge_level; }
+
 	struct counters { uint64_t polls = 0, frames = 0, bridge = 0, bad_checksum = 0, unframed = 0, unanswered = 0, not_modelled = 0, spi = 0, i2c = 0; };
 	const counters &stats() const { return m_stats; }
 
@@ -138,6 +142,9 @@ private:
 	void reply(const uint8_t *data, size_t n);
 	void note_once(uint32_t key, const std::string &text);
 
+	int m_bridge_level = -1;
+	int m_bridge_set[16] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+	unsigned m_bridge_notes = 0;
 	std::vector<board> m_boards;
 	node_state m_nodes[64];
 	std::vector<uint8_t> m_poll_order; // the boards' addresses in the order they were added
