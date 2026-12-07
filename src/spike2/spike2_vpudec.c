@@ -86,6 +86,16 @@ static void SayUnits(Spike2VpuDec* dec, const char* at)
    Say(dec, "%s: %llu units (%llu bytes) in, %llu frames out, %llu in all", at, (unsigned long long)dec->units,
       (unsigned long long)dec->bytes, (unsigned long long)dec->frames, (unsigned long long)dec->total);
    dec->units = dec->bytes = dec->frames = 0;
+   {
+      // the game is a 32-bit process: its size is the budget every frame that is not freed comes out of
+      unsigned long size = 0, resident = 0;
+      FILE* f = fopen("/proc/self/statm", "r");
+      if (f) {
+         if (fscanf(f, "%lu %lu", &size, &resident) == 2)
+            Say(dec, "  the process: %lu MB mapped, %lu MB resident", size / 256, resident / 256);
+         fclose(f);
+      }
+   }
    if (dec->heldKept + dec->heldFreed) {
       Say(dec, "  %u frames back: %u were referenced by nobody else, %u still were (at most %u references besides ours)",
          (unsigned)G_N_ELEMENTS(dec->held), dec->heldFreed, dec->heldKept, dec->heldMost);
