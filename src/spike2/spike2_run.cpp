@@ -2,7 +2,7 @@
 
 /* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
 
-       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
+       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
    model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
    cabinet switches) and /dev/i2c-1 (the machine's store) are opened here and their ioctl calls answered
@@ -917,49 +917,52 @@ constexpr uint64_t I2C_BYTE_NS = 90000;      // PAD's PAD_I2C_US, a byte (each m
 
 static std::vector<sock_filter> BusFilter()
 {
-   const uint32_t NR_READ = 3, NR_WRITE = 4, NR_OPEN = 5, NR_CLOSE = 6, NR_IOCTL = 54, NR_OPENAT = 322; // ARM EABI
-   const uint32_t arg0 = offsetof(seccomp_data, args);                     // its low word: the 32-bit argument
+   // ARM EABI numbers
+   const uint32_t NR_READ = 3, NR_WRITE = 4, NR_OPEN = 5, NR_CLOSE = 6, NR_IOCTL = 54, NR_SCHED_SETPARAM = 154, NR_SCHED_SETSCHEDULER = 156, NR_OPENAT = 322;
+   const uint32_t arg0 = offsetof(seccomp_data, args); // its low word: the 32-bit argument
+   std::vector<sock_filter> f;
+   const auto stmt = [&](uint16_t code, uint32_t k) { f.push_back(BPF_STMT(code, k)); };
+   const auto jump = [&](uint16_t test, uint32_t k, uint8_t jt, uint8_t jf) { f.push_back(BPF_JUMP(BPF_JMP | test | BPF_K, k, jt, jf)); };
+   const auto retIf = [&](uint32_t n, uint32_t action) { jump(BPF_JEQ, n, 0, 1); stmt(BPF_RET | BPF_K, action); };
+   stmt(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch));
+   jump(BPF_JEQ, AUDIT_ARCH_ARM, 1, 0);
+   stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+   stmt(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr));
+   retIf(NR_OPEN, SECCOMP_RET_USER_NOTIF);
+   retIf(NR_OPENAT, SECCOMP_RET_USER_NOTIF);
+   // The game makes its threads with a real-time policy (pthread_create with an explicit SCHED_RR
+   // attribute: the C library sets it with sched_setscheduler on the new thread), guest may not have
+   // one, and the game ends on the refusal ("error 229 (Thread create failed)"). The call returns 0 and
+   // does nothing, as PAD's shim answered it and as spike1_native's filter does: the threads run under
+   // the ordinary policy, which is what they did under the shim.
+   retIf(NR_SCHED_SETSCHEDULER, SECCOMP_RET_ERRNO | 0);
+   retIf(NR_SCHED_SETPARAM, SECCOMP_RET_ERRNO | 0);
+   std::vector<size_t> toBus, toDev;
+   for (const uint32_t n : { NR_READ, NR_WRITE }) {
+      toBus.push_back(f.size());
+      jump(BPF_JEQ, n, 0, 0);
+   }
    if (g_devices)
-      return {
-         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPEN, 0, 1),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPENAT, 0, 1),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_READ, 4, 0),   // 8: -> 13
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_WRITE, 3, 0),  // 9: -> 13
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_IOCTL, 6, 0),  // 10: -> 17
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_CLOSE, 5, 0),  // 11: -> 17
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),             // 13: read, write: the bus descriptor only
-         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)BUS_FD, 0, 1),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),             // 17: ioctl, close: the devices' descriptors only
-         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)SPI_FD, 0, 2),
-         BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, (uint32_t)DEV_FD_LAST, 1, 0),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      };
-   return {
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPEN, 0, 1),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_OPENAT, 0, 1),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_READ, 1, 0),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_WRITE, 0, 3),
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)BUS_FD, 0, 1),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-   };
+      for (const uint32_t n : { NR_IOCTL, NR_CLOSE }) {
+         toDev.push_back(f.size());
+         jump(BPF_JEQ, n, 0, 0);
+      }
+   stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+   const size_t bus = f.size(); // read, write: the bus descriptor only
+   stmt(BPF_LD | BPF_W | BPF_ABS, arg0);
+   retIf((uint32_t)BUS_FD, SECCOMP_RET_USER_NOTIF);
+   stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+   const size_t dev = f.size(); // ioctl, close: the devices' descriptors only
+   stmt(BPF_LD | BPF_W | BPF_ABS, arg0);
+   jump(BPF_JGE, (uint32_t)SPI_FD, 0, 2);
+   jump(BPF_JGT, (uint32_t)DEV_FD_LAST, 1, 0);
+   stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+   stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+   for (const size_t i : toBus)
+      f[i].jt = uint8_t(bus - i - 1);
+   for (const size_t i : toDev)
+      f[i].jt = uint8_t(dev - i - 1);
+   return f;
 }
 
 static bool GameRead(pid_t tid, uint32_t addr, void* dst, size_t len)
@@ -1743,7 +1746,13 @@ int main(int argc, char** argv)
       cardVideo |= it->second == "card";
       extra.erase(it);
    }
-   if (!shimFile.empty()) {
+   // shim=none (HELPER_SHIM=none): nothing is preloaded into the game. A measurement of what is left of
+   // PAD's shim once the model answers the devices (Phase 4 of the plan); it wants model=dev, sound=card
+   // and video=card, or the game's calls go to devices that are not there.
+   const bool noShim = shimFile == "none" || shimFile == g_base + "/none";
+   if (noShim)
+      Log("shim for this run: none, nothing is preloaded into the game");
+   else if (!shimFile.empty()) {
       const bool ok = CopyFile(shimFile, g_stage + "/lib/hwshim.so");
       Log("shim for this run: %s%s", shimFile.c_str(), ok ? "" : " (COULD NOT BE COPIED)");
       if (!ok && (modelBus || modelPty)) {
@@ -1875,6 +1884,8 @@ int main(int argc, char** argv)
       { "PAD_LED_SHM", "/dump/padled" }, { "PAD_AUDIO_PLAY", "/dump/audio.fifo" }, { "PAD_AUDIO_FMT", "/dump/audio.fmt" } };
    for (const auto& [k, v] : extra)
       genv[k] = v;
+   if (noShim)
+      genv.erase("LD_PRELOAD");
    std::vector<string> envStrings;
    for (const auto& [k, v] : genv)
       envStrings.push_back(k + '=' + v);
