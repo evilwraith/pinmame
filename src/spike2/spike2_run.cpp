@@ -441,6 +441,7 @@ struct CardSound {
    std::atomic<bool> stop { false };
    std::atomic<long long> played { 0 }, dropped { 0 }, centre { 0 };
    std::atomic<int> volume { -1 }; // the backbox mixer's PCM volume as the game last set it; -1: not set yet
+   FILE* centreOut = nullptr;      // pcmout=: the cabinet speaker's PCM is kept as well, as the game wrote it
    std::thread thread;
 };
 
@@ -511,6 +512,8 @@ static void CardSoundThread(CardSound* const s)
          done[c] += (long long)(whole / 4);
          if (c == 1) {
             s->centre += (long long)whole;
+            if (s->centreOut)
+               fwrite(buf.data(), 1, whole, s->centreOut);
             continue;
          }
          if (gain < 65536) {
@@ -575,6 +578,8 @@ static void StopCardSound(CardSound& s)
       return;
    s.stop.store(true);
    s.thread.join();
+   if (s.centreOut)
+      fclose(s.centreOut);
    Log("sound: %lld bytes passed on, %lld not taken by the reader, %lld bytes of the cabinet speaker's PCM, last volume %d",
       s.played.load(), s.dropped.load(), s.centre.load(), s.volume.load());
 }
@@ -1671,6 +1676,8 @@ int main(int argc, char** argv)
    // sound=card needs a shim without PAD's ALSA stub (shim= / HELPER_SHIM): with the stub in, the game never
    // reaches the library and the pipes made here stay empty.
    CardSound cardSnd;
+   if (cardSound && !pcmOut.empty() && !nopcm)
+      cardSnd.centreOut = fopen((pcmOut + ".center").c_str(), "wb");
    if (cardSound && !StartCardSound(cardSnd, g_base + "/libasound_module_ctl_spike2.so"))
       Log("sound: the card's library is not set up; a shim without the ALSA stub will play nothing");
 
