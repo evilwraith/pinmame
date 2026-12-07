@@ -2,7 +2,7 @@
 
 /* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
 
-       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [seconds=<n>]
+       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [sound=card] [pcmout=<file>] [seconds=<n>]
 
    model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
    cabinet switches) and /dev/i2c-1 (the machine's store) are opened here and their ioctl calls answered
@@ -36,6 +36,10 @@
    The game runs in its own user, mount and network namespaces; nothing is mounted outside it. The host maps
    <stage>/dump/padsw and <stage>/dump/padled and reads <stage>/dump/audio.fifo ("nopcm": this helper
    leaves the pipe to it).
+
+   sound=card (Phase 3, with a shim built without PAD's ALSA stub): the game's sound comes through the
+   alsa-lib of its own card image, see CardSoundThread. <dir>/libasound_module_ctl_spike2.so is the control
+   plug-in (spike2_sndctl.c).
 
    The LCD: the host names the panel, the compositor it runs under and the only GPU userspace a process may
    load on the cabinets (S2_LCD_OUTPUT, S2_WAYLAND_DISPLAY, S2_XDG_RUNTIME_DIR, S2_CART_DIR).
@@ -407,6 +411,172 @@ static pid_t StartVid()
    Log("video host did not start in 120 s");
    kill(-vid, SIGKILL);
    return 0;
+}
+
+// ---- Phase 3: the game's sound through the card's own libasound ---------------------------------------
+// "sound=card" (or HELPER_SOUND=card in the title's conf), with a shim built without PAD's ALSA stub: the
+// game's snd_* calls reach the alsa-lib of its own card image. A configuration file in the stage sends each
+// of its two PCMs (sgtl5000main, the backbox speakers; sgtl5000center, the cabinet speaker) to a pipe, and
+// a control plug-in of ours (spike2_sndctl.c, built for the game's 32-bit ARM) gives its two mixers the
+// elements they look up and writes down what the game sets. alsa-lib's "file" PCM has no clock: it writes
+// as fast as the pipe takes, and blocks when it is full (measured, plan section 9, 0c). This thread is the
+// sound device's clock: it takes 44,100 frames a second from each pipe and no more, scales the main PCM by
+// the volume the game set on the backbox mixer (192 = 0 dB, 0.5 dB a step, 0 = mute: the SGTL5000's own
+// scale, as PAD's stub reads it) and passes it on to dump/audio.fifo, the pipe the controller reads, without
+// blocking. The cabinet speaker's PCM is taken at the same pace and counted, not played: PAD plays the main
+// one alone, and the two are separate mixes.
+static const char* const s_cardSoundConf =
+   "# written by spike2-run for this run (sound=card)\n"
+   "pcm.!sysdefault {\n\t@args [ CARD ]\n\t@args.CARD { type string }\n\ttype file\n\tformat \"raw\"\n"
+   "\tfile { @func concat strings [ \"/dump/pcm-\" $CARD \".fifo\" ] }\n\tslave.pcm \"null\"\n}\n"
+   "pcm.!default { type null }\n"
+   "ctl.backbox { type spike2 name \"backbox\" }\n"
+   "ctl.cabinet { type spike2 name \"cabinet\" }\n"
+   "ctl.!default { type spike2 name \"default\" }\n";
+
+struct CardSound {
+   string dump;
+   int in[2] = { -1, -1 }; // the read ends: main, centre
+   int out = -1;           // dump/audio.fifo, write end
+   std::atomic<bool> stop { false };
+   std::atomic<long long> played { 0 }, dropped { 0 }, centre { 0 };
+   std::atomic<int> volume { -1 }; // the backbox mixer's PCM volume as the game last set it; -1: not set yet
+   std::thread thread;
+};
+
+// 192 = the game's full level, every step below 0.5 dB quieter, 0 = mute
+static int CardSoundGainQ16(long v)
+{
+   if (v <= 0)
+      return 0;
+   if (v >= 192)
+      return 65536;
+   double g = 65536.0;
+   for (long k = v; k < 192; k++)
+      g *= 0.94406087628592;
+   return (int)(g + 0.5);
+}
+
+static void CardSoundThread(CardSound* const s)
+{
+   constexpr double rate = 44100.0;
+   constexpr long long credit = 2205; // 50 ms: what a late tick may catch up; time lost beyond it is not played later
+   const string ctlLog = s->dump + "/ctl-backbox.log";
+   long ctlAt = 0;
+   int gain = 65536;
+   double nextCtl = 0;
+   const double t0 = Now();
+   long long done[2] = { 0, 0 };
+   std::vector<unsigned char> buf(credit * 4 + 4);
+   size_t carry[2] = { 0, 0 };
+   unsigned char carried[2][4];
+   while (!s->stop.load()) {
+      Sleep(0.005);
+      const double now = Now();
+      if (now >= nextCtl) { // what the game wrote to the backbox mixer since the last look
+         nextCtl = now + 0.2;
+         if (FILE* const f = fopen(ctlLog.c_str(), "r")) {
+            fseek(f, ctlAt, SEEK_SET);
+            char line[160];
+            while (fgets(line, sizeof(line), f)) {
+               if (!strchr(line, '\n'))
+                  break; // a line still being written
+               ctlAt = ftell(f);
+               long l = 0, r = 0;
+               if (sscanf(line, "write PCM Playback Volume = %ld %ld", &l, &r) == 2 && l != s->volume.load()) {
+                  s->volume.store((int)l);
+                  gain = CardSoundGainQ16(l);
+                  Log("sound: the game set the backbox volume to %ld of 192 (gain %.3f)", l, gain / 65536.0);
+               }
+            }
+            fclose(f);
+         }
+      }
+      const long long due = (long long)((now - t0) * rate);
+      for (int c = 0; c < 2; c++) {
+         if (s->in[c] < 0)
+            continue;
+         if (due - done[c] > credit)
+            done[c] = due - credit;
+         const long long want = due - done[c];
+         if (want <= 0)
+            continue;
+         memcpy(buf.data(), carried[c], carry[c]);
+         const ssize_t n = read(s->in[c], buf.data() + carry[c], (size_t)want * 4 - carry[c]);
+         if (n <= 0)
+            continue; // nothing written yet, or no writer
+         const size_t have = carry[c] + (size_t)n, whole = have - have % 4;
+         carry[c] = have - whole;
+         memcpy(carried[c], buf.data() + whole, carry[c]);
+         done[c] += (long long)(whole / 4);
+         if (c == 1) {
+            s->centre += (long long)whole;
+            continue;
+         }
+         if (gain < 65536) {
+            short* const p = (short*)buf.data();
+            for (size_t i = 0; i < whole / 2; i++)
+               p[i] = (short)(((long long)p[i] * gain + 32768) >> 16);
+         }
+         const ssize_t w = s->out >= 0 ? write(s->out, buf.data(), whole) : -1;
+         const size_t wrote = w > 0 ? (size_t)w - (size_t)w % 4 : 0; // a pipe takes whole frames or the reader re-frames
+         s->played += (long long)wrote;
+         s->dropped += (long long)(whole - wrote);
+      }
+   }
+}
+
+// Before the game starts: the configuration and the plug-in into the stage, the pipes, the clock thread.
+static bool StartCardSound(CardSound& s, const string& plugin)
+{
+   s.dump = g_stage + "/dump";
+   MakeDirs(g_stage + "/usr/lib/alsa-lib");
+   if (!CopyFile(plugin, g_stage + "/usr/lib/alsa-lib/libasound_module_ctl_spike2.so")) {
+      Log("sound: %s could not be copied into the stage", plugin.c_str());
+      return false;
+   }
+   if (FILE* const f = fopen((g_stage + "/etc/asound.conf").c_str(), "w")) {
+      fputs(s_cardSoundConf, f);
+      fclose(f);
+   }
+   else {
+      Log("sound: no etc/asound.conf in the stage: %s", strerror(errno));
+      return false;
+   }
+   static const char* const cards[2] = { "sgtl5000main", "sgtl5000center" };
+   for (int c = 0; c < 2; c++) {
+      const string path = s.dump + "/pcm-" + cards[c] + ".fifo";
+      unlink(path.c_str());
+      if (mkfifo(path.c_str(), 0666) != 0 || (s.in[c] = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)) < 0) {
+         Log("sound: no pipe %s: %s", path.c_str(), strerror(errno));
+         return false;
+      }
+      fcntl(s.in[c], F_SETPIPE_SZ, 8192); // what the game is ahead of the clock by: 46 ms
+   }
+   unlink((s.dump + "/ctl-backbox.log").c_str());
+   unlink((s.dump + "/ctl-cabinet.log").c_str());
+   if (FILE* const f = fopen((s.dump + "/audio.fmt").c_str(), "w")) {
+      fputs("44100 2\n", f);
+      fclose(f);
+   }
+   s.out = open((s.dump + "/audio.fifo").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+   if (s.out < 0) {
+      Log("sound: dump/audio.fifo has no reader to write to: %s", strerror(errno));
+      return false;
+   }
+   s.thread = std::thread(CardSoundThread, &s);
+   Log("sound: the card's own libasound, two PCMs taken at 44100 frames a second each (%s)", plugin.c_str());
+   return true;
+}
+
+static void StopCardSound(CardSound& s)
+{
+   if (!s.thread.joinable())
+      return;
+   s.stop.store(true);
+   s.thread.join();
+   Log("sound: %lld bytes passed on, %lld not taken by the reader, %lld bytes of the cabinet speaker's PCM, last volume %d",
+      s.played.load(), s.dropped.load(), s.centre.load(), s.volume.load());
 }
 
 // PAD's GL host, outside the game's namespaces: it replays the game's GL calls from the ring in dump/padgl
@@ -1391,6 +1561,8 @@ int main(int argc, char** argv)
    bool nopcm = false; // the host reads the game's PCM pipe itself
    bool modelBus = false, modelPty = false, pollChanged = false;
    string shimFile;
+   string pcmOut;          // pcmout=<file>: what this helper drains from the PCM pipe is kept (a test aid; not with nopcm)
+   bool cardSound = false; // sound=card: the game's own libasound and this helper as its clock (Phase 3)
    double seconds = 0;
    for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
@@ -1402,6 +1574,9 @@ int main(int argc, char** argv)
       }
       if (!strncmp(argv[i], "shim=", 5))
          shimFile = argv[i] + 5;
+      cardSound |= !strcmp(argv[i], "sound=card");
+      if (!strncmp(argv[i], "pcmout=", 7))
+         pcmOut = argv[i] + 7;
       if (!strncmp(argv[i], "seconds=", 8))
          seconds = atof(argv[i] + 8);
    }
@@ -1438,6 +1613,10 @@ int main(int argc, char** argv)
    if (const auto it = extra.find("PAD_HELPER_SHIM"); it != extra.end()) {
       if (shimFile.empty() && !it->second.empty())
          shimFile = g_base + '/' + it->second;
+      extra.erase(it);
+   }
+   if (const auto it = extra.find("PAD_HELPER_SOUND"); it != extra.end()) {
+      cardSound |= it->second == "card";
       extra.erase(it);
    }
    if (!shimFile.empty()) {
@@ -1489,6 +1668,11 @@ int main(int argc, char** argv)
    const int hold = nopcm ? open(fifo.c_str(), O_RDWR | O_NONBLOCK) : -1;
    (void)hold;
    Log("PCM pipe: %s", nopcm ? "held open for the controller" : "drained here");
+   // sound=card needs a shim without PAD's ALSA stub (shim= / HELPER_SHIM): with the stub in, the game never
+   // reaches the library and the pipes made here stay empty.
+   CardSound cardSnd;
+   if (cardSound && !StartCardSound(cardSnd, g_base + "/libasound_module_ctl_spike2.so"))
+      Log("sound: the card's library is not set up; a shim without the ALSA stub will play nothing");
 
    // the node bus: a pty the shim opens as /dev/ttymxc1 and answers itself
    const int master = posix_openpt(O_RDWR | O_NOCTTY);
@@ -1612,12 +1796,16 @@ int main(int argc, char** argv)
    else
       Log("game started, pid %d", (int)pid);
    long long pcm = 0;
+   FILE* const pcmFile = (afd >= 0 && !pcmOut.empty()) ? fopen(pcmOut.c_str(), "wb") : nullptr;
    double last = Now();
    std::vector<char> buf(65536);
    while (!g_stop && pid) {
       Sleep(0.02);
-      for (ssize_t n; afd >= 0 && (n = read(afd, buf.data(), buf.size())) > 0;)
+      for (ssize_t n; afd >= 0 && (n = read(afd, buf.data(), buf.size())) > 0;) {
          pcm += n;
+         if (pcmFile)
+            fwrite(buf.data(), 1, (size_t)n, pcmFile);
+      }
       while (!modelPty && read(master, buf.data(), 4096) > 0) { }
       if (seconds > 0 && Now() >= seconds) {
          Log("the run's %.0f s are over", seconds);
@@ -1631,13 +1819,22 @@ int main(int argc, char** argv)
       }
       if (Now() - last >= 30) {
          last = Now();
-         Log("alive, %lld PCM bytes so far", pcm);
+         if (cardSnd.thread.joinable())
+            Log("alive, sound: %lld bytes passed on, %lld not taken, %lld of the cabinet speaker's", cardSnd.played.load(), cardSnd.dropped.load(),
+               cardSnd.centre.load());
+         else
+            Log("alive, %lld PCM bytes so far", pcm);
       }
    }
    if (pid) {
       kill(-pid, SIGKILL);
       while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) { }
       Log("game stopped");
+   }
+   StopCardSound(cardSnd);
+   if (pcmFile) {
+      fclose(pcmFile);
+      Log("PCM pipe: %lld bytes kept in %s", pcm, pcmOut.c_str());
    }
    if (busThread.joinable()) {
       g_busStop = true;
