@@ -2,7 +2,7 @@
 
 /* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
 
-       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [sound=card] [pcmout=<file>] [seconds=<n>]
+       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
    model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
    cabinet switches) and /dev/i2c-1 (the machine's store) are opened here and their ioctl calls answered
@@ -40,6 +40,10 @@
    sound=card (Phase 3, with a shim built without PAD's ALSA stub): the game's sound comes through the
    alsa-lib of its own card image, see CardSoundThread. <dir>/libasound_module_ctl_spike2.so is the control
    plug-in (spike2_sndctl.c).
+
+   video=card (Phase 3, with a shim built without PAD's GStreamer stubs): the game's clips play in the
+   GStreamer 0.10 of its own card image, see StartCardVideo. <dir>/libgstspike2vpudec.so is the element that
+   stands where the i.MX6 decoder stands (spike2_vpudec.c).
 
    The LCD: the host names the panel, the compositor it runs under and the only GPU userspace a process may
    load on the cabinets (S2_LCD_OUTPUT, S2_WAYLAND_DISPLAY, S2_XDG_RUNTIME_DIR, S2_CART_DIR).
@@ -414,6 +418,24 @@ static pid_t StartVid()
 }
 
 // ---- Phase 3: the game's sound through the card's own libasound ---------------------------------------
+// "video=card" (or HELPER_VIDEO=card in the title's conf), with a shim built without PAD's GStreamer stubs:
+// the game's pipelines (filesrc ! qtdemux ! queue ! vpudec ! fakesink) run in the GStreamer 0.10 of its own
+// card image, and the one element that cannot work there, the i.MX6 decoder, is replaced by ours of the same
+// name (spike2_vpudec.c, built for the game's 32-bit ARM, beside the title's conf). Two plug-ins that both
+// register "vpudec" leave the registry with a mix of the two, so the i.MX one is taken out of the stage.
+static bool StartCardVideo(const string& plugin)
+{
+   const string dir = g_stage + "/usr/lib/gstreamer-0.10";
+   if (!CopyFile(plugin, dir + "/libgstspike2vpudec.so")) {
+      Log("video=card: %s could not be copied into the stage", plugin.c_str());
+      return false;
+   }
+   const string imx = dir + "/libmfw_vpu.so";
+   const bool gone = unlink(imx.c_str()) == 0 || errno == ENOENT;
+   Log("video=card: the card's GStreamer with our vpudec element; the i.MX one is %s", gone ? "out of the stage" : "STILL THERE");
+   return gone;
+}
+
 // "sound=card" (or HELPER_SOUND=card in the title's conf), with a shim built without PAD's ALSA stub: the
 // game's snd_* calls reach the alsa-lib of its own card image. A configuration file in the stage sends each
 // of its two PCMs (sgtl5000main, the backbox speakers; sgtl5000center, the cabinet speaker) to a pipe, and
@@ -1568,6 +1590,7 @@ int main(int argc, char** argv)
    string shimFile;
    string pcmOut;          // pcmout=<file>: what this helper drains from the PCM pipe is kept (a test aid; not with nopcm)
    bool cardSound = false; // sound=card: the game's own libasound and this helper as its clock (Phase 3)
+   bool cardVideo = false; // video=card: the game's own GStreamer with our vpudec element (Phase 3)
    double seconds = 0;
    for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
@@ -1580,6 +1603,7 @@ int main(int argc, char** argv)
       if (!strncmp(argv[i], "shim=", 5))
          shimFile = argv[i] + 5;
       cardSound |= !strcmp(argv[i], "sound=card");
+      cardVideo |= !strcmp(argv[i], "video=card");
       if (!strncmp(argv[i], "pcmout=", 7))
          pcmOut = argv[i] + 7;
       if (!strncmp(argv[i], "seconds=", 8))
@@ -1624,6 +1648,10 @@ int main(int argc, char** argv)
       cardSound |= it->second == "card";
       extra.erase(it);
    }
+   if (const auto it = extra.find("PAD_HELPER_VIDEO"); it != extra.end()) {
+      cardVideo |= it->second == "card";
+      extra.erase(it);
+   }
    if (!shimFile.empty()) {
       const bool ok = CopyFile(shimFile, g_stage + "/lib/hwshim.so");
       Log("shim for this run: %s%s", shimFile.c_str(), ok ? "" : " (COULD NOT BE COPIED)");
@@ -1642,7 +1670,8 @@ int main(int argc, char** argv)
    const string why = LcdImpossible();
    if (why.empty()) {
       GlLibs(true);
-      vid = StartVid();
+      // video=card: PAD's video host has no reader (its ring is filled for the stub this run's shim lacks)
+      vid = cardVideo ? 0 : StartVid();
       if (vid)
          extra["PAD_GL_VIDRING"] = g_stage + "/dump/padvid";
       host = StartHost(extra);
@@ -1680,6 +1709,8 @@ int main(int argc, char** argv)
       cardSnd.centreOut = fopen((pcmOut + ".center").c_str(), "wb");
    if (cardSound && !StartCardSound(cardSnd, g_base + "/libasound_module_ctl_spike2.so"))
       Log("sound: the card's library is not set up; a shim without the ALSA stub will play nothing");
+   if (cardVideo && !StartCardVideo(g_base + "/libgstspike2vpudec.so"))
+      Log("video: the card's GStreamer is not set up; a shim without the GStreamer stubs will show no clip");
 
    // the node bus: a pty the shim opens as /dev/ttymxc1 and answers itself
    const int master = posix_openpt(O_RDWR | O_NOCTTY);
@@ -1859,7 +1890,7 @@ int main(int argc, char** argv)
    if (vid)
       kill(-vid, SIGKILL); // the host and the ffmpegs it started
    SaveData();
-   for (const char* const name : { "game", "host", "vid" })
+   for (const char* const name : { "game", "host", "vid", "vpudec" }) // vpudec: our element's own log (video=card)
       CopyFile(g_stage + "/dump/" + name + ".log", g_base + "/log/" + g_title + '-' + name + ".log");
    RemoveAll(g_stage); // give the RAM back
    Log("done");
