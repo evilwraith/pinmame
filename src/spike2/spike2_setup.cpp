@@ -66,6 +66,32 @@ struct Failure { string what; };
 
 FILE* s_log = nullptr;
 timespec s_t0;
+string s_progressPath; // <log dir>/setup.progress: "<fraction 0..1> <one line for a person>", what a host shows while it waits
+double s_progressAt = -10;
+
+double Elapsed();
+
+void Progress(double fraction, const char* format, ...) __attribute__((format(printf, 2, 3)));
+void Progress(double fraction, const char* format, ...)
+{
+   if (s_progressPath.empty())
+      return;
+   char text[200];
+   va_list arg;
+   va_start(arg, format);
+   vsnprintf(text, sizeof(text), format, arg);
+   va_end(arg);
+   // never back: the game's size is only known once every inode table has passed, so an early figure can be high
+   static double shown = 0;
+   fraction = shown = std::max(shown, fraction);
+   const string tmp = s_progressPath + ".tmp";
+   if (FILE* const f = fopen(tmp.c_str(), "w")) {
+      fprintf(f, "%.4f %s\n", fraction < 0 ? 0.0 : fraction > 1 ? 1.0 : fraction, text);
+      fclose(f);
+      rename(tmp.c_str(), s_progressPath.c_str());
+   }
+   s_progressAt = Elapsed();
+}
 
 double Elapsed()
 {
@@ -333,7 +359,7 @@ public:
 
    std::map<uint32_t, Inode> inodes;
    std::set<uint32_t> excluded;
-   uint64_t dataBytes = 0, skippedBytes = 0;
+   uint64_t dataBytes = 0, skippedBytes = 0, fileBytes = 0; // fileBytes: the sizes of the regular files met so far
    int passes = 0;
    std::function<void()> tick;
    const std::set<string>& Skip() const { return m_skip; }
@@ -494,8 +520,10 @@ private:
          ino.ino = number;
          ino.mode = mode;
          ino.size = U32(o + 4);
-         if (kind == S_IFREG)
+         if (kind == S_IFREG) {
             ino.size |= (uint64_t)U32(o + 108) << 32;
+            fileBytes += ino.size;
+         }
          ino.mtime = U32(o + 16);
          ino.flags = U32(o + 32);
          memcpy(ino.iblock, o + 40, 60);
@@ -1440,18 +1468,25 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
    MakeDir(tmp);
    MakeDir(tmp + "/o");
    MakeDir(tmp + "/f");
+   // what a waiting host shows: the machine's system files are the first twentieth, the game nearly all the rest
+   Progress(0.0, "Reading the game card");
 
    // partition 2, the machine's root file system, lies before the games': it is read first
    Ext os(card, lba[1] * 512, tmp + "/o", { "lost+found" });
    os.Open();
    os.Run();
    os.CloseFiles();
+   Progress(0.03, "Unpacking the machine's system files");
    WriteOsTar(os, tmp + "/o", tmp + "/os.tar");
    RemoveTree(tmp + "/o");
+   Progress(0.05, "Reading the game card");
 
    Ext fs(card, lba[2] * 512, tmp + "/f", { "lost+found", "spk" });
    uint64_t mark = 0;
    fs.tick = [&] {
+      if (Elapsed() - s_progressAt >= 1.0 && fs.fileBytes)
+         Progress(0.05 + 0.92 * (double)(fs.dataBytes + fs.skippedBytes) / (double)fs.fileBytes, "Unpacking the game (%.1f of %.1f GB)", (double)fs.dataBytes / 1e9,
+            (double)fs.fileBytes / 1e9);
       if (card.total - mark >= (2ull << 30)) {
          mark = card.total;
          Say("  pass %d at %.1f of %.1f GiB, %.2f GB of files written, %.0f MB/s inflated", fs.passes, (double)card.pos / 1073741824.0, (double)card.size / 1073741824.0,
@@ -1476,6 +1511,7 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
       Fail("partition 3 holds %zu game folders: one is wanted", titles.size());
    const string title = titles[0].second;
    Say("the card's game folder: %s", title.c_str());
+   Progress(0.97, "Checking the game's files");
 
    const string tree = tmp + "/tree";
    MakeDir(tree);
@@ -1561,6 +1597,7 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
    if (!Exists(target + ".conf"))
       WriteText(target + ".conf", "GL_W=1360\nGL_H=768\n");
    RemoveTree(tmp);
+   Progress(1.0, "The game is set up");
    Say("-> %s, %s.os.tar", target.c_str(), name.c_str());
    if (keep)
       Say("the card image stays (keep)");
@@ -1589,6 +1626,7 @@ int spike2_setup_main(int argc, char** argv)
    const string logDir = (cut == string::npos ? string(".") : dir.substr(0, cut)) + "/spike2-log";
    mkdir(logDir.c_str(), 0755);
    s_log = fopen((logDir + "/setup.log").c_str(), "a");
+   s_progressPath = logDir + "/setup.progress";
    int rc = 0;
    try {
       Setup(dir, keep, keep && argc > 4 ? argv[4] : "");
@@ -1598,6 +1636,7 @@ int spike2_setup_main(int argc, char** argv)
       Say("FAILED: %s", f.what.c_str());
       rc = 1;
    }
+   unlink(s_progressPath.c_str()); // no setup runs any more: what it came to is the log's last line
    if (s_log)
       fclose(s_log);
    return rc;
