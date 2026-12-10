@@ -80,6 +80,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <poll.h>
@@ -945,9 +946,14 @@ static void BusThread(int master, spike2_devices* dev)
 
 // model=bus: the game's calls on the bus descriptor, handed over by the kernel. The filter is for the
 // game's own system calls only (32-bit ARM numbers); this helper's calls up to the exec pass.
-constexpr int BUS_FD = 200;
+// The numbers are high because the trap goes by number alone, whatever the game has behind it: D&D LE
+// keeps 187 of its LCD scene files open, so its own descriptors ran past 200, where the bus used to
+// sit. On a launch where one of them reached 200 before the game opened the bus, a file's read call
+// was answered as a bus read and the game ended in an exception 12 s in (4kp, 2026-12-10). Below 1024:
+// the usual limit of open files, and what select() takes.
+constexpr int BUS_FD = 1000;
 // model=dev: the CPU board's devices sit at the numbers above it, and their ioctl and close calls come here too
-constexpr int SPI_FD = 201, I2C_FD = 202, I2C_FDS = 8, DEV_FD_LAST = I2C_FD + I2C_FDS - 1;
+constexpr int SPI_FD = 1001, I2C_FD = 1002, I2C_FDS = 8, DEV_FD_LAST = I2C_FD + I2C_FDS - 1;
 constexpr uint64_t SPI_TRANSFER_NS = 640000; // 8 bytes at 100 kHz: PAD's PAD_SPI_US
 constexpr uint64_t I2C_BYTE_NS = 90000;      // PAD's PAD_I2C_US, a byte (each message counts two more)
 
@@ -1153,6 +1159,20 @@ static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t&
       ReadSwitchConfig(pid, sw);
    }
    return true;
+}
+
+// The table as a file beside the logs, <name>-switches.txt: a title's map needs its "swid <board>
+// <input> <id>" lines (which button a board-fired coil follows), and until now they came from a run
+// of PAD's shim. Written when the table is found and again when the game has filled in the numbers.
+static void WriteSwitchFile(const std::vector<GameSwitch>& table)
+{
+   FILE* const f = fopen((LogDir() + '/' + LogName() + "-switches.txt").c_str(), "w");
+   if (!f)
+      return;
+   fprintf(f, "# %s: the game's switch table, read from the running game. swid <board> <input> <id>; then Stern's number and the level of the open switch\n", g_title.c_str());
+   for (size_t id = 1; id < table.size(); id++)
+      fprintf(f, "swid %d %d %d   # number %d, rest %s\n", (int)table[id].node, (int)table[id].input, (int)id, (int)table[id].number, table[id].restHigh ? "high" : "low");
+   fclose(f);
 }
 
 // The host's switches: the block the library writes (PAD's padsw: a byte per switch id at 8 for the
@@ -1387,6 +1407,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
                   per += ' ' + std::to_string(b) + ':' + std::to_string(boards[b]);
             Log("node bus model: switch table at 0x%08x, %zu switches (board:count%s), %d rest high; search took %.0f ms",
                base, feed.table.size() - 1, per.c_str(), high, (Now() - t) * 1000);
+            WriteSwitchFile(feed.table);
          }
          nextSearch = Now() + 1.0;
       }
@@ -1401,6 +1422,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
             for (size_t id = 1; id < feed.table.size(); id++)
                high += feed.table[id].restHigh ? 1 : 0;
             Log("node bus model: %d switches changed their configuration, %d rest high now", changed, high);
+            WriteSwitchFile(feed.table);
          }
       }
       feed.Apply(dev);
@@ -1715,6 +1737,14 @@ int main(int argc, char** argv)
    g_title = argv[1];
    g_base = argv[2];
    g_stage = argv[3];
+   {
+      // the game's bus and device descriptors are placed at BUS_FD and above: the limit must allow the numbers
+      rlimit lim {};
+      if (getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < 1024 && lim.rlim_max >= 1024) {
+         lim.rlim_cur = 1024;
+         setrlimit(RLIMIT_NOFILE, &lim);
+      }
+   }
    bool nopcm = false; // the host reads the game's PCM pipe itself
    bool modelBus = false, modelPty = false, pollChanged = false;
    bool said = false; // an argument or a conf line names the model, the shim, the sound or the video path
