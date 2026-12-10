@@ -4,6 +4,12 @@
 
        spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
+   With no model=, shim=, sound= or video= argument and no HELPER_ line in the title's conf, the run is
+   model=dev shim=none sound=card video=card (Phase 4 of the plan: the fork's own path is the default), if
+   the two plug-ins that path needs are found (Res() below); HELPER_MODEL=shim in the conf keeps PAD's shim
+   for everything. The pieces that are ours and not the title's (the two plug-ins and host/) are looked for
+   beside the title first, then in "spike2/" beside this program, which is where a cart carries them.
+
    model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
    cabinet switches) and /dev/i2c-1 (the machine's store) are opened here and their ioctl calls answered
    by spike2_devices, each answer held for the time the transfer takes on the machine (which is all that
@@ -28,7 +34,8 @@
        <title>.conf             KEY=VALUE lines exported to the game as PAD_<KEY> (NB_SILENT=2,4 ...); the GL_ ones
                                 go to the GL host as well, HOST_<X> ones to the GL host only as PAD_<X>
        host/                    PAD's GL host for the cabinet (padglhost, lib/libX11.so.6) and PAD's video host as
-                                it is (padvidhost.py, padpath.py)
+                                it is (padvidhost.py, padpath.py); only for a title that carries its own: the
+                                cart's is in spike2/host beside this program
        data/<title>.tar         the machine's /data (adjustments, high scores), restored and saved around a run
        log/                     this helper's log and the last run's game log
 
@@ -365,13 +372,28 @@ static void GlLibs(bool bridge)
 // ---- the hosts ----------------------------------------------------------------------------------
 
 static string g_lcd, g_cart, g_wl, g_rt;
+static const char* const kSoundPlugin = "libasound_module_ctl_spike2.so"; // spike2_sndctl.c
+static const char* const kVideoPlugin = "libgstspike2vpudec.so";          // spike2_vpudec.c
+
+// Where a piece that is ours lives: beside the title when the title carries its own (a build being tried,
+// a table folder from before the cart had them), else in "spike2/" beside this program (the cart). "" when
+// it is in neither place.
+static string g_res;
+static string Res(const string& name)
+{
+   if (Exists(g_base + '/' + name))
+      return g_base + '/' + name;
+   if (!g_res.empty() && Exists(g_res + '/' + name))
+      return g_res + '/' + name;
+   return "";
+}
 
 static string LcdImpossible()
 {
    if (g_lcd.empty())
       return "no panel named by the controller";
-   if (!Exists(g_base + "/host/padglhost"))
-      return "no host/padglhost beside the title";
+   if (Res("host/padglhost").empty())
+      return "no host/padglhost beside the title or in spike2/ beside the helper";
    if (g_wl.empty() || !Exists(g_rt + '/' + g_wl))
       return "no compositor socket";
    if (!Exists(g_cart + "/libmali.so.1"))
@@ -384,9 +406,9 @@ static string LcdImpossible()
 // dump/padvid; the game hands the GL host a slot of that ring per video frame.
 static pid_t StartVid()
 {
-   const string py = g_base + "/host/padvidhost.py";
-   if (!Exists(py) || !Exists("/usr/bin/ffmpeg") || !Exists("/usr/bin/python3")) {
-      Log("no video host: %s", !Exists(py) ? "no host/padvidhost.py" : !Exists("/usr/bin/ffmpeg") ? "no /usr/bin/ffmpeg" : "no /usr/bin/python3");
+   const string py = Res("host/padvidhost.py");
+   if (py.empty() || !Exists("/usr/bin/ffmpeg") || !Exists("/usr/bin/python3")) {
+      Log("no video host: %s", py.empty() ? "no host/padvidhost.py" : !Exists("/usr/bin/ffmpeg") ? "no /usr/bin/ffmpeg" : "no /usr/bin/python3");
       return 0;
    }
    const string ring = g_stage + "/dump/padvid";
@@ -705,7 +727,8 @@ static pid_t StartHost(std::map<string, string> extra)
 {
    const string dst = g_stage + "/host";
    RemoveAll(dst);
-   CopyTree(g_base + "/host", dst); // the drive may be noexec; the stage is not
+   const string glhost = Res("host/padglhost"); // the whole host/ from where its program is
+   CopyTree(glhost.substr(0, glhost.rfind('/')), dst); // the drive may be noexec; the stage is not
    chmod((dst + "/padglhost").c_str(), 0755);
    std::map<string, string> env = { { "PATH", "/usr/bin:/bin" }, { "HOME", "/tmp" }, { "LD_LIBRARY_PATH", g_cart + ':' + dst + "/lib" },
       { "WAYLAND_DISPLAY", g_wl }, { "XDG_RUNTIME_DIR", g_rt }, { "PAD_GL_WINDOW", "1" }, { "PAD_GL_WAYLAND", "1" }, { "PAD_WL_OUTPUT", g_lcd },
@@ -1681,6 +1704,7 @@ int main(int argc, char** argv)
    g_stage = argv[3];
    bool nopcm = false; // the host reads the game's PCM pipe itself
    bool modelBus = false, modelPty = false, pollChanged = false;
+   bool said = false; // an argument or a conf line names the model, the shim, the sound or the video path
    string shimFile;
    string pcmOut;          // pcmout=<file>: what this helper drains from the PCM pipe is kept (a test aid; not with nopcm)
    bool cardSound = false; // sound=card: the game's own libasound and this helper as its clock (Phase 3)
@@ -1688,6 +1712,7 @@ int main(int argc, char** argv)
    double seconds = 0;
    for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
+      said |= !strncmp(argv[i], "model=", 6) || !strncmp(argv[i], "shim=", 5) || !strncmp(argv[i], "sound=", 6) || !strncmp(argv[i], "video=", 6);
       if (!strncmp(argv[i], "model=", 6)) {
          g_devices = strstr(argv[i] + 6, "dev") != nullptr;
          modelBus = g_devices || strstr(argv[i] + 6, "bus") != nullptr;
@@ -1708,6 +1733,13 @@ int main(int argc, char** argv)
    g_cart = env("S2_CART_DIR");
    g_wl = env("S2_WAYLAND_DISPLAY");
    g_rt = env("S2_XDG_RUNTIME_DIR");
+   {
+      char self[4096] = {};
+      const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+      const string exe(self, n > 0 ? size_t(n) : 0);
+      if (const size_t slash = exe.rfind('/'); slash != string::npos)
+         g_res = exe.substr(0, slash) + "/spike2";
+   }
    g_t0 = std::chrono::steady_clock::now();
    MakeDirs(g_base + "/log");
    MakeDirs(g_base + "/data");
@@ -1724,6 +1756,8 @@ int main(int argc, char** argv)
    // A title can opt into the device model from its own folder (<title>.conf: HELPER_MODEL=bus and
    // HELPER_SHIM=<a file in that folder>, the shim that leaves the node bus alone), so that no cart
    // and no library has to change while the model is being proven. Arguments win.
+   for (const char* const key : { "PAD_HELPER_MODEL", "PAD_HELPER_SHIM", "PAD_HELPER_SOUND", "PAD_HELPER_VIDEO" })
+      said |= extra.count(key) != 0;
    if (const auto it = extra.find("PAD_HELPER_MODEL"); it != extra.end()) {
       if (!modelBus && !modelPty) {
          g_devices = it->second.find("dev") != string::npos;
@@ -1746,9 +1780,21 @@ int main(int argc, char** argv)
       cardVideo |= it->second == "card";
       extra.erase(it);
    }
-   // shim=none (HELPER_SHIM=none): nothing is preloaded into the game. A measurement of what is left of
-   // PAD's shim once the model answers the devices (Phase 4 of the plan); it wants model=dev, sound=card
-   // and video=card, or the game's calls go to devices that are not there.
+   // Nothing said: the fork's own path, when its two plug-ins are there (a cart without them, or a helper
+   // run from a build folder, keeps PAD's shim and says so)
+   if (!said) {
+      const bool snd = !Res(kSoundPlugin).empty(), vdo = !Res(kVideoPlugin).empty();
+      if (snd && vdo) {
+         g_devices = modelBus = cardSound = cardVideo = true;
+         shimFile = "none";
+         Log("no model, shim, sound or video named: the default, model=dev shim=none sound=card video=card");
+      }
+      else
+         Log("no model, shim, sound or video named, and no %s beside the title or in %s: PAD's shim answers the machine",
+            !snd ? kSoundPlugin : kVideoPlugin, g_res.c_str());
+   }
+   // shim=none (HELPER_SHIM=none): nothing is preloaded into the game. It wants model=dev, sound=card and
+   // video=card, or the game's calls go to devices that are not there.
    const bool noShim = shimFile == "none" || shimFile == g_base + "/none";
    if (noShim)
       Log("shim for this run: none, nothing is preloaded into the game");
@@ -1807,10 +1853,10 @@ int main(int argc, char** argv)
    CardSound cardSnd;
    if (cardSound && !pcmOut.empty() && !nopcm)
       cardSnd.centreOut = fopen((pcmOut + ".center").c_str(), "wb");
-   if (cardSound && !StartCardSound(cardSnd, g_base + "/libasound_module_ctl_spike2.so"))
+   if (cardSound && !StartCardSound(cardSnd, Res(kSoundPlugin)))
       Log("sound: the card's library is not set up; a shim without the ALSA stub will play nothing");
    CardVideo cardVid;
-   if (cardVideo && !StartCardVideo(cardVid, g_base + "/libgstspike2vpudec.so"))
+   if (cardVideo && !StartCardVideo(cardVid, Res(kVideoPlugin)))
       Log("video: the card's GStreamer is not set up; a shim without the GStreamer stubs will show no clip");
 
    // the node bus: a pty the shim opens as /dev/ttymxc1 and answers itself
