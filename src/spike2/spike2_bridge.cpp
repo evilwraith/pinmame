@@ -98,6 +98,7 @@ struct Mech {
 struct Helper {
    pid_t pid = 0;
    string title, dir, stage, lcd;
+   string set; // the set's name when the title is a set folder (SetLayout), else ""
    int64_t startMs = 0;
    time_t startWall = 0;
 };
@@ -178,6 +179,19 @@ string MapGame(const string& path, const string& name)
    return name;
 }
 
+// The set layout (plan 15): <dir> is a table's pinmame/roms folder and the map is named after the set.
+// The card's game folder is <dir>/<set>/, its OS stage <dir>/<set>.os.tar, and the map's "game" line gives
+// the folder's name on the card, which the game expects its directory to be called. A <dir> with
+// <title>/ and stage-os.tar is the layout before it; the OS stage's place tells the two apart.
+bool SetLayout(const string& dir, const string& map)
+{
+   struct stat st;
+   return !map.empty() && access((dir + '/' + map + ".os.tar").c_str(), R_OK) == 0 && stat((dir + '/' + map).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// Where a map's title tree is
+string TreeDir(const string& dir, const string& map, const string& title) { return dir + '/' + (SetLayout(dir, map) ? map : title); }
+
 // The one title a directory holds: a <map>.padmap whose title has its tree beside it. "" for none or several.
 string OnlyMap(const string& dir, int* count)
 {
@@ -190,7 +204,7 @@ string OnlyMap(const string& dir, int* count)
             continue;
          const string map = name.substr(0, name.size() - 7);
          struct stat st;
-         if (stat((dir + '/' + MapGame(dir + '/' + name, map)).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+         if (stat(TreeDir(dir, map, MapGame(dir + '/' + name, map)).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
             found = map;
             titles++;
          }
@@ -332,7 +346,7 @@ string NativeHelper()
 
 bool HaveHelper(const string& dir) { return !NativeHelper().empty() || access((dir + "/s2game.py").c_str(), R_OK) == 0; }
 
-Helper Spawn(const string& title, const string& dir, const string& stage)
+Helper Spawn(const string& title, const string& dir, const string& stage, const string& set)
 {
    const string native = NativeHelper();
    const string script = native.empty() ? dir + "/s2game.py" : native;
@@ -340,7 +354,8 @@ Helper Spawn(const string& title, const string& dir, const string& stage)
    // fork and exec only async-signal-safe calls are allowed.
    // "nopcm": the helper leaves the game's PCM pipe alone, AudioThread() below is its reader
    const char* const argvScript[] = { "python3", script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
-   const char* const argvNative[] = { script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
+   const string setArg = "set=" + set; // the set layout is the native helper's only
+   const char* const argvNative[] = { script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", set.empty() ? nullptr : setArg.c_str(), nullptr };
    const char* const program = native.empty() ? "/usr/bin/python3" : script.c_str();
    const char* const* const argv = native.empty() ? argvScript : argvNative;
    // The machine's LCD: PAD's GL host draws it as a client of the compositor the host runs under. The
@@ -365,6 +380,7 @@ Helper Spawn(const string& title, const string& dir, const string& stage)
    h.pid = pid > 0 ? pid : 0;
    h.title = title;
    h.dir = dir;
+   h.set = set;
    h.stage = stage;
    h.lcd = lcd ? g.setup.lcd : "no panel";
    h.startMs = NowMs();
@@ -870,6 +886,44 @@ int spike2_set_game(const spike2_setup* setup)
    return 1;
 }
 
+int spike2_find_game(const char* table_dir, const char* map_name, char* dir_out, unsigned dir_size)
+{
+   const string table = table_dir ? table_dir : "", map = map_name ? map_name : "";
+   if (dir_out && dir_size)
+      dir_out[0] = 0;
+   if (table.empty())
+      return 0;
+   const auto give = [&](const string& dir) {
+      if (dir_out && dir_size)
+         snprintf(dir_out, dir_size, "%s", dir.c_str());
+      return dir_out && dir.size() < dir_size ? 1 : 0;
+   };
+   // the set layout: a map with its OS stage and its game folder beside it
+   const string roms = table + "/pinmame/roms";
+   bool set = false;
+   if (!map.empty())
+      set = access((roms + '/' + map + ".padmap").c_str(), R_OK) == 0 && SetLayout(roms, map);
+   else if (DIR* const d = opendir(roms.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const string name = e->d_name;
+         if (name.size() > 7 && name.compare(name.size() - 7, 7, ".padmap") == 0 && SetLayout(roms, name.substr(0, name.size() - 7))) {
+            set = true;
+            break;
+         }
+      }
+      closedir(d);
+   }
+   // the layout before sets
+   const string old = table + "/spike2";
+   const bool before = access((old + "/stage-os.tar").c_str(), R_OK) == 0 && (map.empty() || access((old + '/' + map + ".padmap").c_str(), R_OK) == 0);
+   if (set && before) {
+      static std::atomic<bool> said { false };
+      if (!said.exchange(true))
+         LOGI("%s holds a set in pinmame/roms and a game in spike2/: the set is the one that runs", table.c_str());
+   }
+   return set ? give(roms) : before ? give(old) : 0;
+}
+
 int spike2_selected(void) { return g.selected ? 1 : 0; }
 
 int spike2_prestart(void)
@@ -892,7 +946,7 @@ int spike2_prestart(void)
       }
    }
    const string title = MapGame(dir + '/' + map + ".padmap", map);
-   g.pre = Spawn(title, dir, StageDir());
+   g.pre = Spawn(title, dir, StageDir(), SetLayout(dir, map) ? map : string());
    if (g.pre.pid <= 0)
       return 0;
    LOGI("game %s started ahead of the machine", title.c_str());
@@ -930,9 +984,15 @@ int spike2_start(char* error, unsigned error_size)
    }
    LoadMap(map);
    struct stat st;
-   if (stat((dir + '/' + g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+   const string set = SetLayout(dir, map) ? map : string();
+   if (stat(TreeDir(dir, map, g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
       if (error)
          snprintf(error, error_size, "the title %s is not in %s", g.title.c_str(), dir.c_str());
+      return 0;
+   }
+   if (!set.empty() && NativeHelper().empty()) {
+      if (error)
+         snprintf(error, error_size, "the set %s needs spike2-run beside libpinmame", set.c_str());
       return 0;
    }
    if (!HaveHelper(dir)) {
@@ -941,7 +1001,7 @@ int spike2_start(char* error, unsigned error_size)
       return 0;
    }
    g.stage = StageDir();
-   if (g.pre.pid > 0 && (g.pre.title != g.title || g.pre.dir != dir || g.pre.stage != g.stage))
+   if (g.pre.pid > 0 && (g.pre.title != g.title || g.pre.dir != dir || g.pre.set != set || g.pre.stage != g.stage))
       StopPrestarted("the table runs another title");
    Helper h;
    if (g.pre.pid > 0) {
@@ -950,7 +1010,7 @@ int spike2_start(char* error, unsigned error_size)
       LOGI("the game was started ahead of the machine, %.1f s ago", (double)(NowMs() - h.startMs) / 1000.0);
    }
    else
-      h = Spawn(g.title, dir, g.stage);
+      h = Spawn(g.title, dir, g.stage, set);
    if (h.pid <= 0) {
       if (error)
          snprintf(error, error_size, "the game's helper did not start");
@@ -997,7 +1057,7 @@ int spike2_running(char* reason, unsigned reason_size)
       g.helperPid = 0;
    }
    if (reason)
-      snprintf(reason, reason_size, "the game has stopped (see %s/log/%s-helper.log)", g.setup.dir.c_str(), g.title.c_str());
+      snprintf(reason, reason_size, "the game has stopped (see the helper's log: %s/log/%s-helper.log, or for a set <table>/pinmame/spike2-log/)", g.setup.dir.c_str(), g.title.c_str());
    return 0;
 }
 

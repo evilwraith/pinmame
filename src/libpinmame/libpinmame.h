@@ -646,6 +646,12 @@ typedef struct {
 // without SPIKE 2
 PINMAMEAPI PINMAME_STATUS PinmameSetSpike2Game(const PinmameSpike2Game* const p_game);
 
+// Where a table's SPIKE 2 game is: the directory to name as PinmameSpike2Game.p_dir, written to p_dir, for a host that
+// knows the table's folder and not how a game is laid out in it (a set in <table>/pinmame/roms, or <table>/spike2).
+// p_map "" or NULL: any game at all (cheap: no archive is read, so it can be asked before a table loads); a map's
+// name: that map is there. PINMAME_STATUS_GAME_NOT_FOUND when the folder holds none, or p_dir is too small.
+PINMAMEAPI PINMAME_STATUS PinmameFindSpike2Game(const char* const p_tableDir, const char* const p_map, char* const p_dir, const int dirSize);
+
 // Start the named game's process now, ahead of PinmameRun(): a SPIKE 2 game boots for most of a minute, and a host
 // that knows its table early can let it boot while the table loads. PinmameRun("spike2") adopts it;
 // PinmameCancelSpike2Prestart() stops one that no run adopted. PINMAME_STATUS_GAME_NOT_FOUND when nothing was started

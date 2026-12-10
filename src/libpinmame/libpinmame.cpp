@@ -4331,6 +4331,19 @@ PINMAMEAPI PINMAME_STATUS PinmameSetSpike2Game(const PinmameSpike2Game* const p_
 #endif
 }
 
+PINMAMEAPI PINMAME_STATUS PinmameFindSpike2Game(const char* const p_tableDir, const char* const p_map, char* const p_dir, const int dirSize)
+{
+	if (p_dir && dirSize > 0)
+		p_dir[0] = 0;
+#if HAS_SPIKE2
+	spike2_set_log(Spike2LogInfo, Spike2LogError);
+	return p_dir && dirSize > 0 && spike2_find_game(p_tableDir, p_map, p_dir, (unsigned)dirSize) ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_NOT_FOUND;
+#else
+	(void)p_tableDir; (void)p_map;
+	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
 PINMAMEAPI PINMAME_STATUS PinmamePrestartSpike2Game()
 {
 #if HAS_SPIKE2
