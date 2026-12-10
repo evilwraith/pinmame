@@ -424,6 +424,13 @@ string LastLine(const string& path)
    return last;
 }
 
+// What a host that waits for the setup may read without the bridge's lock (spike2_start holds that for
+// as long as the setup runs): whether one runs, and for which folder
+std::atomic<bool> s_setupRunning { false };
+std::mutex s_setupMx;
+string s_setupDir, s_setupText; // the text and the fraction last read: the helper removes its file a moment before it ends
+float s_setupFraction = -1.f;
+
 string SetupLog(const string& dir)
 {
    const size_t cut = dir.find_last_of('/');
@@ -453,6 +460,13 @@ void StartSetup(const string& dir)
    if (pid > 0) {
       g.setupPid = pid;
       g.setupStartMs = NowMs();
+      {
+         const std::lock_guard<std::mutex> lock(s_setupMx);
+         s_setupDir = dir;
+         s_setupText = "Reading the game card";
+         s_setupFraction = -1.f;
+      }
+      s_setupRunning.store(true);
       LOGI("the card image %s in %s is being set up (pid %d): the game folder, the OS stage and the map are made from it, once; this takes one to four minutes", card.c_str(),
          dir.c_str(), (int)pid);
    }
@@ -472,6 +486,7 @@ void StopSetup(const char* why)
    kill(g.setupPid, SIGKILL);
    waitpid(g.setupPid, &status, WNOHANG);
    g.setupPid = 0;
+   s_setupRunning.store(false);
 }
 
 // Waits for the card's setup to end. "" when it made the set, else what its log says last
@@ -492,6 +507,7 @@ string FinishSetup(const string& dir)
       }
    }
    g.setupPid = 0;
+   s_setupRunning.store(false);
    const string last = LastLine(SetupLog(dir));
    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
       LOGI("the card's setup is done after %.0f s", (double)(NowMs() - g.setupStartMs) / 1000.0);
@@ -1346,6 +1362,31 @@ int spike2_changed_solenoids(int* numbers, int* states, int max)
       for (int i = 0; i < count; i++)
          states[i] = states[i] ? 255 : 0;
    return count;
+}
+
+int spike2_setup_progress(char* text, unsigned size, float* fraction)
+{
+   if (text && size)
+      text[0] = 0;
+   if (fraction)
+      *fraction = -1.f;
+   if (!s_setupRunning.load())
+      return 0;
+   const std::lock_guard<std::mutex> lock(s_setupMx);
+   // "<fraction> <text>", written by the helper about once a second (spike2_setup.cpp, Progress)
+   const string log = SetupLog(s_setupDir);
+   std::ifstream f(log.substr(0, log.size() - 3) + "progress");
+   double value = -1;
+   string line;
+   if ((f >> value) && std::getline(f >> std::ws, line)) {
+      s_setupFraction = (float)value;
+      s_setupText = line;
+   }
+   if (fraction)
+      *fraction = s_setupFraction;
+   if (text && size)
+      snprintf(text, size, "%s", s_setupText.c_str());
+   return 1;
 }
 
 void spike2_set_levels(int mode)

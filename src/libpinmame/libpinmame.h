@@ -664,6 +664,13 @@ PINMAMEAPI void PinmameCancelSpike2Prestart(const char* const p_why);
 // to the game a moment later, once its balls have settled
 PINMAMEAPI int PinmameIsSpike2GameReady(const int playStarts);
 
+// 1 while a Stern card image in the selected game's folder is being set up (the game folder, the OS stage and the
+// map are made from it, once, at the first launch: one to four minutes). The machine's start waits for it, so
+// PinmameIsRunning() stays 2 meanwhile: a host that waits there shows p_text, one short line for a person
+// ("Unpacking the game (3.1 of 7.9 GB)"), and *p_fraction, 0 to 1 (-1: not known yet). 0 when no setup runs.
+// A setup that fails is the start's error (PinmameGetSpike2Error). Callable from any thread, never waits
+PINMAMEAPI int PinmameGetSpike2SetupProgress(char* const p_text, const int size, float* const p_fraction);
+
 // Why the spike2 set's game did not start, once the machine runs (PinmameIsRunning() == 1): an empty string when it
 // started. PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without SPIKE 2
 PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size);

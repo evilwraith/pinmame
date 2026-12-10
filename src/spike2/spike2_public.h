@@ -78,6 +78,10 @@ int spike2_selected(void);
    description for a host that asks whether the library "has" a game before it names one: VPMU's spike2.vbs
    takes VPX's own PinMAME when Games(<set>).Description is not empty */
 int spike2_known_set(const char *name, char *description, unsigned size);
+/* 1 while a card image in the selected folder is being made into its set (the machine's start waits for that:
+   the host sees a machine still starting), with one short line for a person and how far it is, 0 to 1
+   (-1: not known yet); 0 when no setup runs. Takes no lock the start holds: a host calls it while it waits */
+int spike2_setup_progress(char *text, unsigned size, float *fraction);
 /* The host's output mode, PinMAME's SolMask(2): 2 = lamps and coils as levels (0 to 255). Only a map with
    "face manual" follows it; a PAD map's numbers and values stay as they are */
 void spike2_set_levels(int mode);

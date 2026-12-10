@@ -4398,6 +4398,19 @@ PINMAMEAPI int PinmameIsSpike2GameReady(const int playStarts)
 #endif
 }
 
+PINMAMEAPI int PinmameGetSpike2SetupProgress(char* const p_text, const int size, float* const p_fraction)
+{
+	if (p_text && size > 0)
+		p_text[0] = 0;
+	if (p_fraction)
+		*p_fraction = -1.f;
+#if HAS_SPIKE2
+	return spike2_setup_progress(p_text, size > 0 ? (unsigned)size : 0u, p_fraction);
+#else
+	return 0;
+#endif
+}
+
 PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size)
 {
 	if (p_buffer && size > 0)
