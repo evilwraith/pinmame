@@ -119,6 +119,7 @@ struct Bridge {
    std::map<int, int> solNumbers;        // map number -> coil key (node * 16 + index)
    std::vector<int> coilNumbers[kNodes * kCoils];
    std::map<int, LampGroup> lampGroups;  // lamp number -> its LEDs
+   std::map<int, std::vector<std::pair<int, int>>> rawLamps; // lamp number -> LEDs read as their level, 0..255 (PAD's raw_lamp_rewrite)
    std::map<string, int> cabinet;
    std::map<int, int> switchRewrite;
    std::map<int, int> swIds;             // node * 64 + input bit -> switch id
@@ -222,6 +223,7 @@ void LoadMap(const string& name)
    g.title = name;
    g.solNumbers.clear();
    g.lampGroups.clear();
+   g.rawLamps.clear();
    g.cabinet.clear();
    g.switchRewrite.clear();
    g.swIds.clear();
@@ -281,6 +283,18 @@ void LoadMap(const string& name)
          grp.rgb = (grp.order != "-" && grp.leds.size() == 3);
          g.lampGroups[n] = grp;
       }
+      else if (word == "rawlamp") {
+         // rawlamp <number> <node> <index> [<node> <index> ...]: the brightest of these LEDs as its level,
+         // 0..255, where a lamp is otherwise off / on or a colour (a flasher a table fades by the level)
+         std::vector<std::pair<int, int>> leds;
+         int n, node, idx;
+         if (!(in >> n))
+            continue;
+         while (in >> node >> idx)
+            leds.emplace_back(node, idx);
+         if (!leds.empty())
+            g.rawLamps[n] = leds;
+      }
       else if (word == "cab") {
          string what;
          int n;
@@ -323,9 +337,9 @@ void LoadMap(const string& name)
    for (const auto& [n, key] : g.solNumbers)
       if (key >= 0 && key < kNodes * kCoils)
          g.coilNumbers[key].push_back(n);
-   LOGI("game %s%s%s: map %s (%s), %d solenoids, %d lamp groups, %d switch ids, sol_max %d, %d sounds muted, %d mechs", name.c_str(),
+   LOGI("game %s%s%s: map %s (%s), %d solenoids, %d lamp groups, %d raw lamps, %d switch ids, sol_max %d, %d sounds muted, %d mechs", name.c_str(),
       g.title != name ? " on " : "", g.title != name ? g.title.c_str() : "", !g.solNumbers.empty() ? "loaded" : "missing", path.c_str(),
-      (int)g.solNumbers.size(), (int)g.lampGroups.size(), (int)g.swIds.size(), g.solMax, (int)g.muted.size(), (int)g.mechs.size());
+      (int)g.solNumbers.size(), (int)g.lampGroups.size(), (int)g.rawLamps.size(), (int)g.swIds.size(), g.solMax, (int)g.muted.size(), (int)g.mechs.size());
 }
 
 // ---- the game process ---------------------------------------------------------------------------
@@ -611,7 +625,15 @@ void Poll()
    const uint8_t* const led = g.led;
    const unsigned ver = U32(led, 4);
 
-   // lamps: the map's groups (several LEDs = one insert, three = its R, G, B), then every LED by its own number
+   // lamps: the map's raw levels first (as PAD's controller orders them), then the map's groups (several
+   // LEDs = one insert, three = its R, G, B), then every LED by its own number
+   for (const auto& [n, leds] : g.rawLamps) {
+      int top = 0;
+      for (const auto& [node, idx] : leds)
+         if (node >= 0 && node < kNodes && idx >= 0 && idx < kLedIdx)
+            top = std::max(top, (int)led[kLedVal + node * kLedIdx + idx]);
+      LampSet(n, top);
+   }
    for (const auto& [n, grp] : g.lampGroups) {
       int lv[3] = { 0, 0, 0 }, top = 0;
       for (size_t i = 0; i < grp.leds.size(); i++) {
