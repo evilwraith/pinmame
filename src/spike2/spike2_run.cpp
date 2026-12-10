@@ -266,6 +266,8 @@ static void Sleep(double seconds) { std::this_thread::sleep_for(std::chrono::dur
 
 // ---- the stage ----------------------------------------------------------------------------------
 
+static string Res(const string& name);
+
 static void Prepare()
 {
    const string tar = OsTarPath();
@@ -277,11 +279,19 @@ static void Prepare()
       MakeDirs(g_stage);
       const double t = Now();
       const int rc = Run({ "tar", "-xf", tar, "-C", g_stage });
-      if (!Exists(g_stage + "/lib/hwshim.so"))
+      // A stage made by "setup" is the card's own OS partition and nothing else (spike2_setup.cpp): what the game
+      // needs off its machine and no card has - PAD's two GL stand-ins, the /sys files it reads - comes from
+      // the cart, stage-extra.tar beside the plug-ins, over what was unpacked. A stage of the kind before
+      // (PAD's tools made it) holds them already; the same files over it change nothing.
+      const string extra = Res("stage-extra.tar");
+      const int rcExtra = extra.empty() ? 0 : Run({ "tar", "-xf", extra, "-C", g_stage });
+      if (!Exists(g_stage + "/lib/ld-linux.so.3"))
          Log("the stage did not extract from %s (tar status %d)", tar.c_str(), rc);
       else {
          fclose(fopen(mark.c_str(), "w"));
-         Log("stage extracted in %.1f s", Now() - t);
+         Log("stage extracted in %.1f s%s", Now() - t, extra.empty() ? "" : rcExtra ? "; stage-extra.tar did NOT extract over it" : ", stage-extra.tar over it");
+         if (extra.empty() && !Exists(g_stage + "/padgl/raster/libEGL.so.1"))
+            Log("the stage has no GL stand-ins and there is no stage-extra.tar beside the helper's plug-ins: the game will not draw");
       }
    }
    const string dump = g_stage + "/dump", tables = g_stage + "/tables"; // tables are kept beside dump/, which is wiped per run
@@ -1728,8 +1738,13 @@ struct ChildPlan {
    _exit(111);
 }
 
+int spike2_setup_main(int argc, char** argv); // spike2_setup.cpp
+
 int main(int argc, char** argv)
 {
+   // "setup <roms dir> [keep]": a card image in a table's roms folder becomes its set (spike2_setup.cpp)
+   if (argc >= 3 && !strcmp(argv[1], "setup"))
+      return spike2_setup_main(argc, argv);
    if (argc < 4) {
       fprintf(stderr, "usage: spike2-run <title> <dir> <stage dir> [nopcm]\n");
       return 2;
