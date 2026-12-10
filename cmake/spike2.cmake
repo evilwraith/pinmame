@@ -57,7 +57,16 @@ function(pinmame_enable_spike2 target)
          ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_devices.cpp
          ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_publish.cpp
          ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_motors.cpp
-         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_boards.cpp)
+         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_boards.cpp
+         # "spike2-run setup": a card image into a set; it inflates the card with the tree's own zlib
+         ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_setup.cpp
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/inflate.c
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/inftrees.c
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/inffast.c
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/crc32.c
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/adler32.c
+         ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib/zutil.c)
+      target_include_directories(spike2-run PRIVATE ${_PINMAME_SPIKE2_LIST_DIR}/../ext/zlib)
       set_target_properties(spike2-run PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
       target_link_options(spike2-run PRIVATE -static)
       target_link_libraries(spike2-run PRIVATE pthread)

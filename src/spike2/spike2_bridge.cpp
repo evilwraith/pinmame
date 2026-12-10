@@ -133,6 +133,8 @@ struct Bridge {
 
    // the run
    Helper pre;                           // started ahead, not adopted by a machine yet
+   pid_t setupPid = 0;                   // "spike2-run setup": a card image in the folder is being made into its set
+   int64_t setupStartMs = 0;
    bool started = false;                 // between spike2_start() and spike2_stop()
    pid_t helperPid = 0;
    string stage;
@@ -371,6 +373,133 @@ string NativeHelper()
 
 bool HaveHelper(const string& dir) { return !NativeHelper().empty() || access((dir + "/s2game.py").c_str(), R_OK) == 0; }
 
+// ---- a card image waiting in the folder (plan 19) ------------------------------------------------------
+// A table's roms folder may hold Stern's card image and nothing else of the title yet: the helper's "setup"
+// makes the set from it (the game folder, the OS stage, the map with the factory numbers) and removes the
+// image. That takes one to four minutes, once, and is started as early as the game would be.
+
+// The card image in a folder: "*.sdcard.raw.zip", or the raw image. "" for none.
+string CardIn(const string& dir)
+{
+   string found;
+   if (DIR* const d = opendir(dir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const string name = e->d_name;
+         const auto ends = [&](const char* tail) { const size_t n = strlen(tail); return name.size() > n && name.compare(name.size() - n, n, tail) == 0; };
+         if (ends(".sdcard.raw.zip") || ends(".sdcard.raw")) {
+            found = name;
+            break;
+         }
+      }
+      closedir(d);
+   }
+   return found;
+}
+
+// A card image waits to be set up: there is one, and the folder holds no set at all yet (an OS stage with
+// its game folder beside it). A folder that has its set keeps running it, whatever else lies there.
+bool CardWaits(const string& dir)
+{
+   if (CardIn(dir).empty())
+      return false;
+   bool any = false;
+   if (DIR* const d = opendir(dir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const string name = e->d_name;
+         if (name.size() > 7 && name.compare(name.size() - 7, 7, ".os.tar") == 0 && SetLayout(dir, name.substr(0, name.size() - 7)))
+            any = true;
+      }
+      closedir(d);
+   }
+   return !any;
+}
+
+string LastLine(const string& path)
+{
+   std::ifstream f(path);
+   string line, last;
+   while (std::getline(f, line))
+      if (!line.empty())
+         last = line;
+   return last;
+}
+
+string SetupLog(const string& dir)
+{
+   const size_t cut = dir.find_last_of('/');
+   return (cut == string::npos ? string(".") : dir.substr(0, cut)) + "/spike2-log/setup.log";
+}
+
+void StartSetup(const string& dir)
+{
+   if (g.setupPid > 0)
+      return;
+   const string native = NativeHelper(), card = CardIn(dir);
+   if (native.empty() || !CardWaits(dir))
+      return;
+   const char* const argv[] = { native.c_str(), "setup", dir.c_str(), nullptr };
+   const char* const envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/tmp", nullptr };
+   const pid_t pid = fork();
+   if (pid == 0) {
+      setsid();
+      prctl(PR_SET_PDEATHSIG, SIGTERM);
+      syscall(SYS_close_range, 3u, ~0u, 0u);
+      const int null = open("/dev/null", O_WRONLY); // what it says is in its log (SetupLog), not in the host's output
+      if (null >= 0)
+         dup2(null, 1);
+      execve(native.c_str(), const_cast<char* const*>(argv), const_cast<char* const*>(envp));
+      _exit(127);
+   }
+   if (pid > 0) {
+      g.setupPid = pid;
+      g.setupStartMs = NowMs();
+      LOGI("the card image %s in %s is being set up (pid %d): the game folder, the OS stage and the map are made from it, once; this takes one to four minutes", card.c_str(),
+         dir.c_str(), (int)pid);
+   }
+   else
+      LOGE("could not start the card's setup: fork failed (%s)", strerror(errno));
+}
+
+void StopSetup(const char* why)
+{
+   if (g.setupPid <= 0)
+      return;
+   LOGI("stopping the card's setup (pid %d): %s", (int)g.setupPid, why);
+   kill(g.setupPid, SIGTERM);
+   int status = 0;
+   for (int i = 0; i < 50 && waitpid(g.setupPid, &status, WNOHANG) == 0; i++)
+      usleep(100000);
+   kill(g.setupPid, SIGKILL);
+   waitpid(g.setupPid, &status, WNOHANG);
+   g.setupPid = 0;
+}
+
+// Waits for the card's setup to end. "" when it made the set, else what its log says last
+string FinishSetup(const string& dir)
+{
+   if (g.setupPid <= 0)
+      return string();
+   int status = 0;
+   int64_t said = NowMs();
+   for (;;) {
+      const pid_t r = waitpid(g.setupPid, &status, WNOHANG);
+      if (r == g.setupPid || (r < 0 && errno != EINTR))
+         break;
+      usleep(200000);
+      if (NowMs() - said >= 15000) {
+         said = NowMs();
+         LOGI("the card is being set up, %.0f s so far: %s", (double)(NowMs() - g.setupStartMs) / 1000.0, LastLine(SetupLog(dir)).c_str());
+      }
+   }
+   g.setupPid = 0;
+   const string last = LastLine(SetupLog(dir));
+   if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+      LOGI("the card's setup is done after %.0f s", (double)(NowMs() - g.setupStartMs) / 1000.0);
+      return string();
+   }
+   return "the card's setup did not make the set: " + (last.empty() ? string("its helper ended with no log") : last);
+}
+
 Helper Spawn(const string& title, const string& dir, const string& stage, const string& set)
 {
    const string native = NativeHelper();
@@ -425,6 +554,7 @@ void Reap(pid_t pid)
 
 void StopPrestarted(const char* why)
 {
+   StopSetup(why);
    if (g.pre.pid <= 0)
       return;
    LOGI("stopping the game started ahead (pid %d): %s", (int)g.pre.pid, why);
@@ -940,7 +1070,8 @@ int spike2_find_game(const char* table_dir, const char* map_name, char* dir_out,
    const string roms = table + "/pinmame/roms";
    bool set = false;
    if (!map.empty())
-      set = access((roms + '/' + map + ".padmap").c_str(), R_OK) == 0 && SetLayout(roms, map);
+      set = (access((roms + '/' + map + ".padmap").c_str(), R_OK) == 0 && SetLayout(roms, map))
+         || (CardWaits(roms) && !NativeHelper().empty()); // its card waits to be set up
    else if (DIR* const d = opendir(roms.c_str())) {
       while (const struct dirent* const e = readdir(d)) {
          const string name = e->d_name;
@@ -950,6 +1081,8 @@ int spike2_find_game(const char* table_dir, const char* map_name, char* dir_out,
          }
       }
       closedir(d);
+      if (!set && CardWaits(roms) && !NativeHelper().empty())
+         set = true; // a card image and no set yet: the folder is a SPIKE 2 game all the same
    }
    // the layout before sets
    const string old = table + "/spike2";
@@ -978,6 +1111,10 @@ int spike2_prestart(void)
    if (map.empty()) {
       int titles = 0;
       map = OnlyMap(dir, &titles);
+      if (map.empty() && titles == 0 && CardWaits(dir)) {
+         StartSetup(dir); // the game itself starts when the machine does, after the setup
+         return g.setupPid > 0 ? 1 : 0;
+      }
       if (map.empty()) {
          LOGI("%s holds %d titles: the game starts when the table names one", dir.c_str(), titles);
          return 0;
@@ -1011,6 +1148,20 @@ int spike2_start(char* error, unsigned error_size)
    }
    const string& dir = g.setup.dir;
    string map = g.setup.map;
+   // A card image and no set yet: the machine's start waits for the setup (started with the table's load when
+   // the host starts games ahead, here otherwise). The host sees a machine that is still starting.
+   {
+      int titles = 0;
+      const bool haveSet = !map.empty() ? SetLayout(dir, map) : !OnlyMap(dir, &titles).empty();
+      if (!haveSet && g.setupPid <= 0 && CardWaits(dir))
+         StartSetup(dir);
+      const string why = FinishSetup(dir);
+      if (!why.empty()) {
+         if (error)
+            snprintf(error, error_size, "%s", why.c_str());
+         return 0;
+      }
+   }
    if (map.empty()) {
       int titles = 0;
       map = OnlyMap(dir, &titles);
@@ -1024,8 +1175,13 @@ int spike2_start(char* error, unsigned error_size)
    struct stat st;
    const string set = SetLayout(dir, map) ? map : string();
    if (stat(TreeDir(dir, map, g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-      if (error)
-         snprintf(error, error_size, "the title %s is not in %s", g.title.c_str(), dir.c_str());
+      if (error) {
+         const string other = OnlyMap(dir, nullptr);
+         if (!other.empty() && other != map)
+            snprintf(error, error_size, "the table asks for the set %s; the set in %s is %s (another version of the card?)", map.c_str(), dir.c_str(), other.c_str());
+         else
+            snprintf(error, error_size, "the title %s is not in %s", g.title.c_str(), dir.c_str());
+      }
       return 0;
    }
    if (!set.empty() && NativeHelper().empty()) {
@@ -1208,6 +1364,12 @@ int spike2_known_set(const char* name, char* description, unsigned size)
       return 0;
    const string& dir = g.setup.dir;
    const string path = dir + '/' + map + ".padmap";
+   if (!SetLayout(dir, map) && (g.setupPid > 0 || CardWaits(dir))) {
+      // the set's card is in the folder and is set up when the machine starts: which set it is shows then
+      if (description && size)
+         snprintf(description, size, "Stern SPIKE 2 game, set %s (from the card image in the folder)", map.c_str());
+      return 1;
+   }
    if (access(path.c_str(), R_OK) != 0 || !SetLayout(dir, map))
       return 0;
    if (description && size)
