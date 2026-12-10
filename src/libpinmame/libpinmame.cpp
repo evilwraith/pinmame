@@ -1219,7 +1219,18 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGame(const char* const p_name, PinmameGameCa
 	if (!_p_Config)
 		return PINMAME_STATUS_CONFIG_NOT_SET;
 
-	const int gameNum = GetGameNumFromString(p_name);
+	int gameNum = GetGameNumFromString(p_name);
+
+#if HAS_SPIKE2
+	// A SPIKE 2 set in the table's own folder is a game this library has, under the set's name: it runs in the
+	// spike2 driver, which is what is described here but for the name and the description
+	static char spike2SetName[64], spike2SetDescription[160];
+	const bool spike2Set = gameNum < 0 && p_name && spike2_known_set(p_name, spike2SetDescription, sizeof(spike2SetDescription));
+	if (spike2Set) {
+		snprintf(spike2SetName, sizeof(spike2SetName), "%s", p_name);
+		gameNum = GetGameNumFromString("spike2");
+	}
+#endif
 
 	if (gameNum < 0)
 		return PINMAME_STATUS_GAME_NOT_FOUND;
@@ -1235,6 +1246,14 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGame(const char* const p_name, PinmameGameCa
 	game.manufacturer = drivers[gameNum]->manufacturer;
 	game.flags = drivers[gameNum]->flags;
 	game.found = RomsetMissing(gameNum) == 0;
+#if HAS_SPIKE2
+	if (spike2Set) {
+		game.name = spike2SetName;
+		game.clone_of = drivers[gameNum]->name;
+		game.description = spike2SetDescription;
+		game.found = 1;
+	}
+#endif
 
 	if (callback)
 		(*callback)(&game, p_userData);
@@ -1813,6 +1832,10 @@ PINMAMEAPI uint32_t PinmameGetSolenoidMask(const int low)
 PINMAMEAPI void PinmameSetSolenoidMask(const int low, const uint32_t mask)
 {
 	vp_setSolMask(low, mask);
+#if HAS_SPIKE2
+	if (low == 2)
+		spike2_set_levels((int)mask); // the spike2 set's outputs are not PinMAME's arrays: it is told the mode
+#endif
 }
 
 /******************************************************
