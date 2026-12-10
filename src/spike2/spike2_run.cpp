@@ -267,6 +267,7 @@ static void Sleep(double seconds) { std::this_thread::sleep_for(std::chrono::dur
 // ---- the stage ----------------------------------------------------------------------------------
 
 static string Res(const string& name);
+static double g_tableWait = 0; // "tablewait=<s>": the first search for the switch table that much later (a test: the game's heap has grown by then)
 
 static void Prepare()
 {
@@ -1117,10 +1118,24 @@ static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t&
    };
    std::vector<unsigned char> mem, best;
    uint32_t bestAt = 0;
+   // A large region is read in windows that overlap by more than the longest table: the game's heap passes
+   // 64 MB within a minute of a slow start (D&D on the 4kp at its first launch, the drive busy: 69 MB when the
+   // table was looked for), and a search that left such a region out never found the table, so the machine
+   // read every cabinet input as closed.
+   constexpr size_t kWindow = 32u << 20, kOverlap = 2048 * 32 + 64;
+   std::vector<Region> windows;
    for (const Region& r : regions) {
       const size_t size = r.hi - r.lo;
-      if (!r.write || size >= 0x4000000u || size < 33 * 32)
+      if (!r.write || size >= 0x40000000u || size < 33 * 32)
          continue;
+      for (size_t at = 0; at < size; at += kWindow - kOverlap) {
+         windows.push_back({ r.lo + (uint32_t)at, r.lo + (uint32_t)std::min(size, at + kWindow), true });
+         if (at + kWindow >= size)
+            break;
+      }
+   }
+   for (const Region& r : windows) {
+      const size_t size = r.hi - r.lo;
       mem.assign(size, 0);
       for (size_t at = 0; at < size; at += 1u << 20) { // a megabyte a call; what cannot be read stays 0
          const size_t n = std::min<size_t>(size - at, 1u << 20);
@@ -1490,7 +1505,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
                opened = true;
                // any thread of the game names its memory; the table search starts a little later
                game = tid;
-               nextSearch = Now() + 2.0;
+               nextSearch = Now() + 2.0 + g_tableWait;
             }
             else {
                r.error = -EIO;
@@ -1783,6 +1798,8 @@ int main(int argc, char** argv)
       cardVideo |= !strcmp(argv[i], "video=card");
       if (!strncmp(argv[i], "pcmout=", 7))
          pcmOut = argv[i] + 7;
+      if (!strncmp(argv[i], "tablewait=", 10))
+         g_tableWait = atof(argv[i] + 10);
       if (!strncmp(argv[i], "seconds=", 8))
          seconds = atof(argv[i] + 8);
       if (!strncmp(argv[i], "set=", 4))

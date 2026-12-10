@@ -1484,9 +1484,16 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
    Ext fs(card, lba[2] * 512, tmp + "/f", { "lost+found", "spk" });
    uint64_t mark = 0;
    fs.tick = [&] {
-      if (Elapsed() - s_progressAt >= 1.0 && fs.fileBytes)
-         Progress(0.05 + 0.92 * (double)(fs.dataBytes + fs.skippedBytes) / (double)fs.fileBytes, "Unpacking the game (%.1f of %.1f GB)", (double)fs.dataBytes / 1e9,
-            (double)fs.fileBytes / 1e9);
+      // The first pass is measured by how much of the image has gone by: the game's size is only known when
+      // every inode table has passed (D&D's 16G card: 2.4 GB known at first, 7.8 at the end, and a fraction of
+      // bytes written stood at 77 % for a minute and a half). A second pass, with the size known, is the rest.
+      if (Elapsed() - s_progressAt >= 1.0) {
+         if (fs.passes <= 1)
+            Progress(0.05 + 0.70 * (double)card.pos / (double)std::max<uint64_t>(card.size, 1), "Unpacking the game (%.1f GB so far)", (double)fs.dataBytes / 1e9);
+         else
+            Progress(0.75 + 0.22 * (double)(fs.dataBytes + fs.skippedBytes) / (double)std::max<uint64_t>(fs.fileBytes, 1), "Unpacking the game (%.1f of %.1f GB)",
+               (double)fs.dataBytes / 1e9, (double)fs.fileBytes / 1e9);
+      }
       if (card.total - mark >= (2ull << 30)) {
          mark = card.total;
          Say("  pass %d at %.1f of %.1f GiB, %.2f GB of files written, %.0f MB/s inflated", fs.passes, (double)card.pos / 1073741824.0, (double)card.size / 1073741824.0,
