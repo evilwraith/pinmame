@@ -2,7 +2,7 @@
 
 /* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
 
-       spike2-run <title> <dir> <stage dir> [nopcm] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
+       spike2-run <title> <dir> <stage dir> [nopcm] [set=<name>] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
    With no model=, shim=, sound= or video= argument and no HELPER_ line in the title's conf, the run is
    model=dev shim=none sound=card video=card (Phase 4 of the plan: the fork's own path is the default), if
@@ -100,6 +100,19 @@ namespace fs = std::filesystem;
 using std::string;
 
 static string g_title, g_base, g_stage;
+// The set layout (plan 15, "set=<name>" from the library): <dir> is a table's pinmame/roms folder, the
+// card's game folder is <dir>/<set>/ (a MAME-style set as a folder), and what is ours lies beside it, not
+// in it, so the game's own directory holds nothing the card did not: <dir>/<set>.os.tar (the OS stage),
+// <dir>/<set>.conf (optional), the saved data as <dir>/../nvram/<set>.tar beside the other machines'
+// NVRAM, and the logs in <dir>/../spike2-log/. <title> stays the folder's name on the card.
+static string g_set;
+static string Up(const string& p) { const size_t i = p.find_last_of('/'); return i == string::npos || i == 0 ? string(".") : p.substr(0, i); }
+static string TreePath() { return g_base + '/' + (g_set.empty() ? g_title : g_set); }
+static string OsTarPath() { return g_set.empty() ? g_base + "/stage-os.tar" : g_base + '/' + g_set + ".os.tar"; }
+static string ConfPath() { return g_base + '/' + (g_set.empty() ? g_title : g_set) + ".conf"; }
+static string SavedPath() { return g_set.empty() ? g_base + "/data/" + g_title + ".tar" : Up(g_base) + "/nvram/" + g_set + ".tar"; }
+static string LogDir() { return g_set.empty() ? g_base + "/log" : Up(g_base) + "/spike2-log"; }
+static const string& LogName() { return g_set.empty() ? g_title : g_set; }
 static FILE* g_log = nullptr;
 static std::chrono::steady_clock::time_point g_t0;
 static volatile sig_atomic_t g_stop = 0;
@@ -254,7 +267,7 @@ static void Sleep(double seconds) { std::this_thread::sleep_for(std::chrono::dur
 
 static void Prepare()
 {
-   const string tar = g_base + "/stage-os.tar";
+   const string tar = OsTarPath();
    struct stat st = {};
    stat(tar.c_str(), &st);
    const string mark = g_stage + "/.stage-" + std::to_string((long long)st.st_size) + '-' + std::to_string((long long)st.st_mtime);
@@ -293,9 +306,9 @@ static void Prepare()
    }
    mkfifo((dump + "/audio.fifo").c_str(), 0644);
    MakeDirs(g_stage + "/gamebin");
-   CopyFile(g_base + '/' + g_title + "/game", g_stage + "/gamebin/game"); // the drive may be noexec; the stage is not
+   CopyFile(TreePath() + "/game", g_stage + "/gamebin/game"); // the drive may be noexec; the stage is not
    chmod((g_stage + "/gamebin/game").c_str(), 0755);
-   const string data = g_stage + "/data", saved = g_base + "/data/" + g_title + ".tar";
+   const string data = g_stage + "/data", saved = SavedPath();
    RemoveAll(data);
    MakeDirs(data);
    if (Exists(saved)) {
@@ -308,7 +321,7 @@ static void Prepare()
 
 static void SaveData()
 {
-   const string data = g_stage + "/data", saved = g_base + "/data/" + g_title + ".tar";
+   const string data = g_stage + "/data", saved = SavedPath();
    // the game writes as root of its user namespace, some files without owner read (FRRAM/00000000 on the 4kp,
    // 2026-11-26: "Permission denied" here). Outside they are ours, so the mode is ours to set.
    std::error_code ec;
@@ -334,7 +347,7 @@ static void SaveData()
 static std::map<string, string> ConfEnv()
 {
    std::map<string, string> env;
-   std::ifstream f(g_base + '/' + g_title + ".conf");
+   std::ifstream f(ConfPath());
    string line;
    const auto trim = [](string s) {
       while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
@@ -413,7 +426,7 @@ static pid_t StartVid()
    }
    const string ring = g_stage + "/dump/padvid";
    const pid_t vid = Start({ "/usr/bin/python3", py, ring },
-      { { "PATH", "/usr/bin:/bin" }, { "HOME", "/tmp" }, { "PAD_ROOT", g_stage }, { "PAD_GAME", g_title }, { "PAD_VID_ROOT", g_base + '/' + g_title } },
+      { { "PATH", "/usr/bin:/bin" }, { "HOME", "/tmp" }, { "PAD_ROOT", g_stage }, { "PAD_GAME", g_title }, { "PAD_VID_ROOT", TreePath() } },
       g_stage + "/dump/vid.log");
    if (!vid)
       return 0;
@@ -780,7 +793,7 @@ static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
 {
    string error;
    spike2_board_list title;
-   const string tree = g_base + '/' + g_title;
+   const string tree = TreePath();
    if (spike2_read_boards(tree + "/game", tree, title, error)) {
       for (const spike2_board_list::row& r : title.boards) {
          dev.add_board(r.board);
@@ -1575,7 +1588,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
 // (node boards identified, 4kp, first launch after a reboot, 2026-11-26).
 static void Prefetch()
 {
-   const string path = g_base + '/' + g_title + "/image.bin";
+   const string path = TreePath() + "/image.bin";
    const int fd = open(path.c_str(), O_RDONLY);
    if (fd < 0) {
       Log("image.bin prefetch: %s", strerror(errno));
@@ -1727,6 +1740,8 @@ int main(int argc, char** argv)
          pcmOut = argv[i] + 7;
       if (!strncmp(argv[i], "seconds=", 8))
          seconds = atof(argv[i] + 8);
+      if (!strncmp(argv[i], "set=", 4))
+         g_set = argv[i] + 4;
    }
    const auto env = [](const char* name) { const char* const v = getenv(name); return string(v ? v : ""); };
    g_lcd = env("S2_LCD_OUTPUT");
@@ -1741,15 +1756,17 @@ int main(int argc, char** argv)
          g_res = exe.substr(0, slash) + "/spike2";
    }
    g_t0 = std::chrono::steady_clock::now();
-   MakeDirs(g_base + "/log");
-   MakeDirs(g_base + "/data");
-   g_log = fopen((g_base + "/log/" + g_title + "-helper.log").c_str(), "w");
+   MakeDirs(LogDir());
+   MakeDirs(Up(SavedPath()));
+   g_log = fopen((LogDir() + '/' + LogName() + "-helper.log").c_str(), "w");
 
    struct sigaction sa = {};
    sa.sa_handler = OnTerm;
    sigaction(SIGTERM, &sa, nullptr);
    sigaction(SIGINT, &sa, nullptr);
    Log("title %s, base %s, stage %s, uid %d (spike2-run)", g_title.c_str(), g_base.c_str(), g_stage.c_str(), (int)getuid());
+   if (!g_set.empty())
+      Log("set %s: the game folder %s, the OS stage %s, saved data %s", g_set.c_str(), TreePath().c_str(), OsTarPath().c_str(), SavedPath().c_str());
    std::thread(Prefetch).detach();
    Prepare();
    std::map<string, string> extra = ConfEnv();
@@ -1910,7 +1927,7 @@ int main(int argc, char** argv)
    ChildPlan plan;
    plan.uidMap = "0 " + std::to_string((int)getuid()) + " 1";
    plan.gidMap = "0 " + std::to_string((int)getgid()) + " 1";
-   plan.treeSrc = g_base + '/' + g_title;
+   plan.treeSrc = TreePath();
    plan.treeDst = g_stage + "/games/" + g_title;
    MakeDirs(plan.treeDst);
    plan.elfSrc = g_stage + "/gamebin/game";
@@ -2041,7 +2058,7 @@ int main(int argc, char** argv)
       kill(-vid, SIGKILL); // the host and the ffmpegs it started
    SaveData();
    for (const char* const name : { "game", "host", "vid", "vpudec" }) // vpudec: our element's own log (video=card)
-      CopyFile(g_stage + "/dump/" + name + ".log", g_base + "/log/" + g_title + '-' + name + ".log");
+      CopyFile(g_stage + "/dump/" + name + ".log", LogDir() + '/' + LogName() + '-' + name + ".log");
    RemoveAll(g_stage); // give the RAM back
    Log("done");
    return 0;

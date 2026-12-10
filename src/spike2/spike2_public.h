@@ -62,6 +62,14 @@ typedef struct {
 /* Where the subsystem's log lines go (libpinmame's log); stderr until set */
 void spike2_set_log(void (*info)(const char *text), void (*error)(const char *text));
 
+/* Where a table's SPIKE 2 game is, for a host that knows only the table's folder: writes the directory to
+   name in spike2_setup.dir and returns 1, or returns 0 when the folder holds none. map "": any game at
+   all (asked before a table is loaded, so it reads no archive: a few stat calls and a directory listing);
+   a map's name: that map is there. Two layouts are known, and the set layout wins when a folder has both:
+     <table>/pinmame/roms/   <set>.padmap with <set>.os.tar and the card's game folder <set>/ beside it
+     <table>/spike2/         stage-os.tar, <map>.padmap and <title>/  (the layout before sets) */
+int spike2_find_game(const char *table_dir, const char *map, char *dir, unsigned dir_size);
+
 /* Names the game; NULL: none. 0 while the machine runs (it keeps the game it has) */
 int spike2_set_game(const spike2_setup *setup);
 /* 1 once a game is named: from then on switches written before the machine runs are kept for it */
