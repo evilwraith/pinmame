@@ -128,6 +128,8 @@ struct Bridge {
    int gameOnNumber = 0;
    std::vector<int> gameOnCoils;
    int solMax = 68;
+   bool manual = false;                  // "face manual": the factory manual's numbers (VPMU's table format); nothing is numbered 1000+
+   int levels = 0;                       // the host's output mode, PinMAME's SolMask(2): 2 = lamps and coils as levels, 0 to 255
 
    // the run
    Helper pre;                           // started ahead, not adopted by a machine yet
@@ -230,6 +232,7 @@ void LoadMap(const string& name)
    g.gameOnNumber = 0;
    g.gameOnCoils.clear();
    g.solMax = 68;
+   g.manual = false;
    g.muted.clear();
    g.fakes.clear();
    g.mechs.clear();
@@ -245,6 +248,14 @@ void LoadMap(const string& name)
          continue;
       if (word == "solmax")
          in >> g.solMax;
+      else if (word == "face") {
+         // face manual: the map numbers the machine as its factory manual does (a table written for VPMU's
+         // spike2.vbs): a switch number is looked up in the swrw lines whatever its size, and no LED or coil
+         // is also reported under a 1000+ number (a light number can be past 1000 itself)
+         string face;
+         if (in >> face)
+            g.manual = (face == "manual");
+      }
       else if (word == "game") {
          string game;
          if (in >> game)
@@ -527,6 +538,10 @@ void Publish()
 
 int SwitchId(int n)
 {
+   if (g.manual) {
+      const auto it = g.switchRewrite.find(n);
+      return it != g.switchRewrite.end() ? it->second : 0;
+   }
    if (n >= 9008 && n <= 9011) { // the coin door's service buttons: node 0, bits 8-11 on every SPIKE 2 machine
       static const char* const names[] = { "service_select", "service_plus", "service_minus", "service_back" };
       const auto own = g.cabinet.find(names[n - 9008]);
@@ -632,7 +647,8 @@ void Poll()
       for (const auto& [node, idx] : leds)
          if (node >= 0 && node < kNodes && idx >= 0 && idx < kLedIdx)
             top = std::max(top, (int)led[kLedVal + node * kLedIdx + idx]);
-      LampSet(n, top);
+      // a manual map's lamps follow the host's output mode, as PinMAME's do: off / on until it asks for levels
+      LampSet(n, g.manual && g.levels < 2 ? (top >= 64 ? 1 : 0) : top);
    }
    for (const auto& [n, grp] : g.lampGroups) {
       int lv[3] = { 0, 0, 0 }, top = 0;
@@ -658,7 +674,7 @@ void Poll()
       else
          LampSet(n, 1);
    }
-   for (int node = 0; node < kNodes; node++)
+   for (int node = 0; node < kNodes && !g.manual; node++)
       for (int idx = 0; idx < kLedIdx; idx++) {
          const int n = 1000 + node * 100 + idx;
          if (!g.lampGroups.empty() && g.lampGroups.count(n))
@@ -1169,7 +1185,34 @@ int spike2_changed_solenoids(int* numbers, int* states, int max)
    if (!g.started)
       return 0;
    Poll();
-   return Changed(g.solPending, g.solState, g.solMax, &g.solUnreadOn, numbers, states, max);
+   const int count = Changed(g.solPending, g.solState, g.solMax, &g.solUnreadOn, numbers, states, max);
+   if (g.manual && g.levels >= 2) // a coil is on or off; as a level that is 255, which core.vbs scales to 1
+      for (int i = 0; i < count; i++)
+         states[i] = states[i] ? 255 : 0;
+   return count;
+}
+
+void spike2_set_levels(int mode)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   g.levels = mode;
+}
+
+int spike2_known_set(const char* name, char* description, unsigned size)
+{
+   const std::lock_guard<std::mutex> lock(g.mx);
+   if (description && size)
+      description[0] = 0;
+   const string map = name ? name : "";
+   if (!g.selected || map.empty() || map.find('/') != string::npos)
+      return 0;
+   const string& dir = g.setup.dir;
+   const string path = dir + '/' + map + ".padmap";
+   if (access(path.c_str(), R_OK) != 0 || !SetLayout(dir, map))
+      return 0;
+   if (description && size)
+      snprintf(description, size, "Stern SPIKE 2 game, set %s (%s)", map.c_str(), MapGame(path, map).c_str());
+   return 1;
 }
 
 // Where the game last sent a board's stepper (steps from home, 0 until it has been homed or moved), or the

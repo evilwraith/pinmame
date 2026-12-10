@@ -74,6 +74,13 @@ int spike2_find_game(const char *table_dir, const char *map, char *dir, unsigned
 int spike2_set_game(const spike2_setup *setup);
 /* 1 once a game is named: from then on switches written before the machine runs are kept for it */
 int spike2_selected(void);
+/* Does the folder named in spike2_setup.dir hold the set <name> (its map, OS stage and game folder)? 1 and a
+   description for a host that asks whether the library "has" a game before it names one: VPMU's spike2.vbs
+   takes VPX's own PinMAME when Games(<set>).Description is not empty */
+int spike2_known_set(const char *name, char *description, unsigned size);
+/* The host's output mode, PinMAME's SolMask(2): 2 = lamps and coils as levels (0 to 255). Only a map with
+   "face manual" follows it; a PAD map's numbers and values stay as they are */
+void spike2_set_levels(int mode);
 
 /* Starts the named game's process now, ahead of the machine: a SPIKE 2 game boots for most of a
    minute, and a host that knows its table early (the table file is being opened) can let it boot
