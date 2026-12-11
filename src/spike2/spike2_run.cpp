@@ -862,6 +862,18 @@ struct BusWatch {
       last = Now();
       dev->on_note = [](const string& s) { Log("%s", s.c_str()); };
       dev->mechanisms().on_note = [](const string& s) { Log("node bus model: mechanism: %s", s.c_str()); };
+      // The toys the model moves itself, a title each. Dungeons & Dragons' topper chest (from 1.10; 1.01 has
+      // no Topper Closed and runs its lid another way): channel 2 of the topper board, node 12, its lid open on
+      // the teeth at one end and on the gold at the other, shut between: Topper Teeth (input 5), Topper Closed
+      // (6), Topper Gold (4), the title's own device table. A table reads the lid's place as that channel's
+      // position ("mech 2 stepper 12 2": 0 teeth, 500 shut, 1000 gold, what VPMU's spike2.vbs follows)
+      {
+         const string& name = g_set.empty() ? g_title : g_set;
+         if ((name.compare(0, 4, "dnd_") == 0 && name.compare(0, 7, "dnd_101") != 0) || name.compare(0, 20, "dungeons_and_dragons") == 0) {
+            static const int8_t chest[3] = { 5, 6, 4 };
+            dev->mechanisms().add_toy(12, 2, chest, 3, 400, 0.08, 0.5, "the topper chest's lid");
+         }
+      }
       dev->on_frame = [this](uint64_t, uint8_t node, uint8_t cmd, const uint8_t* data, size_t n) {
          if (cmd == 0x40 && n >= 1)
             coils[(unsigned(node) << 8) | data[0]]++;

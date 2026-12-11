@@ -59,6 +59,14 @@ public:
 	// data bytes. false: not one of these, or no mechanism set up on that board
 	bool status(const uint8_t *p, size_t n, uint8_t *r, size_t want, uint32_t now_ms);
 
+	// A toy a motor channel drives by timed runs (0x58) that the game ends itself (0x56) when it sees the
+	// switch it wants: places inputs along the channel's travel, the first at its A end, the last at B, evenly
+	// spaced; the toy's place is published as the channel's position, 0 at A to 1000 at B. The channel's set-up
+	// must name inputs[0] and inputs[places - 1] as its A and B, else the toy is left out (another build of
+	// the title). Dungeons & Dragons' topper chest: Topper Teeth, Closed, Gold; 400 ms end to end, shut at
+	// the start (VPMU's motor toys, VPMUnleashed/vpmu src/spike2/spike2_devices.cpp)
+	void add_toy(unsigned node, unsigned channel, const int8_t *inputs, unsigned places, uint32_t travel_ms, double half, double start, const char *name);
+
 private:
 	static constexpr unsigned NODES = 64, MOTORS = 4, STEPPERS = 6, COILS = 16;
 
@@ -130,6 +138,21 @@ private:
 	uint8_t m_motor_cfg[NODES] = {};
 	uint8_t m_motor_in[NODES][8] = {}; // the inputs the board's last GetInputState was answered with
 	uint8_t m_motor_in_ok[NODES] = {};
+	struct toy {
+		uint8_t on = 0, cfg = 0, places = 0;
+		int8_t in[4] = { -1, -1, -1, -1 };
+		uint32_t travel_ms = 400;
+		double half = 0.08, pos = 0.5;
+		int8_t dir = 0;              // -1 toward A, 1 toward B, 0 at rest
+		uint32_t last = 0, until = 0;
+		uint8_t made[4] = {};
+		uint16_t result = 0;         // how the last run ended: 0x40 its time ran out
+		int32_t said = -1;
+		const char *name = "";
+	};
+	toy m_toys[NODES][MOTORS];
+	void toy_tick(unsigned nid);
+	bool toy_note(const uint8_t *p, int n);
 	stepper m_steppers[NODES][STEPPERS];
 	uint8_t m_stepper_cfg[NODES] = {};
 	coil_motor m_coil_motors[NODES][COILS];

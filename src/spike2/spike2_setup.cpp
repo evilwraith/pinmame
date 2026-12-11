@@ -1419,6 +1419,10 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
                snprintf(line, sizeof(line), "mech %u stepper %u %u\n", mech++, (unsigned)r.board.node, m);
                out += line;
             }
+      // Dungeons & Dragons' topper chest (from 1.10), the lid the helper's device model moves: channel 2 of
+      // the topper board, node 12; 0 at the teeth, 500 shut, 1000 at the gold. VPMU's mech 2
+      if (set.compare(0, 4, "dnd_") == 0 && set.compare(0, 7, "dnd_101") != 0 && mech == 2)
+         out += "# the topper chest's lid: 0 teeth, 500 shut, 1000 gold\nmech 2 stepper 12 2\n";
    }
    out += swids;
    return true;
