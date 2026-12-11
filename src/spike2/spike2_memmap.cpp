@@ -41,7 +41,6 @@
 
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 
 namespace {
@@ -63,7 +62,7 @@ struct Program {
    std::vector<Seg> segs;
    Seg rw = {};
 
-   ~Program() { if (b) munmap(const_cast<uint8_t*>(b), size); }
+   std::vector<uint8_t> bytes;
 
    bool Open(const string& path, string& why)
    {
@@ -75,15 +74,26 @@ struct Program {
             close(fd);
          return false;
       }
+      // Read whole, in large pieces: the title is on a FUSE drive, where a mapped file comes in by page
+      // faults at a tenth of the drive's speed (Metallica's program is 117 MB: 8.4 s mapped on the HDP).
+      // The game reads the same file a moment later, so the pages are not read twice
       size = (size_t)st.st_size;
-      void* const p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+      bytes.resize(size);
+      posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+      size_t got = 0;
+      while (got < size) {
+         const ssize_t n = read(fd, bytes.data() + got, std::min<size_t>(size - got, 8u << 20));
+         if (n <= 0)
+            break;
+         got += (size_t)n;
+      }
       close(fd);
-      if (p == MAP_FAILED) {
-         why = path + ": cannot be mapped (" + strerror(errno) + ")";
+      if (got != size) {
+         why = path + ": cannot be read whole (" + strerror(errno) + ")";
          size = 0;
          return false;
       }
-      b = static_cast<const uint8_t*>(p);
+      b = bytes.data();
       if (memcmp(b, "\x7f" "ELF", 4) != 0 || b[4] != 1 || b[5] != 1) {
          why = path + ": not a 32-bit little-endian ELF";
          return false;
