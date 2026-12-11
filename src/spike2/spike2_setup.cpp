@@ -25,6 +25,7 @@
 // results on the same cards are what this was checked against (plan section 19).
 
 #include "spike2_boards.h"
+#include "spike2_devtab.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1110,10 +1111,23 @@ string Upper(string s)
    return s;
 }
 
-// The map as sets/s2devtab.py --padmap writes it; false with the reason when a table is not found
-bool ManualMap(const string& game, const string& hexdir, const string& set, const string& folder, string& out, string& error)
-{
+// The game program's own device tables (the 2018 "Deadpool" SDK and on): every switch, coil and LED with its
+// name, its board and its place on the board, and the factory manual's number for it. Read from the program
+// file; nothing runs
+struct Numbers { Desc d; unsigned devOff = 0; bool ok = false; };
+struct DevTab {
    Elf32 e;
+   Desc dd {};
+   vector<Device> devs;
+   vector<unsigned> nodes;      // the node address of a device's slot
+   vector<string> boardNames;
+   std::map<unsigned, Numbers> numbers;
+   unsigned coilKind = 0, swKind = 0, ledKind = 0;
+   bool Read(const string& game, string& error);
+};
+
+bool DevTab::Read(const string& game, string& error)
+{
    if (!e.Load(game)) {
       error = "not a 32-bit little-endian ELF: " + game;
       return false;
@@ -1131,7 +1145,6 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
    }
    // the devices: a name pointer at one offset and a small kind code at another, for (nearly) every entry
    bool found = false;
-   Desc dd {};
    unsigned nameOff = 0, slotOff = 0, kindOff = 0;
    std::map<unsigned, unsigned> kinds;
    for (const Desc& d : desc) {
@@ -1190,7 +1203,7 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
       return false;
    }
    const long devAt = e.Off(dd.p, dd.c * dd.s);
-   vector<Device> devs(dd.c);
+   devs.assign(dd.c, Device());
    unsigned nslots = 0;
    for (uint32_t k = 0; k < dd.c; k++) {
       const uint8_t* const r = &e.b[(size_t)devAt + k * dd.s];
@@ -1201,8 +1214,6 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
       nslots = std::max(nslots, devs[k].slot + 1);
    }
    // the boards: 16-byte entries, the node address the low byte of one word, different for every slot in use
-   vector<unsigned> nodes;
-   vector<string> boardNames;
    for (const Desc& d : desc) {
       if (d.s != 16 || d.c < nslots || d.c > nslots + 4)
          continue;
@@ -1242,8 +1253,6 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
       return false;
    }
    // a number table per kind: a (number, device) pair of words where the device is one of that kind in every entry, each once
-   struct Numbers { Desc d; unsigned devOff = 0; bool ok = false; };
-   std::map<unsigned, Numbers> numbers;
    for (const auto& kv : kinds) {
       const unsigned kind = kv.first;
       if (!kind)
@@ -1280,7 +1289,6 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
       return false;
    }
    // which kind is which: the coils are the fewest, the switches have a flipper button among them
-   unsigned coilKind = 0, swKind = 0, ledKind = 0;
    uint32_t fewest = 0xffffffffu;
    for (const auto& kv : numbers)
       if (kv.second.d.c < fewest) {
@@ -1300,6 +1308,21 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
       error = "the game program's three kinds of device could not be told apart";
       return false;
    }
+   return true;
+}
+
+// The map as sets/s2devtab.py --padmap writes it; false with the reason when a table is not found
+bool ManualMap(const string& game, const string& hexdir, const string& set, const string& folder, string& out, string& error)
+{
+   DevTab tab;
+   if (!tab.Read(game, error))
+      return false;
+   Elf32& e = tab.e;
+   vector<Device>& devs = tab.devs;
+   vector<unsigned>& nodes = tab.nodes;
+   vector<string>& boardNames = tab.boardNames;
+   std::map<unsigned, Numbers>& numbers = tab.numbers;
+   const unsigned coilKind = tab.coilKind, swKind = tab.swKind, ledKind = tab.ledKind;
    const auto rows = [&](unsigned kind, const std::function<void(uint32_t k, unsigned number, const Device& dv)>& each) {
       const Numbers& n = numbers[kind];
       const long to = e.Off(n.d.p, n.d.c * n.d.s);
@@ -1625,10 +1648,51 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
 
 } // namespace
 
+bool spike2_read_devtab(const std::string& game, std::vector<spike2_devtab_entry>& out, std::string& why)
+{
+   out.clear();
+   DevTab tab;
+   if (!tab.Read(game, why))
+      return false;
+   const struct { unsigned kind; char tag; } kinds[] = { { tab.swKind, 's' }, { tab.coilKind, 'c' }, { tab.ledKind, 'l' } };
+   for (const auto& k : kinds) {
+      const Numbers& n = tab.numbers[k.kind];
+      const long to = tab.e.Off(n.d.p, n.d.c * n.d.s);
+      if (to < 0)
+         continue;
+      for (uint32_t i = 1; i < n.d.c; i++) {
+         const uint8_t* const r = &tab.e.b[(size_t)to + i * n.d.s + n.devOff];
+         const Device& dv = tab.devs[U16(r)];
+         spike2_devtab_entry en;
+         en.name = dv.name;
+         en.board = dv.slot < tab.boardNames.size() ? tab.boardNames[dv.slot] : string();
+         en.node = (uint8_t)(dv.slot < tab.nodes.size() ? tab.nodes[dv.slot] : 0);
+         en.place = (uint16_t)dv.place;
+         en.kind = k.tag;
+         en.id = (uint16_t)i;
+         en.number = U16(r - 2);
+         out.push_back(en);
+      }
+   }
+   return true;
+}
+
 // spike2-run setup <roms dir> [keep [<card image>]]. 0: the set is there; 1: it is not, and the log says why.
 // The third form reads a card image that lies somewhere else and keeps it: for trying a card without moving it.
 int spike2_setup_main(int argc, char** argv)
 {
+   // spike2-run devtab <game program>: the table as text, a line a device (a check of the reader)
+   if (argc >= 3 && !strcmp(argv[1], "devtab")) {
+      std::vector<spike2_devtab_entry> list;
+      string why;
+      if (!spike2_read_devtab(argv[2], list, why)) {
+         printf("%s\n", why.c_str());
+         return 1;
+      }
+      for (const spike2_devtab_entry& en : list)
+         printf("%s %u %u %u %u %s\n", en.kind == 's' ? "switch" : en.kind == 'c' ? "coil" : "led", (unsigned)en.number, (unsigned)en.node, (unsigned)en.place, (unsigned)en.id, en.name.c_str());
+      return 0;
+   }
    if (argc < 3) {
       fprintf(stderr, "usage: spike2-run setup <roms dir> [keep [<card image>]]\n");
       return 2;
