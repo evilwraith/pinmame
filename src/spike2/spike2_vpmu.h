@@ -1,0 +1,43 @@
+// license:BSD-3-Clause
+
+/* PinMAME spike2 subsystem - VPMU's device model in the helper (spike2-run model=vpmu).
+
+   src/spike2/vpmu holds the device model of the VPMU project as it is: the SPIKE 2 node boards from their
+   firmware. This is what stands between it and the helper: the game's memory (the game runs natively here,
+   VPMU emulates it), the game's calls on the node bus as the helper's filter hands them over, and the
+   switches a host closes. Plan: the fork's notes, spike2-pinmame-driver-plan.md, section 21. */
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+class spike2_vpmu
+{
+public:
+	spike2_vpmu();
+	~spike2_vpmu();
+
+	// game: the title's program file; folder: the title's folder, for the boards' firmware files (their
+	// versions); fitted: the node addresses of the optional boards that are there, a bit each
+	bool start(const std::string &game, const std::string &folder, uint32_t fitted, std::function<void(const std::string &)> log, std::string &why);
+
+	// A write of the game's to the node bus, its buffer still in the game (thread tid): the call's result
+	long bus_write(int tid, uint32_t buf, uint32_t len, uint64_t now_ns);
+	// A read: the bytes handed over, 0 for none, a negative errno; or WAIT: nothing yet, ask again at
+	// now_ns + wait_ns (the game's own read timing: VMIN 0 with a VTIME)
+	static constexpr long WAIT = -100000;
+	long bus_read(int tid, uint32_t buf, uint32_t len, uint64_t now_ns, uint64_t &wait_ns);
+	void set_read_timing(uint8_t vmin, uint8_t vtime);
+
+	// A switch on a board's input, closed or open, as a host or a table has it
+	void set_switch(uint8_t node, uint8_t input, bool closed, uint64_t now_ns);
+
+	// One line for the helper's log: boards, frames, mechanisms as the model has them now
+	std::string report(uint64_t now_ns);
+
+private:
+	struct impl;
+	impl *m;
+};

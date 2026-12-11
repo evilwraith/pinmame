@@ -96,6 +96,7 @@
 
 #include "spike2_boards.h"
 #include "spike2_devices.h"
+#include "spike2_vpmu.h"
 
 namespace fs = std::filesystem;
 using std::string;
@@ -797,6 +798,14 @@ static pid_t StartHost(std::map<string, string> extra)
 
 static std::atomic<bool> g_busStop { false };
 static bool g_devices = false; // model=dev: the CPU board's own devices are answered here as well
+// model=vpmu (plan 21): the node bus is answered by VPMU's device model (src/spike2/vpmu, as it is); the CPU
+// board's own devices stay this model's, and this model still reads every frame for what it publishes to a
+// table (lights, coils), its answers thrown away
+static uint64_t MonoNs();
+static bool g_vpmu = false;
+static spike2_vpmu* g_vpmuModel = nullptr;
+static uint32_t g_fitted = 0;  // the boards that are there, a bit a node address
+static int g_busMaster = -1;   // the pty's master side: the game's read timing is read from it
 
 // The boards are read from the title: its game binary names them and its firmware files say what they
 // run (spike2_boards.h). The boards a machine lacks are the conf's NB_SILENT and NB_SILENT_FF, as the
@@ -846,6 +855,10 @@ static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
       names += ' ' + std::to_string(n);
    }
    Log("node bus model: %zu boards, absent:%s", dev.boards().size(), names.empty() ? " none" : names.c_str());
+   g_fitted = 0;
+   for (const auto& b : dev.boards())
+      if (b.node < 32 && std::find(absent.begin(), absent.end(), (int)b.node) == absent.end())
+         g_fitted |= 1u << b.node;
    return true;
 }
 
@@ -869,7 +882,7 @@ struct BusWatch {
       // position ("mech 2 stepper 12 2": 0 teeth, 500 shut, 1000 gold, what VPMU's spike2.vbs follows)
       {
          const string& name = g_set.empty() ? g_title : g_set;
-         if ((name.compare(0, 4, "dnd_") == 0 && name.compare(0, 7, "dnd_101") != 0) || name.compare(0, 20, "dungeons_and_dragons") == 0) {
+         if (!g_vpmu && ((name.compare(0, 4, "dnd_") == 0 && name.compare(0, 7, "dnd_101") != 0) || name.compare(0, 20, "dungeons_and_dragons") == 0)) {
             static const int8_t chest[3] = { 5, 6, 4 };
             dev->mechanisms().add_toy(12, 2, chest, 3, 400, 0.08, 0.5, "the topper chest's lid");
          }
@@ -892,6 +905,8 @@ struct BusWatch {
       if (Now() - last < 30)
          return;
       last = Now();
+      if (g_vpmuModel)
+         Log("VPMU's model: %s", g_vpmuModel->report(MonoNs()).c_str());
       const spike2_devices::counters& c = dev->stats();
       string fired;
       for (const auto& [k, v] : coils)
@@ -1292,6 +1307,9 @@ struct SwitchFeed {
          }
          if (sw.node || g_devices) // board 0 is the CPU board's own inputs, the SPI word: the shim's unless model=dev
             dev->set_input(sw.node, sw.input, closed ? !sw.restHigh : sw.restHigh);
+         // VPMU's model keeps its own rest state (a trough full of balls) until a switch is closed or changes here
+         if (g_vpmuModel && sw.node && (closed || !first))
+            g_vpmuModel->set_switch(sw.node, sw.input, closed != 0, MonoNs());
       }
       first = false;
       started = true;
@@ -1370,6 +1388,9 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    // caller waits in its call meanwhile; this thread goes on serving the others
    struct Held { uint64_t due; std::vector<unsigned char> resp; };
    std::vector<Held> held;
+   // model=vpmu: a read of the bus that the model has nothing for yet (the game reads with a time-out)
+   struct Waiting { uint64_t due; uint64_t id; pid_t tid; uint32_t buf, len; };
+   std::vector<Waiting> waiting;
    bool i2cOpen[I2C_FDS] = {};
    const auto send = [&](const unsigned char* resp) {
       if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, resp) < 0 && errno != ENOENT && !failed) {
@@ -1408,6 +1429,28 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          }
          else
             wake = std::min(wake, held[i++].due);
+      }
+      for (size_t i = 0; i < waiting.size();) {
+         if (waiting[i].due > now) {
+            wake = std::min(wake, waiting[i++].due);
+            continue;
+         }
+         uint64_t waitNs = 0;
+         const long got = g_vpmuModel->bus_read(waiting[i].tid, waiting[i].buf, waiting[i].len, now, waitNs);
+         if (got == spike2_vpmu::WAIT) {
+            waiting[i].due = now + std::max<uint64_t>(waitNs > now ? waitNs - now : waitNs, 50000);
+            wake = std::min(wake, waiting[i++].due);
+            continue;
+         }
+         std::vector<unsigned char> resp(respBuf.size(), 0);
+         seccomp_notif_resp& wr = *reinterpret_cast<seccomp_notif_resp*>(resp.data());
+         wr.id = waiting[i].id;
+         if (got < 0)
+            wr.error = (int32_t)got;
+         else
+            wr.val = got;
+         send(resp.data());
+         waiting.erase(waiting.begin() + (long)i);
       }
       now = MonoNs();
       const uint64_t wait = wake > now ? wake - now : 0;
@@ -1531,10 +1574,40 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
             dev->bus_write(data, len, MonoNs());
             watch.bytesIn += len;
             r.val = (int64_t)len;
+            if (g_vpmuModel) { // VPMU's model answers; this one has read the frame for what it publishes
+               unsigned char drop[256];
+               while (dev->bus_read(drop, sizeof(drop)) > 0) { }
+               const long wrote = g_vpmuModel->bus_write(tid, a1, (uint32_t)len, MonoNs());
+               if (wrote < 0) {
+                  r.val = 0;
+                  r.error = (int32_t)wrote;
+               }
+               else
+                  r.val = wrote;
+            }
          }
          else
             r.error = -EFAULT;
          watch.calls++;
+      }
+      else if (n.data.nr == 3 && g_vpmuModel) { // read(BUS_FD): VPMU's model, with the game's own read timing
+         termios tio = {};
+         if (g_busMaster >= 0 && tcgetattr(g_busMaster, &tio) == 0)
+            g_vpmuModel->set_read_timing(tio.c_cc[VMIN], tio.c_cc[VTIME]);
+         uint64_t waitNs = 0;
+         const long got = g_vpmuModel->bus_read(tid, a1, (uint32_t)std::min<uint64_t>(a2, 4096), MonoNs(), waitNs);
+         watch.calls++;
+         if (got == spike2_vpmu::WAIT) { // nothing yet: the caller stays in its read, asked again when the model says
+            waiting.push_back({ MonoNs() + std::max<uint64_t>(waitNs > MonoNs() ? waitNs - MonoNs() : waitNs, 50000), n.id, tid, a1, (uint32_t)std::min<uint64_t>(a2, 4096) });
+            watch.Report(dev);
+            continue;
+         }
+         if (got < 0)
+            r.error = (int32_t)got;
+         else {
+            r.val = got;
+            watch.bytesOut += (unsigned long long)got;
+         }
       }
       else if (n.data.nr == 3) { // read(BUS_FD, buf, len): what the boards answered, at once; nothing when no board did
          const size_t len = dev->bus_read(data, std::min<size_t>(a2, sizeof(data)));
@@ -1799,7 +1872,8 @@ int main(int argc, char** argv)
       nopcm |= !strcmp(argv[i], "nopcm");
       said |= !strncmp(argv[i], "model=", 6) || !strncmp(argv[i], "shim=", 5) || !strncmp(argv[i], "sound=", 6) || !strncmp(argv[i], "video=", 6);
       if (!strncmp(argv[i], "model=", 6)) {
-         g_devices = strstr(argv[i] + 6, "dev") != nullptr;
+         g_vpmu = strstr(argv[i] + 6, "vpmu") != nullptr;
+         g_devices = g_vpmu || strstr(argv[i] + 6, "dev") != nullptr;
          modelBus = g_devices || strstr(argv[i] + 6, "bus") != nullptr;
          modelPty = strstr(argv[i] + 6, "pty") != nullptr;
          pollChanged = strstr(argv[i] + 6, "changed") != nullptr;
@@ -1851,7 +1925,8 @@ int main(int argc, char** argv)
       said |= extra.count(key) != 0;
    if (const auto it = extra.find("PAD_HELPER_MODEL"); it != extra.end()) {
       if (!modelBus && !modelPty) {
-         g_devices = it->second.find("dev") != string::npos;
+         g_vpmu = it->second.find("vpmu") != string::npos;
+         g_devices = g_vpmu || it->second.find("dev") != string::npos;
          modelBus = g_devices || it->second.find("bus") != string::npos;
          modelPty = it->second.find("pty") != string::npos;
          pollChanged = it->second.find("changed") != string::npos;
@@ -1991,6 +2066,21 @@ int main(int argc, char** argv)
       }
       Log("node bus: answered here by the device model, %s (%s)", modelBus ? "its calls trapped" : "over the pty",
          pollChanged ? "a poll names a board whose inputs changed" : "a poll names every board in turn");
+      if (g_vpmu && modelBus) {
+         static spike2_vpmu vpmu;
+         string why;
+         g_busMaster = master;
+         if (vpmu.start(TreePath() + "/game", TreePath(), g_fitted, [](const string& s) { Log("VPMU's model: %s", s.c_str()); }, why)) {
+            g_vpmuModel = &vpmu;
+            // this model's mechanisms stand still: the boards' are VPMU's
+            dev.mechanisms().cfg.motors = dev.mechanisms().cfg.steppers = dev.mechanisms().cfg.coil_motors = false;
+            Log("node bus: model=vpmu, the boards are VPMU's device model (fitted boards %08x); this model only reads the frames for what it publishes", g_fitted);
+         }
+         else {
+            g_vpmu = false;
+            Log("node bus: VPMU's model did not start (%s): this model answers", why.c_str());
+         }
+      }
       if (modelPty)
          busThread = std::thread(BusThread, master, &dev);
    }
