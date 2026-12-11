@@ -32,6 +32,9 @@ public:
 		long stepper_travel = 7500;  // PAD_STEPPER_TRAVEL: steps from home to the far end
 		bool stepper_home_swapped = false; // PAD_STEPPER_HOME=d
 		bool stepper_live = true;    // PAD_STEPPER_LIVE: the published position follows a move; false: the destination at its start
+		bool stepper_game_speed = true; // the stepper board as its firmware reads (VPMU): the axis' length and the home speed
+		                             // from the set-up, a move timed by its own speed and ramps, the status flags 01/02/04/40/80.
+		                             // false: PAD's shim's model (the settings above for every move, flags 02 and 04)
 		bool motors = true, steppers = true, coil_motors = true; // PAD_NB_MOTOR, PAD_STEPPER, PAD_COIL_MOTOR
 	};
 	tuning cfg;
@@ -79,7 +82,8 @@ private:
 		int8_t sw[2] = { -1, -1 };   // home and far-end inputs
 		int8_t in[2] = { -1, -1 };
 		uint8_t homed = 0;
-		uint8_t home_done = 0;       // 0x80 of the status: the last cmd 34 finished
+		int32_t length = 0;          // a linear axis: steps from home to the far end, from the set-up; 0: the setting
+		uint32_t home_sps = 0;       // the set-up's home speed, steps a second; 0: the setting
 		int8_t going = -1;
 		int32_t pos = 0, from = 0, to = 0;
 		uint32_t start = 0, due = 0;
@@ -109,7 +113,8 @@ private:
 	int32_t stepper_pos(const stepper &s) const;
 	void stepper_switches(unsigned nid, stepper &s);
 	void stepper_tick(unsigned nid);
-	void stepper_go(unsigned nid, unsigned k, int going, int32_t to);
+	void stepper_go(unsigned nid, unsigned k, int going, int32_t to, uint32_t ms);
+	int32_t stepper_travel(const stepper &s) const;
 	bool stepper_ends(stepper &s, unsigned dir) const;
 	void stepper_note(const uint8_t *p, int n);
 	bool stepper_status(unsigned nid, unsigned k, uint8_t *p);
