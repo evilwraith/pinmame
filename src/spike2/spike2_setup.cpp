@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <functional>
 #include <map>
@@ -177,8 +178,12 @@ public:
             at = i;
             break;
          }
-      if (at < 0)
-         return; // the raw image itself
+      if (at < 0) {
+         // no end record: the raw image itself, unless its name says zip (a download or a copy that stopped early)
+         if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".zip") == 0)
+            Fail("%s is not a complete zip file (a download or a copy that stopped early?)", name.c_str());
+         return;
+      }
       uint64_t entries = U16(&tail[at + 10]), cdSize = U32(&tail[at + 12]), cdOff = U32(&tail[at + 16]);
       if (at >= 20 && U32(&tail[at - 20]) == 0x07064b50u) {
          uint8_t rec[56];
@@ -1460,7 +1465,7 @@ void Setup(const string& dir, bool keep, const string& elsewhere)
    card.Restart();
    uint8_t mbr[512];
    if (card.Read(mbr, sizeof(mbr)) != sizeof(mbr) || mbr[510] != 0x55 || mbr[511] != 0xaa)
-      Fail("no partition table in %s", card.name.c_str());
+      Fail("%s is not a Stern card image (no partition table in it)", card.name.c_str());
    uint64_t lba[4];
    for (int i = 0; i < 4; i++)
       lba[i] = U32(mbr + 446 + 16 * i + 8);
