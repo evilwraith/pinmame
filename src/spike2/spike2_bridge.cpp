@@ -8,6 +8,7 @@
    ordinary controller calls. The block layouts are PAD's padsw.h and padled.h (versions 5 to 9). */
 
 #include "spike2_public.h"
+#include "spike2_memmap.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 namespace {
@@ -559,6 +561,20 @@ Helper Spawn(const string& title, const string& dir, const string& stage, const 
       LOGI("started %s %s (pid %d), stage %s, LCD on %s", script.c_str(), title.c_str(), (int)pid, stage.c_str(), h.lcd.c_str());
    else
       LOGE("could not start %s: fork failed (%s)", script.c_str(), strerror(errno));
+   // A set's memory map, in the table's pinmame/memmaps beside its pinmame/roms: written once from the game
+   // program's own tables (spike2_memmap.cpp), while the helper builds the sandbox. A host that looked for
+   // a map before this point finds it at the table's next start
+   if (pid > 0 && !set.empty()) {
+      const size_t cut = dir.find_last_of('/');
+      const string memmaps = (cut == string::npos ? string(".") : dir.substr(0, cut)) + "/memmaps";
+      char note[700];
+      const int64_t t0 = NowMs();
+      const int made = spike2_write_memmaps((dir + '/' + set + "/game").c_str(), memmaps.c_str(), set.c_str(), note, sizeof(note));
+      if (made > 0)
+         LOGI("%s (%lld ms)", note, (long long)(NowMs() - t0));
+      else if (note[0])
+         LOGI("no memory map written: %s", note);
+   }
    return h;
 }
 
@@ -595,8 +611,68 @@ uint8_t* MapFile(const string& path, int bytes)
    return p == MAP_FAILED ? nullptr : (uint8_t*)p;
 }
 
+// The game's own process, for reads of its memory (spike2_read_memory): the helper's child named "game".
+// The helper puts the game in no process namespace of its own, so the number is ours too. 0: not found
+std::atomic<pid_t> s_gamePid { 0 };
+int s_gameSearches = 0; // a helper whose child the game is not (the script helper of old folders) is asked thirty times, then left
+int64_t s_nextGameSearchMs = 0;
+
+pid_t FindGameProcess(pid_t helper)
+{
+   DIR* const d = opendir("/proc");
+   if (!d)
+      return 0;
+   pid_t found = 0;
+   while (const dirent* const e = readdir(d)) {
+      if (e->d_name[0] < '1' || e->d_name[0] > '9')
+         continue;
+      char path[300], line[512];
+      snprintf(path, sizeof(path), "/proc/%s/stat", e->d_name);
+      const int fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      const ssize_t n = read(fd, line, sizeof(line) - 1);
+      close(fd);
+      if (n <= 0)
+         continue;
+      line[n] = 0;
+      // "<pid> (<name>) <state> <parent> ...": the name may hold anything, so it ends at the last ')'
+      const char* const open_ = strchr(line, '(');
+      const char* const close_ = strrchr(line, ')');
+      int parent = 0;
+      char state = 0;
+      if (!open_ || !close_ || close_ - open_ != 5 || memcmp(open_ + 1, "game", 4) != 0)
+         continue;
+      if (sscanf(close_ + 1, " %c %d", &state, &parent) == 2 && parent == (int)helper) {
+         found = (pid_t)atoi(e->d_name);
+         break;
+      }
+   }
+   closedir(d);
+   return found;
+}
+
+// The game's process, looked for from the helper's start until it is found (a scan of /proc: made here, on
+// the thread that waits for the machine, never by a reader of the game's memory). The helper starts the
+// game two or three seconds after its own start, once the sandbox is built
+void LookForGame()
+{
+   if (s_gamePid.load(std::memory_order_relaxed) || g.helperPid <= 0 || s_gameSearches >= 30 || NowMs() < s_nextGameSearchMs)
+      return;
+   s_nextGameSearchMs = NowMs() + 1000;
+   s_gameSearches++;
+   const pid_t game = FindGameProcess(g.helperPid);
+   if (game > 0) {
+      s_gamePid.store(game, std::memory_order_relaxed);
+      LOGI("the game's process is %d: its memory can be read (memory maps, PinmameReadMainCPUMemory)", (int)game);
+   }
+   else if (s_gameSearches == 30)
+      LOGI("no process named game under the helper (pid %d): the game's memory is not read", (int)g.helperPid);
+}
+
 bool Attach()
 {
+   LookForGame();
    if (g.sw && g.led)
       return true;
    if (g.helperPid <= 0)
@@ -626,6 +702,9 @@ bool Attach()
 
 void Detach()
 {
+   s_gamePid.store(0, std::memory_order_relaxed);
+   s_gameSearches = 0;
+   s_nextGameSearchMs = 0;
    g.published = false;
    if (g.sw)
       munmap(g.sw, kSwBytes);
@@ -1236,8 +1315,21 @@ int spike2_start(char* error, unsigned error_size)
    return 1;
 }
 
+int spike2_read_memory(unsigned address, unsigned char* buffer, int size)
+{
+   // No lock: a host reads a map's entries from its own threads while the script thread polls. The
+   // number is cleared before the helper is told to stop the game
+   const pid_t pid = s_gamePid.load(std::memory_order_relaxed);
+   if (pid <= 0 || !buffer || size <= 0)
+      return 0;
+   iovec local = { buffer, (size_t)size };
+   iovec remote = { reinterpret_cast<void*>((uintptr_t)address), (size_t)size };
+   return process_vm_readv(pid, &local, 1, &remote, 1, 0) == (ssize_t)size ? size : 0;
+}
+
 void spike2_stop(void)
 {
+   s_gamePid.store(0, std::memory_order_relaxed);
    StopAudio(); // joins the reader: not under the lock a poll may hold
    const std::lock_guard<std::mutex> lock(g.mx);
    if (!g.started)

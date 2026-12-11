@@ -118,6 +118,12 @@ int spike2_changed_solenoids(int *numbers, int *states, int max);
 int spike2_backbox_level(void);
 int spike2_get_mech(int number);
 
+/* The game program's memory at its own addresses (a fixed-address executable loaded at 0x8000: its
+   data and bss hold the settings, audits, high scores and the game's state), for libpinmame's memory
+   maps and PinmameReadMainCPUMemory. Copies size bytes and returns size, or 0 when any of them cannot
+   be read (no game yet, an address the game has not mapped). One system call, no lock, any thread */
+int spike2_read_memory(unsigned address, unsigned char *buffer, int size);
+
 /* 1 if the map says the table's own sound of that name stays silent ("mute <name>": the machine
    plays its own music and voices, and a table made for another ROM still carries that ROM's) */
 int spike2_sound_muted(const char *name);
