@@ -208,6 +208,13 @@ static struct CustomSound_interface spike2_sndInt = { spike2_sh_start, spike2_sh
 /  start and stop
 /-------------------------------------------------*/
 
+/* The game's memory, for libpinmame's memory maps and PinmameReadMainCPUMemory: the game's variables
+   are in its own process, not CPU 0's memory (core_readMemoryHook, as Spike 1 and Pinball 2000) */
+static int spike2_readMemory(UINT32 address, UINT8 *buffer, int size)
+{
+  return spike2_read_memory(address, buffer, size);
+}
+
 static MACHINE_INIT(spike2)
 {
   char error[300];
@@ -236,10 +243,12 @@ static MACHINE_INIT(spike2)
     return;
   }
   locals.running = 1;
+  core_readMemoryHook = spike2_readMemory;
 }
 
 static MACHINE_STOP(spike2)
 {
+  core_readMemoryHook = NULL; /* before the stop: a read meanwhile finds no machine and gets nothing */
   locals.running = 0;
   spike2_stop(); /* the helper stops the game and saves the machine's data on the way out */
 }

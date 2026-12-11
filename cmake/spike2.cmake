@@ -26,6 +26,8 @@ set(_PINMAME_SPIKE2_LIST_DIR ${CMAKE_CURRENT_LIST_DIR})
 function(_pinmame_spike2_add_library reference_target)
    add_library(spike2 OBJECT
       ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_bridge.cpp
+      # a set's memory map, written from the game program's own tables into the table's pinmame/memmaps
+      ${_PINMAME_SPIKE2_LIST_DIR}/../src/spike2/spike2_memmap.cpp
    )
    set_target_properties(spike2 PROPERTIES
       CXX_STANDARD 17

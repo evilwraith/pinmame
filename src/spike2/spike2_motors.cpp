@@ -86,8 +86,17 @@ bool spike2_motors::motor_status(unsigned nid, unsigned k, uint8_t *p)
 {
 	if (nid >= NODES || k >= MOTORS || !cfg.motors) return false;
 	motor &m = m_motors[nid][k];
-	if (!m.cfg || (!m.enc && !m.run55 && !(m.stop[0] > 7 && m.stop[1] > 7))) return false;
-	if (m.enc) {
+	if (!m.cfg) return false;
+	if (!m.enc && !m.run55 && !(m.stop[0] > 7 && m.stop[1] > 7)) {
+		// An end-stop motor whose stops are among inputs 0..7 (John Wick LE's car: stops on 4 and 3) used
+		// to be answered with the node's switch byte. The word names the end it rests at, 08 the cmd 53
+		// end, 10 the cmd 54 end, and nothing while it travels (PAD's shim since PAD-1904: with the switch
+		// byte the game never saw its car out and dropped every hit on it; 01 while travelling wedged the
+		// game at ball start).
+		if (m.stop[0] < 0 || m.stop[1] < 0) return false;
+		p[0] = p[1] = 0;
+		p[2] = m.going >= 0 ? 0x00 : m.at == 0 ? 0x08 : m.at == 1 ? 0x10 : 0x00;
+	} else if (m.enc) {
 		const int16_t pos = motor_pos(m);
 		p[0] = uint8_t(pos & 0xff);
 		p[1] = uint8_t((pos >> 8) & 0xff);
@@ -313,9 +322,12 @@ void spike2_motors::stepper_tick(unsigned nid)
 	if (nid >= NODES || !m_stepper_cfg[nid] || !cfg.steppers) return;
 	for (unsigned k = 0; k < STEPPERS; k++) {
 		stepper &s = m_steppers[nid][k];
-		if (!s.cfg || s.going < 0 || m_now < s.due) continue;
+		if (!s.cfg || s.going < 0) continue;
+		// the position a table reads is the live one while a move runs (spike2-vpx's shim since 0.7.1)
+		if (cfg.stepper_live) stepper_publish(nid, k, stepper_pos(s));
+		if (m_now < s.due) continue;
 		s.pos = s.to;
-		if (s.going == 0) s.homed = 1;
+		if (s.going == 0) s.homed = s.home_done = 1;
 		const bool homing = s.going == 0;
 		s.going = -1;
 		stepper_switches(nid, s);
@@ -330,12 +342,13 @@ void spike2_motors::stepper_go(unsigned nid, unsigned k, int going, int32_t to)
 	s.from = stepper_pos(s);
 	s.to = to;
 	s.going = int8_t(going);
+	s.home_done = 0; // until this command finishes
 	s.start = m_now;
 	d = s.to - s.from;
 	if (d < 0) d = -d;
 	s.due = s.start + uint32_t(d * 1000 / int32_t(cfg.stepper_sps));
 	if (s.due == s.start) s.due++;
-	stepper_publish(nid, k, to);
+	stepper_publish(nid, k, cfg.stepper_live ? s.from : to);
 	stepper_switches(nid, s);
 	say("%u ms node %u stepper %u %s %d -> %d (%d steps), %u ms", m_now, nid, k, going == 0 ? "homing" : "move", s.from, s.to, s.to - s.from, s.due - s.start);
 }
@@ -398,7 +411,9 @@ void spike2_motors::stepper_note(const uint8_t *p, int n)
 	}
 }
 
-// cmd 38 + stepper: [position, u16][target, u16][flags: 02 moving, 04 homed]
+// cmd 38 + stepper: [position, u16][target, u16][flags: 02 moving, 04 homed, 80 the last cmd 34 has finished]
+// The game takes 04 as "homed" only for the first home after cmd 32; later homes complete on 80
+// (spike2-vpx's shim, 62e2de657).
 bool spike2_motors::stepper_status(unsigned nid, unsigned k, uint8_t *p)
 {
 	if (nid >= NODES || k >= STEPPERS || !cfg.steppers) return false;
@@ -410,9 +425,9 @@ bool spike2_motors::stepper_status(unsigned nid, unsigned k, uint8_t *p)
 	p[1] = uint8_t((pos >> 8) & 0xff);
 	p[2] = uint8_t(s.to & 0xff);
 	p[3] = uint8_t((s.to >> 8) & 0xff);
-	p[4] = uint8_t((s.going >= 0 ? 0x02 : 0) | (s.homed ? 0x04 : 0));
-	if (s.said != uint8_t(p[4] | 0x80)) {
-		s.said = uint8_t(p[4] | 0x80);
+	p[4] = uint8_t((s.going >= 0 ? 0x02 : 0) | (s.homed ? 0x04 : 0) | (s.home_done ? 0x80 : 0));
+	if (s.said != uint16_t(p[4] | 0x100)) {
+		s.said = uint16_t(p[4] | 0x100);
 		say("%u ms node %u stepper %u status flags %02x position %d", m_now, nid, k, p[4], pos);
 	}
 	return true;
