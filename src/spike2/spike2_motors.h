@@ -31,6 +31,7 @@ public:
 		long stepper_sps = 5000;     // PAD_STEPPER_SPS: steps a second
 		long stepper_travel = 7500;  // PAD_STEPPER_TRAVEL: steps from home to the far end
 		bool stepper_home_swapped = false; // PAD_STEPPER_HOME=d
+		bool stepper_live = true;    // PAD_STEPPER_LIVE: the published position follows a move; false: the destination at its start
 		bool motors = true, steppers = true, coil_motors = true; // PAD_NB_MOTOR, PAD_STEPPER, PAD_COIL_MOTOR
 	};
 	tuning cfg;
@@ -78,11 +79,12 @@ private:
 		int8_t sw[2] = { -1, -1 };   // home and far-end inputs
 		int8_t in[2] = { -1, -1 };
 		uint8_t homed = 0;
+		uint8_t home_done = 0;       // 0x80 of the status: the last cmd 34 finished
 		int8_t going = -1;
 		int32_t pos = 0, from = 0, to = 0;
 		uint32_t start = 0, due = 0;
 		uint8_t made[2] = {};
-		uint8_t said = 0;
+		uint16_t said = 0;
 	};
 	struct coil_motor {
 		int8_t stop = -1, at = -1, going = -1;
