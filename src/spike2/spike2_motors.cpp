@@ -7,6 +7,7 @@
 
 #include "spike2_publish.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 
@@ -205,9 +206,109 @@ void spike2_motors::motor_tick(unsigned nid)
 	}
 }
 
+// ---- a toy on a motor channel's timed runs ------------------------------------------------------
+
+void spike2_motors::add_toy(unsigned node, unsigned channel, const int8_t *inputs, unsigned places, uint32_t travel_ms, double half, double start, const char *name)
+{
+	if (node >= NODES || channel >= MOTORS || places < 2 || places > 4) return;
+	toy &t = m_toys[node][channel];
+	t = toy();
+	t.on = 1;
+	t.places = uint8_t(places);
+	for (unsigned i = 0; i < places; i++) t.in[i] = inputs[i];
+	t.travel_ms = travel_ms ? travel_ms : 400;
+	t.half = half;
+	t.pos = start;
+	t.name = name;
+}
+
+void spike2_motors::toy_tick(unsigned nid)
+{
+	if (nid >= NODES) return;
+	for (unsigned k = 0; k < MOTORS; k++) {
+		toy &t = m_toys[nid][k];
+		if (!t.on || !t.cfg) continue;
+		if (t.dir) {
+			const uint32_t to = (int32_t(m_now - t.until) >= 0) ? t.until : m_now;
+			t.pos += double(t.dir) * double(int32_t(to - t.last)) / double(t.travel_ms);
+			if (t.pos < 0) t.pos = 0;
+			if (t.pos > 1) t.pos = 1;
+			t.last = to;
+			if (to == t.until) { // the run's time is up: the board stops driving
+				t.dir = 0;
+				t.result = 0x40;
+				say("%u ms node %u motor %u (%s): the run's time is up at %d of 1000", m_now, nid, k, t.name, int(t.pos * 1000 + 0.5));
+			}
+		}
+		for (unsigned i = 0; i < t.places; i++) {
+			const double d = t.pos - double(i) / double(t.places - 1);
+			const uint8_t made = (d < 0 ? -d : d) <= t.half ? 1 : 0;
+			if (made == t.made[i]) continue;
+			t.made[i] = made;
+			motor_switch(nid, t.in[i], made != 0);
+			say("%u ms node %u motor %u (%s): input %d %s at %d of 1000", m_now, nid, k, t.name, t.in[i], made ? "made" : "open", int(t.pos * 1000 + 0.5));
+		}
+		const int32_t place = int32_t(t.pos * 1000 + 0.5);
+		if (place != t.said) {
+			t.said = place;
+			stepper_publish(nid, k, place);
+		}
+	}
+}
+
+// true: the frame was a toy's channel's, and the plain motor model does not see it
+bool spike2_motors::toy_note(const uint8_t *p, int n)
+{
+	if (n < 5 || !(p[0] & 0x80)) return false;
+	const unsigned nid = unsigned(p[0]) & 0x3f, k = p[3];
+	if (nid >= NODES || k >= MOTORS) return false;
+	toy &t = m_toys[nid][k];
+	if (!t.on) return false;
+	switch (p[2]) {
+	case 0x51: case 0x57: { // the channel's set-up: [channel][input A][input B]..., each 0x40 | input
+		if (n < 7) return true;
+		const int a = (p[4] & 0x40) ? int(p[4] & 0x3f) : -1, b = (p[5] & 0x40) ? int(p[5] & 0x3f) : -1;
+		if (a != t.in[0] || b != t.in[t.places - 1]) {
+			say("node %u motor %u: its set-up names inputs %d and %d, not %s's %d and %d: the toy is left out", nid, k, a, b, t.name, t.in[0], t.in[t.places - 1]);
+			t.on = 0;
+			return false;
+		}
+		if (!t.cfg) say("node %u motor %u: %s, %u places along %u ms of travel, at %d of 1000", nid, k, t.name, unsigned(t.places), t.travel_ms, int(t.pos * 1000 + 0.5));
+		t.cfg = 1;
+		t.last = m_now;
+		m_motor_cfg[nid] = 1;
+		toy_tick(nid);
+		return true;
+	}
+	case 0x58: { // a timed run: [channel][time, u16][power][flags: 04 toward A]. Through the ends; the game stops it
+		if (!t.cfg || n < 8) return true;
+		toy_tick(nid);
+		const uint32_t ms = uint32_t(p[4]) | (uint32_t(p[5]) << 8);
+		t.dir = !p[6] || !ms ? 0 : (p[7] & 0x04) ? -1 : 1;
+		t.last = m_now;
+		t.until = m_now + ms;
+		t.result = 0;
+		say("%u ms node %u motor %u (%s): run toward %s for %u ms at most, power %u, from %d of 1000", m_now, nid, k, t.name, t.dir < 0 ? "A" : t.dir > 0 ? "B" : "nowhere", ms, unsigned(p[6]), int(t.pos * 1000 + 0.5));
+		return true;
+	}
+	case 0x56: // stop: [channel]. A time-out goes, as the firmware's
+		if (!t.cfg) return true;
+		toy_tick(nid);
+		if (t.dir) say("%u ms node %u motor %u (%s): stopped at %d of 1000", m_now, nid, k, t.name, int(t.pos * 1000 + 0.5));
+		t.dir = 0;
+		t.result = 0;
+		return true;
+	case 0x53: case 0x54: case 0x55: case 0x5b:
+		if (t.cfg) say("%u ms node %u motor %u (%s): command %02x is not a run this toy knows", m_now, nid, k, t.name, unsigned(p[2]));
+		return true;
+	}
+	return false;
+}
+
 void spike2_motors::motor_note(const uint8_t *p, int n)
 {
 	if (n < 5 || !(p[0] & 0x80)) return;
+	if (toy_note(p, n)) return;
 	if (p[2] != 0x51 && p[2] != 0x53 && p[2] != 0x54 && p[2] != 0x55) return;
 	const unsigned nid = unsigned(p[0]) & 0x3f, k = p[3];
 	if (nid >= NODES || k >= MOTORS) return;
@@ -301,9 +402,16 @@ int32_t spike2_motors::stepper_pos(const stepper &s) const
 	return s.from + (s.to - s.from) * int32_t(e) / int32_t(s.due - s.start);
 }
 
+// From home to the far end, in steps: the set-up's home distance for a linear axis (the stepper board:
+// D&D's dragon 225, John Wick's topper 200), else the setting
+int32_t spike2_motors::stepper_travel(const stepper &s) const
+{
+	return s.length > 0 ? s.length : int32_t(cfg.stepper_travel);
+}
+
 void spike2_motors::stepper_switches(unsigned nid, stepper &s)
 {
-	const int32_t pos = stepper_pos(s), travel = int32_t(cfg.stepper_travel);
+	const int32_t pos = stepper_pos(s), travel = stepper_travel(s);
 	const bool moving = s.going >= 0 && m_now < s.due;
 	uint8_t made[2];
 	made[0] = pos == 0 && !(moving && s.from == 0);
@@ -327,7 +435,7 @@ void spike2_motors::stepper_tick(unsigned nid)
 		if (cfg.stepper_live) stepper_publish(nid, k, stepper_pos(s));
 		if (m_now < s.due) continue;
 		s.pos = s.to;
-		if (s.going == 0) s.homed = s.home_done = 1;
+		if (s.going == 0) s.homed = 1;
 		const bool homing = s.going == 0;
 		s.going = -1;
 		stepper_switches(nid, s);
@@ -335,18 +443,20 @@ void spike2_motors::stepper_tick(unsigned nid)
 	}
 }
 
-void spike2_motors::stepper_go(unsigned nid, unsigned k, int going, int32_t to)
+// A move from where it is to `to`. ms: how long the game's own figures make it (a home at the set-up's
+// home speed, a move by its top speed and ramps); 0: by the setting's steps a second
+void spike2_motors::stepper_go(unsigned nid, unsigned k, int going, int32_t to, uint32_t ms)
 {
 	stepper &s = m_steppers[nid][k];
 	int32_t d;
 	s.from = stepper_pos(s);
 	s.to = to;
 	s.going = int8_t(going);
-	s.home_done = 0; // until this command finishes
 	s.start = m_now;
 	d = s.to - s.from;
 	if (d < 0) d = -d;
-	s.due = s.start + uint32_t(d * 1000 / int32_t(cfg.stepper_sps));
+	if (!ms || !cfg.stepper_game_speed) ms = uint32_t(d * 1000 / int32_t(cfg.stepper_sps));
+	s.due = s.start + ms;
 	if (s.due == s.start) s.due++;
 	stepper_publish(nid, k, cfg.stepper_live ? s.from : to);
 	stepper_switches(nid, s);
@@ -381,9 +491,19 @@ void spike2_motors::stepper_note(const uint8_t *p, int n)
 		stepper_ends(s, 0);
 		s.going = -1;
 		s.homed = 0;
-		s.pos = -int32_t(cfg.stepper_travel) / 2;
+		// The stepper board's set-up, as VPMU's reading of its firmware has it (VPMUnleashed/vpmu,
+		// src/spike2/README.md): [motor][keep position][home distance, u16][limit A][limit B][run, hold
+		// current][home speed, u32, steps a second][...]. A home distance of 0x7fff is an axis that turns;
+		// any other is a linear axis that long
+		{
+			const uint32_t distance = uint32_t(p[5]) | (uint32_t(p[6]) << 8);
+			s.length = (cfg.stepper_game_speed && distance && distance != 0x7fff) ? int32_t(distance) : 0;
+			s.home_sps = uint32_t(p[11]) | (uint32_t(p[12]) << 8) | (uint32_t(p[13]) << 16) | (uint32_t(p[14]) << 24);
+			if (s.home_sps > 100000) s.home_sps = 0;
+		}
+		s.pos = -stepper_travel(s) / 2;
 		m_stepper_cfg[nid] = 1;
-		say("node %u stepper %u: inputs %d (byte 7) and %d (byte 8), far end %ld steps from home, %ld steps/s", nid, k, s.in[0], s.in[1], cfg.stepper_travel, cfg.stepper_sps);
+		say("node %u stepper %u: inputs %d (byte 7) and %d (byte 8), far end %d steps from home, home at %u steps/s (0: %ld)", nid, k, s.in[0], s.in[1], stepper_travel(s), s.home_sps, cfg.stepper_sps);
 		if (cfg.steppers) stepper_switches(nid, s);
 		return;
 	}
@@ -393,27 +513,49 @@ void spike2_motors::stepper_note(const uint8_t *p, int n)
 		if (n >= 6 && stepper_ends(s, p[4])) {
 			s.going = -1;
 			s.homed = 0;
-			s.pos = -int32_t(cfg.stepper_travel) / 2;
+			s.pos = -stepper_travel(s) / 2;
 			stepper_switches(nid, s);
 			say("%u ms node %u stepper %u: home toward direction %u = input %d, far end input %d", m_now, nid, k, p[4], s.sw[0], s.sw[1]);
 		}
 		if (s.going == 0) return;
-		stepper_go(nid, k, 0, 0);
+		{
+			// a home runs at the set-up's home speed
+			int32_t d = stepper_pos(s);
+			if (d < 0) d = -d;
+			stepper_go(nid, k, 0, 0, s.home_sps ? uint32_t(int64_t(d) * 1000 / s.home_sps) : 0);
+		}
 		return;
 	}
 	if (n >= 6) {
-		const int32_t steps = int16_t(p[4] | (p[5] << 8)), reach = int32_t(cfg.stepper_travel) + 2000;
+		// a linear axis ends at its length; one of unknown length some way past the setting
+		const int32_t steps = int16_t(p[4] | (p[5] << 8)), reach = s.length > 0 ? s.length : int32_t(cfg.stepper_travel) + 2000;
 		int32_t to;
+		uint32_t ms = 0;
 		if (!steps) return;
 		to = stepper_pos(s) + steps;
 		if ((to < 0 ? -to : to) > reach) to = to < 0 ? -reach : reach;
-		stepper_go(nid, k, 1, to);
+		if (n >= 18) {
+			// 0x31 [motor][distance, s16][top speed][acceleration][deceleration, u32 each]: steps a second
+			// and steps a second squared, a trapezoid, or a triangle when the move is too short for its
+			// top speed (VPMU's reading; D&D's dragon moves at 144, Bond's reels spin at 600)
+			const auto u32 = [p](int at) { return double(uint32_t(p[at]) | (uint32_t(p[at + 1]) << 8) | (uint32_t(p[at + 2]) << 16) | (uint32_t(p[at + 3]) << 24)); };
+			double v = u32(6), t;
+			const double a = u32(10), dc = u32(14), dist = steps < 0 ? -steps : steps;
+			if (v >= 1 && v <= 100000) {
+				if (a <= 0 || dc <= 0) t = dist / v;
+				else if (v * v / (2 * a) + v * v / (2 * dc) <= dist) t = v / a + v / dc + (dist - v * v / (2 * a) - v * v / (2 * dc)) / v;
+				else { v = std::sqrt(2 * dist * a * dc / (a + dc)); t = v / a + v / dc; }
+				if (t > 0 && t < 120) ms = uint32_t(t * 1000) + 1;
+			}
+		}
+		stepper_go(nid, k, 1, to, ms);
 	}
 }
 
-// cmd 38 + stepper: [position, u16][target, u16][flags: 02 moving, 04 homed, 80 the last cmd 34 has finished]
-// The game takes 04 as "homed" only for the first home after cmd 32; later homes complete on 80
-// (spike2-vpx's shim, 62e2de657).
+// cmd 38 + stepper: [position, s16][progress, u16][flags]. The flags as VPMU's reading of the board's
+// firmware has them: 01 set up, 02 moving, 04 at a limit, 40 homing, 80 at its destination. A game ends a
+// move it sent on 80 (D&D's dragon; John Wick's later homes, spike2-vpx 62e2de657) and takes 04 for the
+// first home after a set-up. With tuning.stepper_game_speed off: PAD's shim's two, 02 moving and 04 homed.
 bool spike2_motors::stepper_status(unsigned nid, unsigned k, uint8_t *p)
 {
 	if (nid >= NODES || k >= STEPPERS || !cfg.steppers) return false;
@@ -423,9 +565,17 @@ bool spike2_motors::stepper_status(unsigned nid, unsigned k, uint8_t *p)
 	const int32_t pos = stepper_pos(s);
 	p[0] = uint8_t(pos & 0xff);
 	p[1] = uint8_t((pos >> 8) & 0xff);
-	p[2] = uint8_t(s.to & 0xff);
-	p[3] = uint8_t((s.to >> 8) & 0xff);
-	p[4] = uint8_t((s.going >= 0 ? 0x02 : 0) | (s.homed ? 0x04 : 0) | (s.home_done ? 0x80 : 0));
+	if (cfg.stepper_game_speed) {
+		const bool moving = s.going >= 0;
+		const uint32_t progress = uint32_t(pos > s.from ? pos - s.from : s.from - pos) * 256u;
+		p[2] = uint8_t(progress >> 16);
+		p[3] = uint8_t(progress >> 24);
+		p[4] = uint8_t(0x01 | (moving ? 0x02 : 0) | ((s.made[0] || s.made[1]) ? 0x04 : 0) | ((moving && s.going == 0) ? 0x40 : 0) | (moving ? 0 : 0x80));
+	} else {
+		p[2] = uint8_t(s.to & 0xff);
+		p[3] = uint8_t((s.to >> 8) & 0xff);
+		p[4] = uint8_t((s.going >= 0 ? 0x02 : 0) | (s.homed ? 0x04 : 0));
+	}
 	if (s.said != uint16_t(p[4] | 0x100)) {
 		s.said = uint16_t(p[4] | 0x100);
 		say("%u ms node %u stepper %u status flags %02x position %d", m_now, nid, k, p[4], pos);
@@ -495,6 +645,7 @@ void spike2_motors::scan(uint8_t node, uint32_t now_ms)
 	motor_tick(node);
 	coil_motor_tick(node);
 	stepper_tick(node);
+	toy_tick(node);
 }
 
 void spike2_motors::scanned(uint8_t node, const uint8_t bits[8])
@@ -509,6 +660,16 @@ bool spike2_motors::status(const uint8_t *p, size_t n, uint8_t *r, size_t want, 
 	if (n <= 3) return false;
 	const unsigned nid = unsigned(p[0]) & 0x3f;
 	m_now = now_ms;
+	if (p[2] == 0x52 && want >= 4 && p[3] < MOTORS && m_toys[nid][p[3]].on && m_toys[nid][p[3]].cfg) {
+		// a toy's channel: [figure, u16][status, u16]: 01 running, 02 toward A, else how the last run ended
+		toy &t = m_toys[nid][p[3]];
+		toy_tick(nid);
+		const uint16_t st = t.dir ? uint16_t(0x01 | (t.dir < 0 ? 0x02 : 0)) : t.result;
+		r[0] = r[1] = 0;
+		r[2] = uint8_t(st & 0xff);
+		r[3] = uint8_t(st >> 8);
+		return true;
+	}
 	if (p[2] == 0x52 && want >= 3 && m_motor_cfg[nid]) {
 		motor_tick(nid);
 		// a motor with no status of its own answers with the board's first input byte, as last read

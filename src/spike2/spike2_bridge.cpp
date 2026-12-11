@@ -515,7 +515,13 @@ string FinishSetup(const string& dir)
       LOGI("the card's setup is done after %.0f s", (double)(NowMs() - g.setupStartMs) / 1000.0);
       return string();
    }
-   return "the card's setup did not make the set: " + (last.empty() ? string("its helper ended with no log") : last);
+   // the log's last line without its time and its FAILED mark: a host shows this text to a person
+   size_t from = last.find_first_not_of(" 0123456789.");
+   if (from == string::npos)
+      from = 0;
+   if (last.compare(from, 8, "FAILED: ") == 0)
+      from += 8;
+   return "the game card could not be set up: " + (last.empty() ? string("its helper ended with no log") : last.substr(from));
 }
 
 Helper Spawn(const string& title, const string& dir, const string& stage, const string& set)

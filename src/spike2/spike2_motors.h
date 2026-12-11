@@ -32,6 +32,9 @@ public:
 		long stepper_travel = 7500;  // PAD_STEPPER_TRAVEL: steps from home to the far end
 		bool stepper_home_swapped = false; // PAD_STEPPER_HOME=d
 		bool stepper_live = true;    // PAD_STEPPER_LIVE: the published position follows a move; false: the destination at its start
+		bool stepper_game_speed = true; // the stepper board as its firmware reads (VPMU): the axis' length and the home speed
+		                             // from the set-up, a move timed by its own speed and ramps, the status flags 01/02/04/40/80.
+		                             // false: PAD's shim's model (the settings above for every move, flags 02 and 04)
 		bool motors = true, steppers = true, coil_motors = true; // PAD_NB_MOTOR, PAD_STEPPER, PAD_COIL_MOTOR
 	};
 	tuning cfg;
@@ -56,6 +59,14 @@ public:
 	// data bytes. false: not one of these, or no mechanism set up on that board
 	bool status(const uint8_t *p, size_t n, uint8_t *r, size_t want, uint32_t now_ms);
 
+	// A toy a motor channel drives by timed runs (0x58) that the game ends itself (0x56) when it sees the
+	// switch it wants: places inputs along the channel's travel, the first at its A end, the last at B, evenly
+	// spaced; the toy's place is published as the channel's position, 0 at A to 1000 at B. The channel's set-up
+	// must name inputs[0] and inputs[places - 1] as its A and B, else the toy is left out (another build of
+	// the title). Dungeons & Dragons' topper chest: Topper Teeth, Closed, Gold; 400 ms end to end, shut at
+	// the start (VPMU's motor toys, VPMUnleashed/vpmu src/spike2/spike2_devices.cpp)
+	void add_toy(unsigned node, unsigned channel, const int8_t *inputs, unsigned places, uint32_t travel_ms, double half, double start, const char *name);
+
 private:
 	static constexpr unsigned NODES = 64, MOTORS = 4, STEPPERS = 6, COILS = 16;
 
@@ -79,7 +90,8 @@ private:
 		int8_t sw[2] = { -1, -1 };   // home and far-end inputs
 		int8_t in[2] = { -1, -1 };
 		uint8_t homed = 0;
-		uint8_t home_done = 0;       // 0x80 of the status: the last cmd 34 finished
+		int32_t length = 0;          // a linear axis: steps from home to the far end, from the set-up; 0: the setting
+		uint32_t home_sps = 0;       // the set-up's home speed, steps a second; 0: the setting
 		int8_t going = -1;
 		int32_t pos = 0, from = 0, to = 0;
 		uint32_t start = 0, due = 0;
@@ -109,7 +121,8 @@ private:
 	int32_t stepper_pos(const stepper &s) const;
 	void stepper_switches(unsigned nid, stepper &s);
 	void stepper_tick(unsigned nid);
-	void stepper_go(unsigned nid, unsigned k, int going, int32_t to);
+	void stepper_go(unsigned nid, unsigned k, int going, int32_t to, uint32_t ms);
+	int32_t stepper_travel(const stepper &s) const;
 	bool stepper_ends(stepper &s, unsigned dir) const;
 	void stepper_note(const uint8_t *p, int n);
 	bool stepper_status(unsigned nid, unsigned k, uint8_t *p);
@@ -125,6 +138,21 @@ private:
 	uint8_t m_motor_cfg[NODES] = {};
 	uint8_t m_motor_in[NODES][8] = {}; // the inputs the board's last GetInputState was answered with
 	uint8_t m_motor_in_ok[NODES] = {};
+	struct toy {
+		uint8_t on = 0, cfg = 0, places = 0;
+		int8_t in[4] = { -1, -1, -1, -1 };
+		uint32_t travel_ms = 400;
+		double half = 0.08, pos = 0.5;
+		int8_t dir = 0;              // -1 toward A, 1 toward B, 0 at rest
+		uint32_t last = 0, until = 0;
+		uint8_t made[4] = {};
+		uint16_t result = 0;         // how the last run ended: 0x40 its time ran out
+		int32_t said = -1;
+		const char *name = "";
+	};
+	toy m_toys[NODES][MOTORS];
+	void toy_tick(unsigned nid);
+	bool toy_note(const uint8_t *p, int n);
 	stepper m_steppers[NODES][STEPPERS];
 	uint8_t m_stepper_cfg[NODES] = {};
 	coil_motor m_coil_motors[NODES][COILS];
