@@ -1320,7 +1320,7 @@ struct SwitchFeed {
             closed = (unsigned char)edge;
             edge = -1;
          }
-         if (g_vpmuModel && sw.node) {
+         if (g_vpmuModel) {
             // model=vpmu: the host's changes go to VPMU's model, which keeps its own rest state (a trough full
             // of balls) until a switch is closed or changes here; what the game sees is the model's, the host's
             // switches and what its boards' mechanisms close, and that is the merged state a table reads
@@ -1378,6 +1378,59 @@ static void StoreLoad(spike2_devices* dev)
       got += (size_t)n;
    close(fd);
    Log("CPU board model: store loaded from %s (%zu bytes)", from.c_str(), got);
+}
+
+// model=vpmu: the machine's store is VPMU's model's EEPROM 0x50, kept in the same file as this model's (the
+// game's own bytes either way), and 0x51 beside it when the game ever wrote to it
+static std::vector<uint8_t> s_vpmuSaved[2];
+static void VpmuStoreLoad()
+{
+   const string paths[2] = { StorePath(), g_stage + "/data/nvram-" + g_title + "-51.bin" };
+   for (int k = 0; k < 2; k++) {
+      string from = paths[k];
+      FILE* f = fopen(from.c_str(), "rb");
+      if (!f && k == 0) {
+         from = g_stage + "/data/nvram.bin"; // the shim's seed for a title with no store of its own
+         f = fopen(from.c_str(), "rb");
+      }
+      if (!f) {
+         if (!k)
+            Log("VPMU's model: no saved store (%s): the board's EEPROM starts blank", paths[k].c_str());
+         g_vpmuModel->store(uint16_t(0x50 + k), s_vpmuSaved[k]);
+         continue;
+      }
+      std::vector<uint8_t> bytes(65536);
+      const size_t got = fread(bytes.data(), 1, bytes.size(), f);
+      fclose(f);
+      if (got != bytes.size()) {
+         Log("VPMU's model: %s holds %zu bytes, not 65536: not loaded", from.c_str(), got);
+         g_vpmuModel->store(uint16_t(0x50 + k), s_vpmuSaved[k]);
+         continue;
+      }
+      g_vpmuModel->set_store(uint16_t(0x50 + k), bytes);
+      s_vpmuSaved[k] = bytes;
+      Log("VPMU's model: EEPROM %02x loaded from %s", 0x50 + k, from.c_str());
+   }
+}
+
+static void VpmuStoreSave(bool last)
+{
+   const string paths[2] = { StorePath(), g_stage + "/data/nvram-" + g_title + "-51.bin" };
+   for (int k = 0; k < 2; k++) {
+      std::vector<uint8_t> now;
+      if (!g_vpmuModel->store(uint16_t(0x50 + k), now) || now == s_vpmuSaved[k])
+         continue;
+      FILE* const f = fopen(paths[k].c_str(), "wb");
+      if (!f || fwrite(now.data(), 1, now.size(), f) != now.size()) {
+         Log("VPMU's model: %s could not be written", paths[k].c_str());
+         if (f)
+            fclose(f);
+         continue;
+      }
+      fclose(f);
+      s_vpmuSaved[k] = now;
+      Log("VPMU's model: EEPROM %02x saved to %s%s", 0x50 + k, paths[k].c_str(), last ? " (the game's end)" : "");
+   }
 }
 
 static void StoreSave(spike2_devices* dev)
@@ -1446,6 +1499,9 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       errno = e;
       return got == number;
    };
+   uint64_t vpmuStoreDue = 0;
+   if (g_vpmuModel)
+      VpmuStoreLoad();
    if (g_devices) {
       StoreLoad(dev);
       dev->on_store_written = [&watch, dev] {
@@ -1462,6 +1518,10 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          }
          else
             wake = std::min(wake, held[i++].due);
+      }
+      if (vpmuStoreDue && now >= vpmuStoreDue) {
+         vpmuStoreDue = 0;
+         VpmuStoreSave(false);
       }
       for (size_t i = 0; i < waiting.size();) {
          if (waiting[i].due > now) {
@@ -1663,9 +1723,26 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          watch.calls++;
       }
       else if (n.data.nr == 6 && g_devices) { // close(fd): the kernel's to do; an I2C number is free again
-         if ((int)a0 >= I2C_FD && (int)a0 <= DEV_FD_LAST)
+         if ((int)a0 >= I2C_FD && (int)a0 <= DEV_FD_LAST) {
             i2cOpen[(int)a0 - I2C_FD] = false;
+            if (g_vpmuModel)
+               g_vpmuModel->i2c_closed((int)a0 - I2C_FD);
+         }
          r.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+      }
+      else if (n.data.nr == 54 && g_vpmuModel && (int)a0 >= SPI_FD && (int)a0 <= DEV_FD_LAST) {
+         // model=vpmu: the CPU board's SPI and I2C are VPMU's model's too
+         const int slot = (int)a0 == SPI_FD ? -1 : (int)a0 - I2C_FD;
+         uint64_t hold = 0;
+         const long got = g_vpmuModel->cpu_ioctl(slot, tid, a1, a2, MonoNs(), hold);
+         (slot < 0 ? watch.spiCalls : watch.i2cCalls)++;
+         if (got < 0)
+            r.error = (int32_t)got;
+         else
+            r.val = got;
+         holdNs = hold;
+         if (slot >= 0 && got >= 0 && vpmuStoreDue == 0)
+            vpmuStoreDue = MonoNs() + 1000000000ull; // a store write is saved within a second
       }
       else if (n.data.nr == 54 && g_devices && (int)a0 == SPI_FD) { // ioctl(SPI_FD, SPI_IOC_MESSAGE(n), transfers)
          watch.spiCalls++;
@@ -1750,6 +1827,8 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    }
    for (const Held& h : held) // nobody is left waiting in a call
       send(h.resp.data());
+   if (g_vpmuModel)
+      VpmuStoreSave(true);
    dev->on_store_written = nullptr; // these name this thread's own objects
    dev->mechanisms().on_switch = nullptr;
    dev->mechanisms().switch_id = nullptr;

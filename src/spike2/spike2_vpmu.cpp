@@ -156,7 +156,7 @@ struct spike2_vpmu::impl
 {
 	spike2_memory mem;
 	spike2_devices dev { mem };
-	spike2_devices::handle bus;
+	spike2_devices::handle bus, spi, i2c[16];
 	std::function<void(const std::string &)> log;
 	unsigned long long writes = 0, reads = 0, bytes_in = 0, bytes_out = 0, waits = 0, faults = 0;
 };
@@ -171,6 +171,9 @@ bool spike2_vpmu::start(const std::string &game, const std::string &folder, uint
 	m->log = std::move(log);
 	cfg.log = [this](const std::string &s) { if (m->log) m->log(s); };
 	cfg.fitted_boards = fitted;
+	// a blank store gets an identity record, model 999 (the game's own build), as PAD's shim and this
+	// fork's own model write it
+	cfg.cabinet_model = "999";
 	cfg.game_files = [folder]() {
 		std::vector<std::string> names;
 		if (DIR *d = opendir(folder.c_str())) {
@@ -193,6 +196,12 @@ bool spike2_vpmu::start(const std::string &game, const std::string &folder, uint
 	m->bus.path = "/dev/ttymxc1";
 	m->bus.vmin = 0;
 	m->bus.vtime = 0;
+	m->spi.type = spike2_devices::kind::cpu_spi;
+	m->spi.path = "/dev/spidev1.0";
+	for (auto &h : m->i2c) {
+		h.type = spike2_devices::kind::i2c;
+		h.path = "/dev/i2c-1";
+	}
 	return true;
 }
 
@@ -238,6 +247,56 @@ void spike2_vpmu::set_read_timing(uint8_t vmin, uint8_t vtime)
 void spike2_vpmu::set_switch(uint8_t node, uint8_t input, bool closed, uint64_t now_ns)
 {
 	m->dev.set_switch(node, input, closed, now_ns);
+}
+
+long spike2_vpmu::cpu_ioctl(int slot, int tid, uint32_t req, uint32_t arg, uint64_t now_ns, uint64_t &hold_ns)
+{
+	if (slot >= 16) return -EBADF;
+	spike2_devices::handle &h = slot < 0 ? m->spi : m->i2c[slot];
+	uint64_t wait = 0;
+	std::string note;
+	m->mem.task = tid;
+	const int32_t r = m->dev.ioctl(h, req, arg, now_ns, wait, note);
+	const bool wrote = m->mem.commit();
+	m->mem.task = 0;
+	if (!note.empty() && m->log) m->log(note);
+	hold_ns = wait > now_ns ? wait - now_ns : 0;
+	if (r >= 0 && !wrote) return -EFAULT;
+	return r;
+}
+
+void spike2_vpmu::i2c_closed(int slot)
+{
+	if (slot >= 0 && slot < 16) m->i2c[slot].i2c_slave = 0;
+}
+
+// VPMU's NVRAM image: [slave, u16][size, u32][bytes] per EEPROM
+bool spike2_vpmu::store(uint16_t slave, std::vector<uint8_t> &bytes) const
+{
+	const std::vector<uint8_t> all = m->dev.nvram();
+	for (size_t p = 0; all.size() - p >= 6;) {
+		const uint16_t s = uint16_t(all[p] | (all[p + 1] << 8));
+		const size_t n = size_t(all[p + 2]) | (size_t(all[p + 3]) << 8) | (size_t(all[p + 4]) << 16) | (size_t(all[p + 5]) << 24);
+		p += 6;
+		if (all.size() - p < n) return false;
+		if (s == slave) {
+			bytes.assign(all.begin() + long(p), all.begin() + long(p + n));
+			return true;
+		}
+		p += n;
+	}
+	return false;
+}
+
+void spike2_vpmu::set_store(uint16_t slave, const std::vector<uint8_t> &bytes)
+{
+	std::vector<uint8_t> one;
+	const uint32_t n = uint32_t(bytes.size());
+	one.push_back(uint8_t(slave));
+	one.push_back(uint8_t(slave >> 8));
+	for (int i = 0; i < 4; i++) one.push_back(uint8_t(n >> (8 * i)));
+	one.insert(one.end(), bytes.begin(), bytes.end());
+	m->dev.set_nvram(one.data(), one.size());
 }
 
 bool spike2_vpmu::switch_closed(uint8_t node, uint8_t input) const
