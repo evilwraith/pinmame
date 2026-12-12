@@ -862,6 +862,29 @@ static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
    return true;
 }
 
+// model=vpmu: the map's mech lines ("mech <n> stepper <node> <k>"), read here so VPMU's mech n is published
+// where the library reads it. VPMU numbers a title's mechs itself; the setup's maps number them the same way
+struct VpmuMech { unsigned n, node, k; };
+static std::vector<VpmuMech> ReadVpmuMechs()
+{
+   std::vector<VpmuMech> out;
+   if (g_set.empty())
+      return out;
+   std::ifstream f(g_base + "/" + g_set + ".padmap");
+   string line;
+   while (std::getline(f, line)) {
+      unsigned n = 0, node = 0, k = 0;
+      char kind[16] = {};
+      if (sscanf(line.c_str(), "mech %u %15s %u %u", &n, kind, &node, &k) == 4 && !strcmp(kind, "stepper") && node < 16 && k < 4)
+         out.push_back({ n, node, k });
+   }
+   string said;
+   for (const VpmuMech& v : out)
+      said += " " + std::to_string(v.n) + "->" + std::to_string(v.node) + "/" + std::to_string(v.k);
+   Log("model=vpmu: the map's mechs%s", said.empty() ? ": none" : said.c_str());
+   return out;
+}
+
 // What the game does on the bus, for the helper's log
 struct BusWatch {
    std::map<unsigned, unsigned long long> coils; // (node << 8 | coil)
@@ -1289,12 +1312,23 @@ struct SwitchFeed {
          unsigned char closed = started ? applied[id] : h;
          if (started && h != host[id])
             closed = h;
+         const unsigned char was = host[id];
          host[id] = h;
          signed char& edge = moved[sw.node & 63][sw.input & 63];
-         const bool byMechanism = edge >= 0;
+         bool byMechanism = edge >= 0;
          if (byMechanism) {
             closed = (unsigned char)edge;
             edge = -1;
+         }
+         if (g_vpmuModel && sw.node) {
+            // model=vpmu: the host's changes go to VPMU's model, which keeps its own rest state (a trough full
+            // of balls) until a switch is closed or changes here; what the game sees is the model's, the host's
+            // switches and what its boards' mechanisms close, and that is the merged state a table reads
+            if (started ? h != was : h != 0)
+               g_vpmuModel->set_switch(sw.node, sw.input, h != 0, MonoNs());
+            const unsigned char seen = g_vpmuModel->switch_closed(sw.node, sw.input) ? 1 : 0;
+            byMechanism = started && seen != h;
+            closed = seen;
          }
          if (!first && closed == applied[id])
             continue;
@@ -1307,9 +1341,6 @@ struct SwitchFeed {
          }
          if (sw.node || g_devices) // board 0 is the CPU board's own inputs, the SPI word: the shim's unless model=dev
             dev->set_input(sw.node, sw.input, closed ? !sw.restHigh : sw.restHigh);
-         // VPMU's model keeps its own rest state (a trough full of balls) until a switch is closed or changes here
-         if (g_vpmuModel && sw.node && (closed || !first))
-            g_vpmuModel->set_switch(sw.node, sw.input, closed != 0, MonoNs());
       }
       first = false;
       started = true;
@@ -1369,6 +1400,8 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    SwitchFeed feed;
    feed.Map(g_stage + "/dump/padsw");
    double nextSearch = 0, nextInputs = 0, nextConfig = 0;
+   const std::vector<VpmuMech> vpmuMechs = g_vpmu ? ReadVpmuMechs() : std::vector<VpmuMech>();
+   uint64_t nextMechNs = 0;
    pid_t game = 0;
    BusWatch watch;
    watch.Install(dev);
@@ -1506,6 +1539,16 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          }
       }
       feed.Apply(dev);
+      if (g_vpmuModel && !vpmuMechs.empty() && MonoNs() >= nextMechNs) {
+         // the map's "mech <n> stepper <node> <k>": VPMU's mech n, where the library reads that place
+         nextMechNs = MonoNs() + 20000000ull;
+         for (const VpmuMech& v : vpmuMechs) {
+            int16_t pos = 0;
+            bool moving = false;
+            if (g_vpmuModel->mech(v.n, pos, moving, MonoNs()))
+               dev->published().stepper(v.node, v.k, pos);
+         }
+      }
       if (!feed.table.empty() && Now() >= nextInputs) { // the boards' input bytes, to set beside the shim's answers
          nextInputs = Now() + 30;
          string all;
