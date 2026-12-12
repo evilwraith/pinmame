@@ -33,6 +33,11 @@ public:
 
 	// A switch on a board's input, closed or open, as a host or a table has it
 	void set_switch(uint8_t node, uint8_t input, bool closed, uint64_t now_ns);
+	// A board input as the game sees it now: the host's switches and what the boards' mechanisms close
+	bool switch_closed(uint8_t node, uint8_t input) const;
+	// VPMU's mech i (its numbering: a node's motor channels and steppers in node order, then the toys a coil
+	// or LED lines drive): a toy's place 0-1000, a stepper's steps; false when there is no mech i
+	bool mech(unsigned i, int16_t &position, bool &moving, uint64_t now_ns) const;
 
 	// One line for the helper's log: boards, frames, mechanisms as the model has them now
 	std::string report(uint64_t now_ns);

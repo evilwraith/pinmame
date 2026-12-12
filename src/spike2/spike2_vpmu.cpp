@@ -240,6 +240,16 @@ void spike2_vpmu::set_switch(uint8_t node, uint8_t input, bool closed, uint64_t 
 	m->dev.set_switch(node, input, closed, now_ns);
 }
 
+bool spike2_vpmu::switch_closed(uint8_t node, uint8_t input) const
+{
+	return m->dev.switch_closed(node, input);
+}
+
+bool spike2_vpmu::mech(unsigned i, int16_t &position, bool &moving, uint64_t now_ns) const
+{
+	return m->dev.motor_at(i, position, moving, now_ns);
+}
+
 std::string spike2_vpmu::report(uint64_t now_ns)
 {
 	char text[400];
