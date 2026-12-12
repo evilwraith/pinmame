@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 class spike2_vpmu
 {
@@ -38,6 +39,22 @@ public:
 	// VPMU's mech i (its numbering: a node's motor channels and steppers in node order, then the toys a coil
 	// or LED lines drive): a toy's place 0-1000, a stepper's steps; false when there is no mech i
 	bool mech(unsigned i, int16_t &position, bool &moving, uint64_t now_ns) const;
+
+	// The CPU board's own devices (model=vpmu with the CPU board: plan 21). An ioctl of the game's on the SPI
+	// descriptor (slot -1) or on the I2C descriptor of a slot (0 and up), its argument still in the game: the
+	// call's result; hold_ns: how long the transfer takes on the machine (the answer is held that long)
+	long cpu_ioctl(int slot, int tid, uint32_t req, uint32_t arg, uint64_t now_ns, uint64_t &hold_ns);
+	// An I2C descriptor closed: its slave is forgotten
+	void i2c_closed(int slot);
+	// The machine's store, an EEPROM's 64 KB (0x50, 0x51): false when there is no such EEPROM
+	bool store(uint16_t slave, std::vector<uint8_t> &bytes) const;
+	void set_store(uint16_t slave, const std::vector<uint8_t> &bytes);
+
+	// An LED channel's level and a coil's drive, 0-255, as VPMU's model has them now
+	uint8_t led_level(uint8_t node, uint16_t channel, uint64_t now_ns) const;
+	uint8_t coil_level(uint8_t node, uint8_t coil, uint64_t now_ns) const;
+	// the game's name of an LED channel ("" for one its device table does not list)
+	std::string led_name(uint8_t node, uint16_t channel) const;
 
 	// One line for the helper's log: boards, frames, mechanisms as the model has them now
 	std::string report(uint64_t now_ns);
