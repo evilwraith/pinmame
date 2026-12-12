@@ -5,9 +5,14 @@
        spike2-run <title> <dir> <stage dir> [nopcm] [set=<name>] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
    With no model=, shim=, sound= or video= argument and no HELPER_ line in the title's conf, the run is
-   model=dev shim=none sound=card video=card (Phase 4 of the plan: the fork's own path is the default), if
-   the two plug-ins that path needs are found (Res() below); HELPER_MODEL=shim in the conf keeps PAD's shim
-   for everything. The pieces that are ours and not the title's (the two plug-ins and host/) are looked for
+   model=vpmu shim=none sound=card video=card (plan 21: VPMU's device model answers the boards, the user's
+   choice of 2026-12-12; Phase 4 made the fork's own path the default), if the two plug-ins that path needs
+   are found (Res() below); HELPER_MODEL=dev in the conf keeps this fork's own model (PAD-derived), and
+   HELPER_MODEL=shim keeps PAD's shim for everything.
+
+   model=vpmu: model=dev, with the node bus and the CPU board's devices answered by VPMU's device model
+   (src/spike2/vpmu, as VPMUnleashed wrote it) through spike2_vpmu; this model still reads the frames for
+   the lights and coils it publishes in PAD's block. If VPMU's model does not start, this model answers. The pieces that are ours and not the title's (the two plug-ins and host/) are looked for
    beside the title first, then in "spike2/" beside this program, which is where a cart carries them.
 
    model=dev (in development): model=bus, and the CPU board's own devices as well: /dev/spidev1.0 (the
@@ -865,7 +870,7 @@ static bool BusBoards(spike2_devices& dev, const std::map<string, string>& conf)
 // model=vpmu: the map's mech lines ("mech <n> stepper <node> <k>"), read here so VPMU's mech n is published
 // where the library reads it. VPMU numbers a title's mechs itself; the setup's maps number them the same way
 struct VpmuMech { unsigned n, node, k; };
-static std::vector<VpmuMech> ReadVpmuMechs()
+static std::vector<VpmuMech> ReadVpmuMechs(std::vector<unsigned>& boardOwned)
 {
    std::vector<VpmuMech> out;
    if (g_set.empty())
@@ -873,15 +878,26 @@ static std::vector<VpmuMech> ReadVpmuMechs()
    std::ifstream f(g_base + "/" + g_set + ".padmap");
    string line;
    while (std::getline(f, line)) {
-      unsigned n = 0, node = 0, k = 0;
+      unsigned n = 0, node = 0, k = 0, open = 0, closed = 0;
       char kind[16] = {};
       if (sscanf(line.c_str(), "mech %u %15s %u %u", &n, kind, &node, &k) == 4 && !strcmp(kind, "stepper") && node < 16 && k < 4)
          out.push_back({ n, node, k });
+      // fake <coil node> <coil index> <open switch id> <closed switch id> <travel ms>: PAD's stand-in for a
+      // motor its shim does not run (the bridge closes the end stops by the coil). VPMU's boards run that
+      // motor and close its end stops themselves, so what the bridge writes for them is not passed on.
+      if (sscanf(line.c_str(), "fake %u %u %u %u", &node, &k, &open, &closed) == 4) {
+         for (const unsigned id : { open, closed })
+            if (id > 0 && id < 256)
+               boardOwned.push_back(id);
+      }
    }
-   string said;
+   string said, owned;
    for (const VpmuMech& v : out)
       said += " " + std::to_string(v.n) + "->" + std::to_string(v.node) + "/" + std::to_string(v.k);
-   Log("model=vpmu: the map's mechs%s", said.empty() ? ": none" : said.c_str());
+   for (const unsigned id : boardOwned)
+      owned += " " + std::to_string(id);
+   Log("model=vpmu: the map's mechs%s; its fake end stops%s", said.empty() ? ": none" : said.c_str(),
+      owned.empty() ? ": none" : (owned + " are the boards' (the host's writes to them are not passed on)").c_str());
    return out;
 }
 
@@ -1301,6 +1317,7 @@ struct SwitchFeed {
    unsigned char applied[256] = {}; // what the boards were given
    signed char moved[64][64];       // a mechanism's edge not applied yet: 1 closed, 0 open, -1 none
    bool first = true, started = false, hostSpoke = false;
+   bool boardOwned[256] = {};       // model=vpmu: the map's fake end stops, which VPMU's boards close themselves
    int said = 0;
 
    SwitchFeed() { memset(moved, -1, sizeof(moved)); }
@@ -1353,7 +1370,7 @@ struct SwitchFeed {
             // model=vpmu: the host's changes go to VPMU's model, which keeps its own rest state (a trough full
             // of balls) until a switch is closed or changes here; what the game sees is the model's, the host's
             // switches and what its boards' mechanisms close, and that is the merged state a table reads
-            if (started ? h != was : h != 0)
+            if ((started ? h != was : h != 0) && !boardOwned[id])
                g_vpmuModel->set_switch(sw.node, sw.input, h != 0, MonoNs());
             const unsigned char seen = g_vpmuModel->switch_closed(sw.node, sw.input) ? 1 : 0;
             byMechanism = started && seen != h;
@@ -1482,7 +1499,10 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    SwitchFeed feed;
    feed.Map(g_stage + "/dump/padsw");
    double nextSearch = 0, nextInputs = 0, nextConfig = 0;
-   const std::vector<VpmuMech> vpmuMechs = g_vpmu ? ReadVpmuMechs() : std::vector<VpmuMech>();
+   std::vector<unsigned> boardOwned;
+   const std::vector<VpmuMech> vpmuMechs = g_vpmuModel ? ReadVpmuMechs(boardOwned) : std::vector<VpmuMech>();
+   for (const unsigned id : boardOwned)
+      feed.boardOwned[id] = true;
    uint64_t nextMechNs = 0;
    pid_t game = 0;
    BusWatch watch;
@@ -2102,9 +2122,9 @@ int main(int argc, char** argv)
    if (!said) {
       const bool snd = !Res(kSoundPlugin).empty(), vdo = !Res(kVideoPlugin).empty();
       if (snd && vdo) {
-         g_devices = modelBus = cardSound = cardVideo = true;
+         g_vpmu = g_devices = modelBus = cardSound = cardVideo = true;
          shimFile = "none";
-         Log("no model, shim, sound or video named: the default, model=dev shim=none sound=card video=card");
+         Log("no model, shim, sound or video named: the default, model=vpmu shim=none sound=card video=card");
       }
       else
          Log("no model, shim, sound or video named, and no %s beside the title or in %s: PAD's shim answers the machine",
