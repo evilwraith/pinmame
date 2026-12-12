@@ -299,6 +299,23 @@ void spike2_vpmu::set_store(uint16_t slave, const std::vector<uint8_t> &bytes)
 	m->dev.set_nvram(one.data(), one.size());
 }
 
+uint8_t spike2_vpmu::led_level(uint8_t node, uint16_t channel, uint64_t now_ns) const
+{
+	return m->dev.led_level(node, channel, now_ns);
+}
+
+uint8_t spike2_vpmu::coil_level(uint8_t node, uint8_t coil, uint64_t now_ns) const
+{
+	return m->dev.coil_level(node, coil, now_ns);
+}
+
+std::string spike2_vpmu::led_name(uint8_t node, uint16_t channel) const
+{
+	for (const auto &l : m->dev.leds())
+		if (l.node == node && l.position == channel) return l.name;
+	return std::string();
+}
+
 bool spike2_vpmu::switch_closed(uint8_t node, uint8_t input) const
 {
 	return m->dev.switch_closed(node, input);

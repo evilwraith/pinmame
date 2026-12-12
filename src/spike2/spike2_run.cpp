@@ -928,8 +928,37 @@ struct BusWatch {
       if (Now() - last < 30)
          return;
       last = Now();
-      if (g_vpmuModel)
+      if (g_vpmuModel) {
          Log("VPMU's model: %s", g_vpmuModel->report(MonoNs()).c_str());
+         // The lights a table reads (this model's decoder) beside VPMU's own levels, every LED the game has
+         // addressed: how far the two agree, before the block is filled from VPMU's (plan 21, step 3)
+         const spike2_padled& b = dev->published().block();
+         if (b.magic == spike2_padled::MAGIC) {
+            const uint64_t t = MonoNs();
+            unsigned same = 0, near = 0, far = 0, onlyOurs = 0, onlyTheirs = 0;
+            string examples;
+            for (unsigned node = 0; node < spike2_padled::NODES; node++)
+               for (unsigned i = 0; i < spike2_padled::IDX; i++) {
+                  if (!b.seen[node][i])
+                     continue;
+                  const int ours = b.val[node][i], theirs = g_vpmuModel->led_level((uint8_t)node, (uint16_t)i, t);
+                  const int d = ours > theirs ? ours - theirs : theirs - ours;
+                  if (!d) same++;
+                  else if (d <= 16) near++;
+                  else {
+                     far++;
+                     if (!theirs) onlyOurs++;
+                     if (!ours) onlyTheirs++;
+                     if (examples.size() < 3000) {
+                        const string name = g_vpmuModel->led_name((uint8_t)node, (uint16_t)i);
+                        examples += " " + std::to_string(node) + "/" + std::to_string(i) + ":" + std::to_string(ours) + "|" + std::to_string(theirs) + (name.empty() ? string("(unnamed)") : "(" + name + ")");
+                     }
+                  }
+               }
+            Log("lights, this decoder | VPMU's model, LEDs the game addressed: %u equal, %u within 16, %u apart (%u lit only here, %u only there);%s",
+               same, near, far, onlyOurs, onlyTheirs, examples.c_str());
+         }
+      }
       const spike2_devices::counters& c = dev->stats();
       string fired;
       for (const auto& [k, v] : coils)
