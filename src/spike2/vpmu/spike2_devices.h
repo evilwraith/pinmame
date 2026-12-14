@@ -165,7 +165,7 @@ public:
 	// Batman 66's Villain Vision, an lcdnode (see tv_command): the still the board shows now (its
 	// number, as the game asks for it) and its brightness, 0-255; false while the game has asked
 	// for none or there is no such board
-	bool tv_at(uint64_t now_ns, uint32_t &still, uint8_t &level) const;
+	bool tv_at(uint64_t now_ns, uint32_t &still, uint8_t &level, uint32_t *last = nullptr) const; // last: its run's end
 
 	// Bring-up statistics
 	uint64_t node_bytes_written() const { return m_node_written; }
@@ -231,7 +231,7 @@ private:
 		uint8_t node = 0;
 		spike2_tv_playback play;
 		uint8_t level_from = 0, level_to = 0; // brightness, fading from..to since fade_ns
-		uint64_t fade_ns = 0;
+		uint64_t fade_ns = 0, fade_for_ns = 0;
 	};
 	tv_board m_tv;
 	bool tv_command(const uint8_t *data, uint32_t n, uint64_t now_ns, std::string &note, uint8_t *reply, uint32_t reply_len);

@@ -1742,18 +1742,21 @@ void spike2_devices::inputs_update(uint8_t node, uint64_t now_ns)
 //   98 [flags][first, u32][last, u32][code, u16] show first..last, a still each code/1280 s (820-830
 //                                               and the "IN COLOR" card 919-928 at a game's start: 106,
 //                                               83 ms; the Bat Phone 0x1e4-0x1f0: 80, 62.5 ms)
-//   80 [level][3 bytes]                         brightness: 255 to show, 0 to blank (the fades between
-//                                               stills, ~5.2 s apart in attract)
+//   80 [level][time][2 bytes]                   brightness: 255 to show, 0 to blank (the fades between
+//                                               stills, ~5.2 s apart in attract), reached in time x 16 ms,
+//                                               0 at once; Batman sends 0f, 240 ms. From the board's own
+//                                               program (lcdnode 1.33.0, read 2026-12-13): each 1280 Hz
+//                                               tick adds (to - from) * (51200 / time) >> 20
 //   90 [sub]                                    the status poll, ~55 a second: 12 bytes, the first four
 //                                               the still shown (the game waits on it for a run to end)
 // A still comes twice, 250 ms apart (the same run again does not start over). The stills are the
 // board's own; it never draws them for the game
-static const uint64_t TV_FADE_NS = 250000000ull;
+static const uint64_t TV_FADE_UNIT_NS = 16000000ull;
 
 uint8_t spike2_devices::tv_level(uint64_t now_ns) const
 {
-	if (now_ns >= m_tv.fade_ns + TV_FADE_NS) return m_tv.level_to;
-	const double f = now_ns <= m_tv.fade_ns ? 0.0 : double(now_ns - m_tv.fade_ns) / double(TV_FADE_NS);
+	if (now_ns >= m_tv.fade_ns + m_tv.fade_for_ns) return m_tv.level_to;
+	const double f = now_ns <= m_tv.fade_ns ? 0.0 : double(now_ns - m_tv.fade_ns) / double(m_tv.fade_for_ns);
 	return uint8_t(m_tv.level_from + (int(m_tv.level_to) - int(m_tv.level_from)) * f + 0.5);
 }
 
@@ -1779,6 +1782,7 @@ bool spike2_devices::tv_command(const uint8_t *data, uint32_t n, uint64_t now_ns
 				m_tv.level_from = tv_level(now_ns);
 				m_tv.level_to = data[1];
 				m_tv.fade_ns = now_ns;
+				m_tv.fade_for_ns = n >= 3 ? data[2] * TV_FADE_UNIT_NS : 0;
 			}
 			return true;
 		}
@@ -1797,11 +1801,12 @@ bool spike2_devices::tv_command(const uint8_t *data, uint32_t n, uint64_t now_ns
 	return true;
 }
 
-bool spike2_devices::tv_at(uint64_t now_ns, uint32_t &still, uint8_t &level) const
+bool spike2_devices::tv_at(uint64_t now_ns, uint32_t &still, uint8_t &level, uint32_t *last) const
 {
 	if (!m_tv.node || !m_tv.play.shown) return false;
 	still = m_tv.play.still(now_ns);
 	level = tv_level(now_ns);
+	if (last) *last = m_tv.play.held ? still : m_tv.play.last;
 	return true;
 }
 
