@@ -41,7 +41,10 @@
        host/                    PAD's GL host for the cabinet (padglhost, lib/libX11.so.6) and PAD's video host as
                                 it is (padvidhost.py, padpath.py); only for a title that carries its own: the
                                 cart's is in spike2/host beside this program
-       data/<title>.tar         the machine's /data (adjustments, high scores), restored and saved around a run
+       data/<title>.tar         the machine's /data (adjustments, high scores), restored before a run, saved
+                                while it runs (after a change, at most once a minute: save=<seconds> or
+                                HELPER_SAVE=<seconds> in the conf, 0 for the end only) and at its end; the
+                                archive before the last stays beside it as .prev
        log/                     this helper's log and the last run's game log
 
    The stage (a tmpfs directory) holds what must be executable: the OS tree and a copy of the game's ELF.
@@ -75,6 +78,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -275,6 +279,9 @@ static void Sleep(double seconds) { std::this_thread::sleep_for(std::chrono::dur
 static string Res(const string& name);
 static double g_tableWait = 0; // "tablewait=<s>": the first search for the switch table that much later (a test: the game's heap has grown by then)
 
+static string DataState();   // below, with the saving of /data
+static string g_savedState; // DataState() of the archive on the drive; empty: not known to be whole
+
 static void Prepare()
 {
    const string tar = OsTarPath();
@@ -329,17 +336,70 @@ static void Prepare()
    const string data = g_stage + "/data", saved = SavedPath();
    RemoveAll(data);
    MakeDirs(data);
-   if (Exists(saved)) {
-      Run({ "tar", "-xf", saved, "-C", data });
-      Log("restored /data from %s", saved.c_str());
+   // A run that ended without its last save (power off, a kill) can leave the newest archive cut short or
+   // only its temporary file: the newest archive that reads in full is taken, else the one before it
+   remove((saved + ".tmp").c_str());
+   string from;
+   for (const string& one : { saved, saved + ".prev" }) {
+      if (!Exists(one))
+         continue;
+      if (Run({ "tar", "-tf", one }) == 0) {
+         from = one;
+         break;
+      }
+      Log("saved /data: %s does not read as an archive, left as it is", one.c_str());
+   }
+   if (!from.empty()) {
+      Run({ "tar", "-xf", from, "-C", data });
+      if (from == saved)
+         g_savedState = DataState();
+      Log("restored /data from %s%s", from.c_str(), from == saved ? "" : " (the archive before the last: the last one is damaged or missing)");
    }
    else
       Log("no saved /data: the game will open in Guided Setup");
 }
 
-static void SaveData()
+// What the stage's /data holds now: every file's name, size and time of its last write
+static string DataState()
 {
+   std::vector<string> lines;
+   std::error_code ec;
+   for (fs::recursive_directory_iterator it(g_stage + "/data", fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+      struct stat st = {};
+      if (lstat(it->path().c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+         continue;
+      char tail[64];
+      snprintf(tail, sizeof(tail), " %lld %lld.%09ld\n", (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+      lines.push_back(it->path().string() + tail);
+   }
+   std::sort(lines.begin(), lines.end());
+   string all;
+   for (const string& line : lines)
+      all += line;
+   return all;
+}
+
+// The machine's /data goes to the drive as one archive, and never as a half-written one: written beside the
+// last one, flushed, read back, and only then put in its place; the archive it replaces stays as .prev.
+// Called from the watcher below while the game runs and once more at the run's end. Nothing is written when
+// /data is as the archive on the drive has it, so .prev stays the state before the last change.
+static std::mutex g_saveMutex;
+
+static string SavedState()
+{
+   const std::lock_guard<std::mutex> lock(g_saveMutex);
+   return g_savedState;
+}
+
+static bool SaveData(const char* when = "")
+{
+   const std::lock_guard<std::mutex> lock(g_saveMutex);
    const string data = g_stage + "/data", saved = SavedPath();
+   const string state = DataState();
+   if (!state.empty() && state == g_savedState && Exists(saved)) {
+      Log("saved /data: nothing written since the last save%s", when);
+      return true;
+   }
    // the game writes as root of its user namespace, some files without owner read (FRRAM/00000000 on the 4kp,
    // 2026-11-26: "Permission denied" here). Outside they are ours, so the mode is ours to set.
    std::error_code ec;
@@ -353,13 +413,77 @@ static void SaveData()
    std::sort(names.begin(), names.end());
    std::vector<string> args = { "tar", "-cf", saved + ".tmp", "-C", data };
    args.insert(args.end(), names.begin(), names.end());
-   if (names.empty() || Run(args) != 0 || rename((saved + ".tmp").c_str(), saved.c_str()) != 0) {
-      Log("could not save /data (%s)", names.empty() ? "it is empty" : strerror(errno));
-      return;
+   const string tmp = saved + ".tmp";
+   // tar's status 1 is "a file changed or went while it was read" (the game writing a record's next generation):
+   // the archive is whole then, and it is read back below before it replaces anything
+   const int packed = names.empty() ? -1 : Run(args);
+   if (packed != 0 && packed != 1) {
+      Log("could not save /data (%s)", names.empty() ? "it is empty" : "tar failed");
+      remove(tmp.c_str());
+      return false;
    }
+   if (const int fd = open(tmp.c_str(), O_RDONLY); fd >= 0) { // on the drive before it takes the last one's place
+      fsync(fd);
+      close(fd);
+   }
+   if (Run({ "tar", "-tf", tmp }) != 0) {
+      Log("could not save /data: the new archive does not read back, the last one stays");
+      remove(tmp.c_str());
+      return false;
+   }
+   // only an archive known to be whole (restored from, or written here) becomes .prev: a damaged one that the
+   // start passed over must not take the place of the archive the data was restored from
+   if (Exists(saved) && !g_savedState.empty() && rename(saved.c_str(), (saved + ".prev").c_str()) != 0)
+      Log("saved /data: the last archive could not be kept as .prev (%s)", strerror(errno));
+   if (rename(tmp.c_str(), saved.c_str()) != 0) {
+      Log("could not save /data (%s): the last archive is %s.prev", strerror(errno), saved.c_str());
+      return false;
+   }
+   g_savedState = state;
    struct stat st = {};
    stat(saved.c_str(), &st);
-   Log("saved /data (%lld bytes)", (long long)st.st_size);
+   Log("saved /data (%lld bytes)%s", (long long)st.st_size, when);
+   return true;
+}
+
+// The game's data used to reach the drive only at the run's end, so a cabinet switched off with the table up,
+// or a killed run, lost the session's adjustments, high scores and a first launch's Guided Setup. The watcher
+// looks at /data every 5 s and saves what has changed since the last archive: once nothing was written between
+// two looks (the game writes its records in bursts), or after two periods when the writing never pauses, and
+// not more often than `every` seconds. The game keeps each record as numbered generations with a checksum, so
+// an archive taken while it writes still holds the generation before.
+static std::atomic<bool> g_saveStop{false};
+
+static void SaveWatch(double every)
+{
+   string seen = DataState();
+   double lastSave = Now(), changedAt = 0;
+   int saves = 0;
+   while (!g_saveStop) {
+      for (int i = 0; i < 50 && !g_saveStop; i++)
+         Sleep(0.1);
+      if (g_saveStop)
+         break;
+      const string now = DataState();
+      if (now == SavedState()) { // as the archive on the drive has it
+         seen = now;
+         changedAt = 0;
+         continue;
+      }
+      if (!changedAt)
+         changedAt = Now();
+      const bool quiet = now == seen;
+      seen = now;
+      if (Now() - lastSave < every || (!quiet && Now() - changedAt < 2 * every))
+         continue;
+      char when[64];
+      snprintf(when, sizeof(when), ", %.0f s into the run%s", Now(), quiet ? "" : " (still being written)");
+      if (SaveData(when))
+         saves++;
+      lastSave = Now(); // a failed save is tried again a period later, not every 5 s
+      changedAt = 0;
+   }
+   Log("saved /data %d time%s while the game ran", saves, saves == 1 ? "" : "s");
 }
 
 static std::map<string, string> ConfEnv()
@@ -2038,7 +2162,7 @@ int main(int argc, char** argv)
    string pcmOut;          // pcmout=<file>: what this helper drains from the PCM pipe is kept (a test aid; not with nopcm)
    bool cardSound = false; // sound=card: the game's own libasound and this helper as its clock (Phase 3)
    bool cardVideo = false; // video=card: the game's own GStreamer with our vpudec element (Phase 3)
-   double seconds = 0;
+   double seconds = 0, saveEvery = -1; // saveEvery: save=<s> or the conf's HELPER_SAVE, else a minute
    for (int i = 4; i < argc; i++) {
       nopcm |= !strcmp(argv[i], "nopcm");
       said |= !strncmp(argv[i], "model=", 6) || !strncmp(argv[i], "shim=", 5) || !strncmp(argv[i], "sound=", 6) || !strncmp(argv[i], "video=", 6);
@@ -2057,6 +2181,8 @@ int main(int argc, char** argv)
          pcmOut = argv[i] + 7;
       if (!strncmp(argv[i], "tablewait=", 10))
          g_tableWait = atof(argv[i] + 10);
+      if (!strncmp(argv[i], "save=", 5))
+         saveEvery = atof(argv[i] + 5);
       if (!strncmp(argv[i], "seconds=", 8))
          seconds = atof(argv[i] + 8);
       if (!strncmp(argv[i], "set=", 4))
@@ -2117,6 +2243,13 @@ int main(int argc, char** argv)
       cardVideo |= it->second == "card";
       extra.erase(it);
    }
+   if (const auto it = extra.find("PAD_HELPER_SAVE"); it != extra.end()) {
+      if (saveEvery < 0)
+         saveEvery = atof(it->second.c_str());
+      extra.erase(it);
+   }
+   if (saveEvery < 0)
+      saveEvery = 60;
    // Nothing said: the fork's own path, when its two plug-ins are there (a cart without them, or a helper
    // run from a build folder, keeps PAD's shim and says so)
    if (!said) {
@@ -2334,6 +2467,9 @@ int main(int argc, char** argv)
    }
    else
       Log("game started, pid %d", (int)pid);
+   std::thread saveThread;
+   if (pid && saveEvery > 0)
+      saveThread = std::thread(SaveWatch, std::max(saveEvery, 10.0));
    long long pcm = 0;
    FILE* const pcmFile = (afd >= 0 && !pcmOut.empty()) ? fopen(pcmOut.c_str(), "wb") : nullptr;
    double last = Now();
@@ -2391,7 +2527,11 @@ int main(int argc, char** argv)
    }
    if (vid)
       kill(-vid, SIGKILL); // the host and the ffmpegs it started
-   SaveData();
+   if (saveThread.joinable()) {
+      g_saveStop = true;
+      saveThread.join();
+   }
+   SaveData(" at the run's end");
    for (const char* const name : { "game", "host", "vid", "vpudec" }) // vpudec: our element's own log (video=card)
       CopyFile(g_stage + "/dump/" + name + ".log", LogDir() + '/' + LogName() + '-' + name + ".log");
    RemoveAll(g_stage); // give the RAM back
