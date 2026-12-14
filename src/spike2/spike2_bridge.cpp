@@ -584,10 +584,25 @@ Helper Spawn(const string& title, const string& dir, const string& stage, const 
    return h;
 }
 
+// Helpers told to end and not seen ending yet (under g.mx). No thread of ours waits for them: the helper
+// takes up to a second to stop the game, save and remove its stage, and the host unloads this library a few
+// hundred ms after spike2_stop(). A detached thread in waitpid() then returned into std::thread's routine,
+// which read the thread state's vtable in the unmapped library: a segfault of the host at its exit, two of
+// four closes on the 4kp (2026-12-14). A helper that ends after our last call is collected by init when the
+// host goes, or by the next call here while the host lives on
+std::vector<pid_t> s_ending;
+
+void ReapEnded()
+{
+   for (auto it = s_ending.begin(); it != s_ending.end();)
+      it = waitpid(*it, nullptr, WNOHANG) != 0 ? s_ending.erase(it) : it + 1; // ended, or not a child of ours
+}
+
 void Reap(pid_t pid)
 {
    kill(pid, SIGTERM); // the helper stops the game, saves its /data and goes
-   std::thread([pid]() { waitpid(pid, nullptr, 0); }).detach();
+   s_ending.push_back(pid);
+   ReapEnded();
 }
 
 void StopPrestarted(const char* why)
@@ -1135,6 +1150,7 @@ void spike2_set_log(void (*info)(const char* text), void (*error)(const char* te
 int spike2_set_game(const spike2_setup* setup)
 {
    const std::lock_guard<std::mutex> lock(g.mx);
+   ReapEnded();
    if (g.started)
       return 0;
    const auto str = [](const char* s) { return string(s ? s : ""); };
@@ -1353,6 +1369,7 @@ void spike2_stop(void)
 int spike2_running(char* reason, unsigned reason_size)
 {
    const std::lock_guard<std::mutex> lock(g.mx);
+   ReapEnded();
    if (reason && reason_size)
       reason[0] = 0;
    if (!g.started)
