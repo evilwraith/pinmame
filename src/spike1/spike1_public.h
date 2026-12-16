@@ -66,6 +66,14 @@ typedef struct spike1_set_file
 int spike1_spk_make_set(const char *roms_dir, const char *set, const spike1_set_file *files, unsigned count,
                         void (*progress)(const char *message, void *context), void *context, char *error, unsigned error_size);
 
+/* The same from one of Stern's SD-card images in roms_dir - an .iso, an .img or a card's raw dump
+   (.bin), or a zip holding one, as Stern's <title>-<version>.iso.zip, read without unpacking it:
+   the card's game folder that holds every file of the set at the set's size. 1 when it made the
+   set; 0 when no image holds it, or with the reason in error when one does but the set could not
+   be made from it */
+int spike1_image_make_set(const char *roms_dir, const char *set, const spike1_set_file *files, unsigned count,
+                          void (*progress)(const char *message, void *context), void *context, char *error, unsigned error_size);
+
 /* Starts the machine from the title's files. game is the game folder's name and program the
    program in it the machine runs (the program runs as /games/<game>/<program>; NULL: "game");
    symbols is NULL, or the list for a program without a symbol table; nvram is the block

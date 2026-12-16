@@ -477,6 +477,22 @@ model takes it for a program with `node_query_t()` and `nodemap_init()` (`elg_*`
   `7z.exe` (found where its installer records it, in Program Files or on the PATH; without it, it
   says so). Avengers' root file system lies in the dump's first 172 MB, so each pass unpacks no
   more than that: about 10 s for the set.
+- **A set made at load.** A set that is in no ROM path, neither as a folder nor as a zip, is made
+  by the ROM loader itself (`make_mapped_set_from_package()`, `src/common.c`) from Stern's own
+  download lying in a ROM directory, as the folder `roms/<set>/`:
+  from a `.spk` update package (`spike1_spk.cpp`: the group whose game program has the set's CRC;
+  an older package's installer in front of `SPKS` is skipped, as the builder does), or from an
+  SD-card image (`spike1_image.cpp`): Stern's `<title>-<version>.iso.zip`, the `.iso` in it, an
+  `.img`, a card's raw dump (`.bin`), or a zip holding one of those, stored or deflated. The image
+  is read as the builder reads it and never unpacked to disk: a deflated one as a stream, in
+  forward passes (what a record asks for behind the stream's place waits for the next pass; an
+  inode is read with 256 KB of its table around it, so a card written in order takes one pass or
+  two), and the folder that holds every file of the set at the set's size is the set's. Its files
+  are written into `<set>.partial` as their blocks pass and checked against the set's CRCs (per
+  run of blocks, combined with zlib's `crc32_combine`), and the folder takes the set's name once
+  all are in and right. A `.7z` is not read (no 7-Zip in the library): unpack it first. A
+  zip under 16 MB is not opened (a ROM set's zip), and a ROM set's larger zip is told apart by the
+  name of its largest entry. Progress goes through `osd_display_loading_rom_message()`.
 - **Editions**: Stern's Pro is a lesser-featured edition of a title. Its set is a clone of the
   Limited Edition's, named as PinMAME names Stern's SAM sets (`got_137` beside `got_137h`,
   `kiss15_141` beside `kiss15_141h`, `gbust_117` beside `gbust_117h`, `wwe_135` beside `wwe_135h`),

@@ -37,6 +37,7 @@ set(_PINMAME_SPIKE1_SOURCES
    src/spike1/spike1_pinmame.cpp
    src/spike1/spike1_native.cpp
    src/spike1/spike1_spk.cpp
+   src/spike1/spike1_image.cpp
    src/spike1/mame/cpu/arm7/arm7.cpp
    src/spike1/mame/cpu/arm7/arm7ops.cpp
    src/spike1/mame/cpu/arm7/arm7thmb.cpp
@@ -56,6 +57,7 @@ set(_PINMAME_SPIKE1_INCLUDES
    src/p2k/mame
    src/p2k/mame/emu
    src/p2k/mame/osd
+   ext/zlib
 )
 
 function(_pinmame_spike1_add_library reference_target)
