@@ -21,6 +21,7 @@
 
 #include "spike1_public.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -62,8 +63,21 @@ struct group { std::string name; std::map<std::string, entry> files; }; // files
 bool read_groups(std::ifstream &in, uint64_t length, std::vector<group> &out)
 {
 	uint8_t head[12];
-	if (!in.read(reinterpret_cast<char *>(head), 12) || std::memcmp(head, "SPKS", 4) != 0) return false;
-	for (uint64_t pos = 12; pos + 16 <= length; ) {
+	if (!in.read(reinterpret_cast<char *>(head), 12)) return false;
+	uint64_t base = 0;
+	if (std::memcmp(head, "SPKS", 4) != 0) {
+		// An older package (2016-2017: Whoa Nellie 1.55, WWE 1.35, Primus 1.04, Pabst Can Crusher 1.02)
+		// starts with its installer, a gzipped tar the machine runs from a USB stick, and the package
+		// proper follows it: 'SPKS' with its first group's 'SPK0' twelve bytes on, in the first 32 MB
+		if (head[0] != 0x1f || head[1] != 0x8b) return false;
+		std::vector<uint8_t> lead(size_t(std::min<uint64_t>(length, 32u << 20)));
+		in.seekg(0);
+		if (!in.read(reinterpret_cast<char *>(lead.data()), std::streamsize(lead.size()))) return false;
+		for (size_t i = 0; !base && i + 16 <= lead.size(); i++)
+			if (std::memcmp(&lead[i], "SPKS", 4) == 0 && std::memcmp(&lead[i + 12], "SPK0", 4) == 0) base = i;
+		if (!base) return false;
+	}
+	for (uint64_t pos = base + 12; pos + 16 <= length; ) {
 		uint8_t g[16];
 		in.seekg(std::streamoff(pos));
 		if (!in.read(reinterpret_cast<char *>(g), 16) || std::memcmp(g, "SPK0", 4) != 0 || std::memcmp(g + 8, "SIDX", 4) != 0) break;
