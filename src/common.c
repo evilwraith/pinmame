@@ -1825,8 +1825,9 @@ static int process_mapped_entries(struct rom_load_data *romdata, const struct Ro
 	make_mapped_set_from_package - a mapped set
 	that is not in any ROM path, neither as a
 	folder nor as a zip, can be made from a Stern
-	.spk update package in one: the package holds
-	a Spike 1 title's game folder uncompressed
+	.spk update package in one, or from a Stern
+	SD-card image (.iso.zip): both hold a Spike 1
+	title's game folder
 -------------------------------------------------*/
 
 static void mapped_set_progress(const char *message, void *context)
@@ -1865,6 +1866,10 @@ static void make_mapped_set_from_package(struct rom_load_data *romdata, const st
 		if (!osd_get_full_path(FILETYPE_ROM, i, "", dir, sizeof(dir)) || osd_get_path_info(FILETYPE_ROM, i, "") != PATH_IS_DIRECTORY)
 			continue;
 		if (spike1_spk_make_set(dir, set, files, count, mapped_set_progress, romdata, error, sizeof(error)))
+			return;
+		if (*error && strlen(romdata->errorbuf) + strlen(error) + 2 < sizeof(romdata->errorbuf))
+			sprintf(&romdata->errorbuf[strlen(romdata->errorbuf)], "%s\n", error);
+		if (spike1_image_make_set(dir, set, files, count, mapped_set_progress, romdata, error, sizeof(error)))
 			return;
 		if (*error && strlen(romdata->errorbuf) + strlen(error) + 2 < sizeof(romdata->errorbuf))
 			sprintf(&romdata->errorbuf[strlen(romdata->errorbuf)], "%s\n", error);
