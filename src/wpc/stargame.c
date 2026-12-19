@@ -8,6 +8,7 @@
 #include "cpu/z80/z80.h"
 #include "sound/mea8000.h"
 #include "machine/z80fmly.h"
+#include "snd_cmd.h"
 
 static struct {
   int swCol, dispCnt, isWf;
@@ -19,6 +20,7 @@ static struct {
 
 static INTERRUPT_GEN(stargame_vblank) {
   memcpy((void*)coreGlobals.lampMatrix, (void*)coreGlobals.tmpLampMatrix, sizeof(coreGlobals.tmpLampMatrix));
+  // TODO: wired flippers only sampled once per frame: also call core_updateWiredFlippers(core_getSol(18)) from a ~1 ms periodic interrupt, if any (see core.h)
   core_updateSw(core_getSol(18));
 }
 
@@ -119,8 +121,11 @@ static SWITCH_UPDATE(STARGAME) {
 #endif /* MAME_DEBUG */
 }
 
+/* The sound board has no SNDBRD interface: the game writes the command to a latch and raises the
+   sound CPU's NMI, so the latched byte is the sound command. */
 static WRITE_HANDLER(port_00_w) {
   locals.sndCmd = data;
+  snd_cmd_log(0, data);
   cpu_set_nmi_line(1, ASSERT_LINE);
 }
 

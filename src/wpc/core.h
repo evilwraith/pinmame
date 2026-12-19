@@ -517,7 +517,7 @@ typedef struct {
   volatile UINT8  lampMatrix[CORE_MAXLAMPCOL];                  /* Strobed lamp matrix binary state as integrated during last strobe to On/Off state */
   volatile UINT8  tmpLampMatrix[CORE_MAXLAMPCOL];               /* Strobed lamp matrix binary state being currently integrated (intermediate state until next end of strobe) */
   /*-- Alphanumeric driver --*/
-  core_tSeg segments;                                           /* Segments data from driver */
+  core_tSeg segments;                                           /* Segments data from driver. Not volatile (drivers memcpy it): write each digit in one store, hosts read it from their own thread */
   UINT16 drawSeg[CORE_SEGCOUNT];                                /* Segments drawn */
   /*-- Solenoids --*/
   volatile UINT32 pulsedSolState;                               /* Current pulse binary value of solenoids on driver board */
@@ -592,6 +592,15 @@ extern const UINT16 core_ascii2seg16s[]; /* BCD to 16 segment display with split
 
 /*-- Exported Display handling functions--*/
 void core_updateSw(int flipEn);
+/*-- Hardwired (relay-gated) flippers, sampled from a driver's ~1 ms periodic interrupt with the same enable it passes to
+     core_updateSw, for hosts that advance the emulation in small steps (time fence). A no-op where no host reads the outputs.
+     The generations that don't call it yet have a TODO at their core_updateSw call --*/
+#if (defined(VPINMAME) || defined(LIBPINMAME)) && !defined(PROC_SUPPORT)
+#define CORE_WIRED_FLIPPERS
+void core_updateWiredFlippers(int flipEn);
+#else
+#define core_updateWiredFlippers(flipEn) ((void)0)
+#endif
 
 /*-- text output functions --*/
 void core_textOut(const char *buf, int length, int x, int y, int color);
@@ -612,6 +621,9 @@ extern void (*core_swChangedHook)(int swMatrixNo);
    cannot be read. NULL: CPU 0's memory */
 extern int (*core_readMemoryHook)(UINT32 address, UINT8 *buffer, int size);
 extern int core_getSw(int swNo);
+/*-- atomically set the mask bits of switch matrix column col to bits; returns the previous column. The host writes the
+     matrix from its own thread, so emulation code must not read-modify-write a column otherwise --*/
+extern UINT8 core_setSwBits(int col, UINT8 mask, UINT8 bits);
 extern void core_updInvSw(int swNo, int inv);
 /*-- switch set by the host (VPinMAME, libpinmame), logged by -record and replayed by -playback --*/
 extern void core_setHostSw(int swNo, int value);
@@ -638,6 +650,9 @@ INLINE void core_update_pwm_solenoids(void) { if (options.usemodsol & (CORE_MODO
 INLINE void core_update_pwm_segments(void) { if (options.usemodsol & (CORE_MODOUT_FORCE_ON | CORE_MODOUT_ENABLE_PHYSOUT_ALPHASEGS)) core_update_pwm_outputs(CORE_MODOUT_SEG0, coreGlobals.nAlphaSegs); }
 INLINE void core_update_pwm_lamps(void) { if (options.usemodsol & (CORE_MODOUT_FORCE_ON | CORE_MODOUT_ENABLE_PHYSOUT_LAMPS)) core_update_pwm_outputs(CORE_MODOUT_LAMP0, coreGlobals.nLamps); }
 extern void core_set_pwm_output_type(int startIndex, int count, int type);
+/*-- from a host thread (VPinMAME, libpinmame): applied on the emulation thread while a game runs, see hostReq in core.c --*/
+extern void core_host_set_pwm_output_type(int index, int type);
+extern int  core_host_get_pwm_output_type(int index);
 extern void core_set_pwm_output_driver_value(int startIndex, int count);
 extern int  core_is_pwm_output_driver_value(int index);
 extern void core_set_pwm_output_types(int startIndex, int count, int* outputTypes);

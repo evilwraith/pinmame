@@ -9,8 +9,8 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
-#include <format>
 #include <atomic>
+#include <string>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
@@ -1648,7 +1648,7 @@ PINMAMEAPI PINMAME_STATUS PinmameRun(const char* const p_name)
 	strncpy(g_szGameName, p_name, sizeof(g_szGameName) - 1);
 	g_szGameName[sizeof(g_szGameName) - 1] = '\0';
 
-	msgLocals.gameId = std::format("pinmame::{}", p_name);
+	msgLocals.gameId = std::string("pinmame::") + p_name;
 
 	_pendingMixer.Clear(); // a level queued against the previous machine must not land on this one
 
@@ -2116,7 +2116,7 @@ PINMAMEAPI PINMAME_STATUS PinmameSetMech(const int mechNo, const PinmameMechConf
 		}
 	}
 
-	mech_add((MECH_MAXMECH / 2) + mechNo - 1, &mechInitData);
+	core_host_mech_add((MECH_MAXMECH / 2) + mechNo - 1, &mechInitData);
 
 	return PINMAME_STATUS_OK;
 }

@@ -20,6 +20,7 @@
 #include "machine/6522via.h"
 #include "core.h"
 #include "sndbrd.h"
+#include "snd_cmd.h"
 #include "gts3.h"
 #include "vidhrdw/crtc6845.h"
 #include "gts80s.h"
@@ -348,6 +349,7 @@ static WRITE_HANDLER( xvia_1_cb2_w ) {
 //IRQ:  IRQ to Main CPU
 static void GTS3_irq(int state) {
 	// logerror("IN VIA_IRQ - STATE = %x\n",state);
+	core_updateWiredFlippers(GTS3locals.solenoids & 0x80000000); // GameOn is solenoid #31 for all tables
 #if !VIA6522_ACCURATE // IRQ comes from the VIAs otherwise
 	cpu_set_irq_line(GTS3_CPUNO, 0, GTS3locals.irq?ASSERT_LINE:CLEAR_LINE);
 	GTS3locals.irq = !GTS3locals.irq;
@@ -773,8 +775,10 @@ static MACHINE_INIT(gts3dmd) {
 }
 
 /* Strikes N' Spares: this game uses TWO complete DMD boards! */
+static int snsOkiVolume; // Strikes N' Spares: the next byte to the OKI chip is the channel and volume of a phrase
 static MACHINE_INIT(gts3dmd2) {
   gts3dmd_init();
+  snsOkiVolume = 0;
   memset(&GTS3_dmdlocals[1], 0, sizeof(GTS3_DMDlocals));
   GTS3_dmdlocals[0].has2DMD = 1;
 
@@ -996,6 +1000,13 @@ static WRITE_HANDLER(dmd_aux) {
 		}
 		// AX5 Line - Triggers data to OKI chip
 		if (offset == 1) {
+			// The game plays its samples itself: log each phrase it starts, with the bank in bit 7
+			if (snsOkiVolume)
+				snsOkiVolume = 0;
+			else if (data & 0x80) {
+				snd_cmd_log(0, ((GTS3locals.ax[6] & 0x40) << 1) | (data & 0x7f));
+				snsOkiVolume = 1;
+			}
 			OKIM6295_set_bank_base(0, (GTS3locals.ax[6] & 0x40) << 12);
 			OKIM6295_data_0_w(0, data);
 		}
