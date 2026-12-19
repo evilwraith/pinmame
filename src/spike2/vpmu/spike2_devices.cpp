@@ -110,6 +110,7 @@ void spike2_devices::start(const config &cfg)
 	for (auto &node : m_coil) for (auto &c : node) c = coil();
 	std::memset(m_coil_mask, 0, sizeof(m_coil_mask));
 	for (auto &a : m_angle) a = angle_sensor();
+	for (auto &g : m_magnet) g = magnet();
 	std::fill(m_led.begin(), m_led.end(), led_channel());
 	std::memset(m_led_mask, 0, sizeof(m_led_mask));
 
@@ -920,6 +921,7 @@ int32_t spike2_devices::node_bus_write(uint32_t buf, uint32_t len, uint64_t now_
 		motor_flags(now_ns);
 		encoders_run(now_ns);
 		for (uint8_t node : m_nb_nodes) {
+			magnet_watch(node, now_ns);
 			rule_inputs(node, now_ns);
 			inputs_update(node, now_ns);
 			const service &s = m_service[node];
@@ -1024,12 +1026,12 @@ void spike2_devices::node_bus_frame(const uint8_t *frame, uint32_t len, uint64_t
 		       // Six bytes to a magnet sensor board (magsensornode): the magnet's mode, [mode][grab ms, u16]
 		       // [detect retry][detect ignore][holding ignore] - Metallica Remastered's coffin magnet, node 10:
 		       // 00 idle (at power-on, and at every game start even with the magnet off), 03 grab (when the
-		       // lock lights). Taken for a motor, idle made that board's channel 0 - the Coffin Flash, lamp
-		       // 192 - a motor at 0 for good. The magnet is not modelled: its board's inputs 0-3 (detect,
-		       // grab success, status) stay open, so the game's Disable Coffin Magnet stays Yes
-		if (const board *mb = board_at(node); mb && mb->firmware == "magsensornode") {
-			if (m_nb_logged.insert((uint32_t(node) << 8) | cmd).second)
-				note = "node bus: node " + std::to_string(node) + " magnet mode " + bytes_hex(data, n) + " - the magnet is not modelled";
+		       // lock lights); see magnet_command. Taken for a motor, idle made that board's channel 0 - the
+		       // Coffin Flash, lamp 192 - a motor at 0 for good
+		if (magnet_fitted(node)) {
+			if (n >= 6) magnet_command(node, data, now_ns);
+			if (n < 6 || m_nb_logged.insert((uint32_t(node) << 16) | (uint32_t(cmd) << 8) | data[0]).second) // each mode once
+				note = "node bus: node " + std::to_string(node) + " magnet mode " + bytes_hex(data, n) + (n < 6 ? " not understood" : "");
 			return;
 		}
 		if (n == 3 && data[0] < LED_CHANNELS && data[1] < LED_CHANNELS) {
@@ -1194,6 +1196,44 @@ void spike2_devices::node_bus_frame(const uint8_t *frame, uint32_t len, uint64_t
 			s.settled_ns = now_ns + STATUS_SETTLE_NS;
 		}
 		return;
+	}
+	case 0x60: { // a quadrature counter: [input A][input B][counter 0-7] -> [steps since the last read, s8]
+		// As pinnode 1.33.0 (0x3324 -> 0x44e8; the count at 0x4294): each pass of its loop the board
+		// reads the two inputs and steps the counter by its table of (A, B) then and now: +1 for
+		// 00 -> 01 -> 11 -> 10 (B then A, wire levels), -1 the other way, +2 if both changed at once.
+		// The read gives the count and clears it; inputs other than the counter's last ones set it
+		// up anew, at 0, from the levels now. Batman 66 sends 60 05 06 00 (its Batmobile spinner's
+		// optos 1 and 2, switches 73 and 74) each time it sees one of them change, adds up the size
+		// of each count - each unit a spin scored (0x2d52c), a burst of them one Batmobile spinner
+		// hit (0x2db20) - and keeps the sign apart; answered with 0 it never saw a spin (2026-12-17).
+		// Here the size is the number of changes since the last read and only the sign the board's
+		// (or the last one, when that adds up to 0). A table's changes reach this board in order for
+		// each switch, but two switches changed in the same millisecond of the core's look come in
+		// switch order (VPX runs a frame's physics in a burst): taken as the board takes them, a
+		// spin of 16 steps counted 12 in our harness. The machine reads the count at each change,
+		// so it gets 1 a change on the machine too; it differs only for an encoder that rocks back
+		// and forth faster than the game reads it. The board counts its debounced inputs (2 ms
+		// here); this counts each change as it comes, before the levels the game is shown stand
+		// their 40 / 17 ms
+		const uint8_t counter = n >= 3 ? data[2] : 0;
+		if (n >= 2 && counter < QUADRATURE_COUNTERS && data[0] < 64 && data[1] < 64) {
+			quadrature &q = m_quadrature[node][counter];
+			if (q.a != data[0] || q.b != data[1]) {
+				q = quadrature();
+				q.a = data[0];
+				q.b = data[1];
+				quadrature_step(node, q.a);
+				quadrature_step(node, q.a); // the levels now, then and now: no step
+				q.count = 0;
+				q.steps = 0;
+			}
+			if (q.count) q.way = q.count > 0 ? 1 : -1;
+			const uint8_t r = uint8_t(q.steps * q.way);
+			q.count = 0;
+			q.steps = 0;
+			if (data_len == 1) { node_bus_reply(&r, 1); return; }
+		}
+		break;
 	}
 	case 0x61: { // an external sensor on a pinnode: [input base][threshold, u16] -> [u16][s16]
 		// Bond's wheel angle sensor (0x3ab498): the first value is a 10-bit absolute angle with
@@ -1523,6 +1563,7 @@ void spike2_devices::set_node_power(bool on, uint64_t now_ns)
 	for (auto &node : m_coil) for (auto &c : node) c = coil();
 	std::memset(m_coil_mask, 0, sizeof(m_coil_mask));
 	for (auto &a : m_angle) a = angle_sensor();
+	for (auto &g : m_magnet) g = magnet();
 	std::fill(m_led.begin(), m_led.end(), led_channel());
 	std::memset(m_led_mask, 0, sizeof(m_led_mask));
 	std::fill(std::begin(m_nb_received), std::end(m_nb_received), 0u);
@@ -1689,10 +1730,12 @@ void spike2_devices::set_switch(uint8_t node, uint8_t position, bool closed, uin
 		uint16_t &pending = m_sw_pending[n][p];
 		if (!pending) m_sw_raw_ns[n][p] = now_ns;
 		pending = pending < MAX_PENDING ? uint16_t(pending + 1) : uint16_t(pending - 1); // full: a pair goes
+		quadrature_step(n, p);
 	}
 	inputs_update(n, now_ns); // and the change, when no level stands in its way
 	run_reflexes(n, now_ns);
 	angle_watch(n, now_ns);
+	magnet_watch(n, now_ns);
 }
 
 // What a board shows the game of its inputs. A VPX trigger closes for a few ms, sometimes for less
@@ -1827,6 +1870,22 @@ void spike2_devices::service_reset(uint8_t node)
 {
 	m_service[node & 127] = service();
 	std::memset(m_debounce[node & 127], 1, sizeof(m_debounce[node & 127]));
+	for (quadrature &q : m_quadrature[node & 127]) q = quadrature();
+}
+
+// A change of an input steps the quadrature counters on it (see 0x60). The state is the counter's
+// (B, A) wire levels before and now, two bits each; a counter whose two inputs are the same is off
+void spike2_devices::quadrature_step(uint8_t node, uint8_t input)
+{
+	static constexpr int8_t STEP[16] = { 0, 1, -1, 2, -1, 0, 2, 1, 1, 2, 0, -1, 2, -1, 1, 0 }; // pinnode 1.33.0 0x6fac
+	const uint8_t n = node & 127;
+	for (quadrature &q : m_quadrature[n]) {
+		if (q.a == q.b || (input != q.a && input != q.b)) continue;
+		const auto level = [&](uint8_t p) { return uint8_t(switch_closed(n, p) == switch_active_high(n, p)); };
+		q.state = uint8_t(((q.state << 2) | (level(q.b) << 1) | level(q.a)) & 15);
+		q.count = int8_t(std::clamp(q.count + STEP[q.state], -127, 127));
+		if (q.steps < 127) q.steps++;
+	}
 }
 
 // Switches are active low on the wire unless the title marks them active high
@@ -2742,6 +2801,13 @@ bool spike2_devices::motor_at(size_t i, int16_t &position, bool &moving, uint64_
 				position = int16_t(t.loop ? int(std::lround(t.x * 360.0)) % 360 : int(std::lround(t.x * 1000.0)));
 				return true;
 			}
+			for (const board &b : m_boards) { // and each magnet sensor board's magnet: 0 idle, 1 looking for a ball, 2 on
+				if (b.name == "INVALID" || b.firmware != "magsensornode") continue;
+				if (i--) continue;
+				position = int16_t(magnet_level(b.node));
+				moving = position == 2;
+				return true;
+			}
 			return false;
 		}
 		const bool motor_next = motors && (!steppers || (mi->first >> 8) <= (si->first >> 8));
@@ -2781,6 +2847,87 @@ bool spike2_devices::motor_at(size_t i, int16_t &position, bool &moving, uint64_
 		int16_t(it->second.turning ? ((at % STEPS_PER_TURN) + STEPS_PER_TURN) % STEPS_PER_TURN : at);
 	moving = stepper_moving(it->second, now_ns);
 	return true;
+}
+
+std::string spike2_devices::motor_description(size_t i) const
+{
+	// a board's input by the name of the switch there, else its number
+	const auto input = [this](uint32_t node, int input) -> std::string {
+		if (input < 0) return "none";
+		for (const auto &sw : m_switches)
+			if (sw.node == node && sw.position == uint8_t(input)) return sw.name;
+		return "input " + std::to_string(input);
+	};
+	// a toy the library moves: its places by their switches, in the figures motor_at() gives
+	const auto toy_places = [this](const toy &t) {
+		std::string at;
+		for (const auto &p : t.places) {
+			at += at.empty() ? "" : ", ";
+			for (const auto &sw : m_switches)
+				if (sw.node == t.node && sw.position == p.first) { at += (sw.number ? "switch " + std::to_string(sw.number) + " " : std::string()) + sw.name; break; }
+			at += " at " + std::to_string(t.loop ? int(std::lround(p.second * 360.0)) % 360 : int(std::lround(p.second * 1000.0)));
+		}
+		return std::string(t.loop ? "; the library turns it: position its place, 0-359 degrees; " : "; the library moves it: position its place, 0-1000; ") + at +
+			(t.open_at_place ? "; each switch is open at its place" : "; each switch is closed at its place");
+	};
+	auto mi = m_motors.begin();
+	auto si = m_steppers.begin();
+	for (;;) {
+		const bool motors = mi != m_motors.end(), steppers = si != m_steppers.end();
+		if (!motors && !steppers) { // the toys a coil or LED lines drive, as motor_at() has them
+			for (const toy &t : m_toys) {
+				if (t.drive == toy_drive::channel) continue;
+				if (i--) continue;
+				std::string by = t.drive == toy_drive::coil ? "a coil" : "LED lines";
+				if (t.drive == toy_drive::coil)
+					for (const auto &c : m_coils) if (c.node == t.out_node && c.position == uint16_t(t.out[0])) { by = "the coil " + c.name; break; }
+				return t.name + "; driven by " + by + toy_places(t);
+			}
+			return std::string();
+		}
+		const bool motor_next = motors && (!steppers || (mi->first >> 8) <= (si->first >> 8));
+		if (i) {
+			if (motor_next) ++mi; else ++si;
+			i--;
+			continue;
+		}
+		if (motor_next) {
+			const uint32_t node = mi->first >> 8;
+			const motor &m = mi->second;
+			const std::string d = "node " + std::to_string(node) + " motor channel " + std::to_string(mi->first & 0xff);
+			if (m.encoder)
+				return d + "; an encoder motor: position in counts from the edge of its home zone; home " + input(node, m.enc.home_in & 0x3f);
+			if (!m.optos.empty()) {
+				std::string optos;
+				for (const auto &o : m.optos) optos += (optos.empty() ? "" : ", ") + input(node, o.input) + " at " + std::to_string(int(o.at));
+				return d + "; a turning flag: position its angle, 0-359 degrees; optos " + optos;
+			}
+			if (m.toy >= 0) return m_toys[size_t(m.toy)].name + "; " + d + toy_places(m_toys[size_t(m.toy)]);
+			return d + "; position its drive: -1 toward A, 0 stopped, +1 toward B; A " + input(node, m.input_a) + ", B " + input(node, m.input_b);
+		}
+		const uint32_t node = si->first >> 8;
+		const stepper &s = si->second;
+		const std::string d = "node " + std::to_string(node) + " stepper " + std::to_string(si->first & 0xff);
+		if (s.pinnode)
+			return d + " (the board steps it); position in steps from home, a running total; home " + input(node, s.limit[0]);
+		std::string limits = input(node, s.limit[0]);
+		if (s.limit[1] >= 0 && s.limit[1] != s.limit[0]) limits += ", " + input(node, s.limit[1]);
+		return d + (s.turning ? "; turns: position in steps within the turn (" + std::to_string(STEPS_PER_TURN) + " a turn)"
+		                      : "; a linear axis, " + std::to_string(s.length) + " steps long: position in steps from its negative end") +
+		       "; limits " + limits;
+	}
+}
+
+int spike2_devices::toy_driven_by(const output_info &o, bool coil) const
+{
+	int at = int(m_motors.size() + m_steppers.size());
+	for (const toy &t : m_toys) {
+		if (t.drive == toy_drive::channel) continue;
+		if ((t.drive == toy_drive::coil) == coil && t.out_node == o.node)
+			for (const int16_t out : t.out) if (out >= 0 && out == int(o.position)) return at;
+		at++;
+	}
+	return -1;
 }
 
 // ---------------------------------------------------------------- coils
@@ -3033,6 +3180,92 @@ void spike2_devices::angle_watch(uint8_t node, uint64_t now_ns)
 	if (!a.on) return;
 	const uint16_t d = uint16_t(((angle_sample(node) & 0x3ff) - a.reported) & 0x3ff);
 	if (std::min<uint16_t>(d, uint16_t(0x400 - d)) > a.threshold) set_input_level(node, uint8_t(a.base + 11), true, now_ns);
+}
+
+// ---------------------------------------------------------------- magnet sensor boards
+//
+// Metallica Remastered's coffin (node 10, magsensornode 520-1072-00): the board senses a ball on its
+// magnet, grabs and holds it without the game, and answers on inputs of its own. 0x50 is
+// [mode][grab ms, u16][detect retry][detect ignore][holding ignore]; the game's service page (Coffin
+// Test) names what it sends and reads (REA: the modes it sends 0xb67c0, the status 0x13b8f8, the lock 0xb6588):
+//   mode 0 Idle, 1 Detect, 3 Grab (a ball found is grabbed); 2 is sent with its own time (Coffin Magnet
+//   Activate w/Cap.B. Hit), unnamed there - taken as grab at once, for that long, and keep what is there
+//   input 0 a ball is at the magnet (the table's), 1 the grab succeeded, 2 and 3 the status' low and
+//   high bit: 00 idle, 01 ready to detect, 10 grabbing (11: invalid to the game)
+// After the grab success the game waits 93 of its ticks for the status to stay at grabbing, else no ball is
+// locked: so the status is grabbing while the board holds the ball. Then it takes the coffin down (coil 24),
+// and sends idle once that switch closes. The counts' units are the board's: a held ball gone for
+// MAGNET_GONE_MS is gone (chosen)
+namespace {
+constexpr uint8_t MAGNET_IDLE = 0, MAGNET_DETECT = 1, MAGNET_HOLD = 2, MAGNET_GRAB = 3;
+constexpr uint8_t MAGNET_IN_BALL = 0, MAGNET_IN_SUCCESS = 1, MAGNET_IN_LOW = 2, MAGNET_IN_HIGH = 3;
+constexpr uint64_t MAGNET_GONE_MS = 250;
+}
+
+bool spike2_devices::magnet_fitted(uint8_t node) const
+{
+	const board *b = board_at(node);
+	return b && b->firmware == "magsensornode";
+}
+
+void spike2_devices::magnet_set(uint8_t node, magnet::state is, uint64_t now_ns)
+{
+	magnet &g = m_magnet[node];
+	g.is = is; // before its inputs: set_switch comes back through magnet_watch
+	g.gone_ns = 0;
+	auto set = [&](uint8_t input, bool on) { if (switch_closed(node, input) != on) set_switch(node, input, on, now_ns); };
+	// the status first: the game takes the grab's success with the status it has then
+	set(MAGNET_IN_LOW, is == magnet::state::ready);
+	set(MAGNET_IN_HIGH, is == magnet::state::grabbing || is == magnet::state::holding);
+	set(MAGNET_IN_SUCCESS, is == magnet::state::holding);
+}
+
+void spike2_devices::magnet_command(uint8_t node, const uint8_t *data, uint64_t now_ns)
+{
+	magnet &g = m_magnet[node];
+	g.mode = data[0];
+	g.grab_ms = uint32_t(data[1] | (data[2] << 8));
+	const bool has = g.is == magnet::state::grabbing || g.is == magnet::state::holding;
+	if (g.mode == MAGNET_HOLD && !has) {
+		g.grab_end_ns = now_ns + uint64_t(g.grab_ms) * 1000000;
+		magnet_set(node, magnet::state::grabbing, now_ns);
+	} else if (g.mode == MAGNET_DETECT || (g.mode == MAGNET_GRAB && !has)) {
+		magnet_set(node, magnet::state::ready, now_ns);
+	} else if (g.mode != MAGNET_HOLD && g.mode != MAGNET_GRAB) {
+		magnet_set(node, magnet::state::idle, now_ns);
+	}
+	magnet_watch(node, now_ns); // a ball may lie there already
+}
+
+void spike2_devices::magnet_watch(uint8_t node, uint64_t now_ns)
+{
+	magnet &g = m_magnet[node & 127];
+	if (g.is == magnet::state::idle) return;
+	const bool ball = switch_closed(node, MAGNET_IN_BALL);
+	switch (g.is) {
+	case magnet::state::ready:
+		if (!ball || g.mode == MAGNET_DETECT) return;
+		g.grab_end_ns = now_ns + uint64_t(g.grab_ms) * 1000000;
+		magnet_set(node, magnet::state::grabbing, now_ns);
+		return;
+	case magnet::state::grabbing:
+		if (now_ns >= g.grab_end_ns) magnet_set(node, ball ? magnet::state::holding : magnet::state::ready, now_ns);
+		return;
+	case magnet::state::holding:
+		if (ball) g.gone_ns = 0;
+		else if (!g.gone_ns) g.gone_ns = now_ns;
+		else if (now_ns >= g.gone_ns + MAGNET_GONE_MS * 1000000) magnet_set(node, magnet::state::ready, now_ns);
+		return;
+	default:
+		return;
+	}
+}
+
+int spike2_devices::magnet_level(uint8_t node) const
+{
+	const magnet &g = m_magnet[node & 127];
+	if (g.is == magnet::state::idle || !m_node_power) return 0;
+	return g.is == magnet::state::ready || !high_voltage() ? 1 : 2; // no 48 V with the coin door open
 }
 
 void spike2_devices::set_input_level(uint8_t node, uint8_t input, bool level, uint64_t now_ns)

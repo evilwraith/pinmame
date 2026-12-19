@@ -158,6 +158,12 @@ public:
 	bool high_voltage() const { return !m_interlock_found || switch_closed(m_interlock_node, m_interlock_position); }
 	bool node_bus_powered() const { return m_node_power; }
 	bool motor_at(size_t i, int16_t &position, bool &moving, uint64_t now_ns) const;
+	// For a list of the machine's devices: what the i-th motor of motor_at() is - its board, its kind,
+	// what its position means and the switches that follow it - or "" past the last
+	std::string motor_description(size_t i) const;
+	// The motor_at() index of the toy this coil (or LED channel) drives, -1 for none. A toy on a
+	// board's motor channel has no coil or LED of its own
+	int toy_driven_by(const output_info &o, bool coil) const;
 	// The mechanism behind an encoder motor channel (Bond 007's jetpack): its stops, in counts from
 	// the edge of its home zone, and its speed at full duty. Unlinked, it has no stops and runs 50
 	// counts a second; it stands just inside the home zone at power-on
@@ -500,6 +506,31 @@ private:
 	angle_sensor m_angle[128];
 	uint16_t angle_sample(uint8_t node) const;
 	void angle_watch(uint8_t node, uint64_t now_ns);
+	// A pinnode's quadrature counters (0x60; Batman 66's Batmobile spinner, two optos): eight a board,
+	// each on two inputs A and B, counting every change of them until the game reads the count (see
+	// 0x60). count is the board's own signed figure, steps the changes, way the last direction
+	struct quadrature { uint8_t a = 0, b = 0, state = 0, steps = 0; int8_t count = 0, way = 1; };
+	static constexpr uint32_t QUADRATURE_COUNTERS = 8;
+	quadrature m_quadrature[128][QUADRATURE_COUNTERS] = {};
+	void quadrature_step(uint8_t node, uint8_t input);
+	// A magnet sensor board's magnet (0x50 with six bytes; Metallica Remastered's coffin): the board
+	// looks for a ball, grabs and holds it by itself, and tells the game on its own inputs 1-3. The
+	// table gives it the ball (input 0) and takes the magnet from the mech (motor_at)
+	struct magnet
+	{
+		enum class state : uint8_t { idle, ready, grabbing, holding };
+		state is = state::idle;
+		uint8_t mode = 0;              // MAGNET_IDLE ... MAGNET_GRAB, as sent
+		uint32_t grab_ms = 0;
+		uint64_t grab_end_ns = 0;
+		uint64_t gone_ns = 0;          // holding, and the ball not seen since (0: seen)
+	};
+	magnet m_magnet[128];
+	bool magnet_fitted(uint8_t node) const;
+	void magnet_command(uint8_t node, const uint8_t *data, uint64_t now_ns);
+	void magnet_watch(uint8_t node, uint64_t now_ns);
+	void magnet_set(uint8_t node, magnet::state is, uint64_t now_ns);
+	int magnet_level(uint8_t node) const; // 0 idle, 1 looking for a ball, 2 the magnet is on
 	void coil_fire(uint8_t node, const uint8_t *data, uint32_t len, uint64_t now_ns, std::string &note);
 	void coil_reflex(uint8_t node, const uint8_t *data, uint32_t len, uint64_t now_ns, std::string &note);
 	void run_reflexes(uint8_t node, uint64_t now_ns);

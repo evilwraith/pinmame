@@ -47,6 +47,12 @@ struct spike2_padled
 	uint8_t step_cfg[NODES];              // bit k: stepper k has been homed or moved
 	int32_t step_pos[NODES][4];
 	uint32_t mag_mode;                    // the Mag Sensor board's mode (its cmd 50)
+	// Not PAD's (its layout ends above; the version stays 9): the mechs of VPMU's device model, which numbers
+	// a title's motors, steppers and toys from 0 (spike2_devices::motor_at). vpmu_mechs is how many there
+	// are, 0 when another model answers the boards; a table written for VPMU reads them with GetMech(n)
+	static constexpr unsigned VPMU_MECHS = 8;
+	uint32_t vpmu_mechs;
+	int32_t vpmu_mech[VPMU_MECHS];
 };
 
 static_assert(offsetof(spike2_padled, val) == 20, "padled layout");
@@ -61,4 +67,6 @@ static_assert(offsetof(spike2_padled, rule_pwr) == 15556, "padled layout");
 static_assert(offsetof(spike2_padled, step_cfg) == 16072, "padled layout");
 static_assert(offsetof(spike2_padled, step_pos) == 16088, "padled layout");
 static_assert(offsetof(spike2_padled, mag_mode) == 16344, "padled layout");
+static_assert(offsetof(spike2_padled, vpmu_mechs) == 16348, "padled layout");
+static_assert(offsetof(spike2_padled, vpmu_mech) == 16352, "padled layout");
 static_assert(sizeof(spike2_padled) <= spike2_padled::BYTES, "padled layout");

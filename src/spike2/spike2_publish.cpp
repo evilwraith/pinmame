@@ -210,6 +210,13 @@ void spike2_publisher::stepper(unsigned node, unsigned k, int32_t pos)
 	m_b->step_cfg[node] |= uint8_t(1u << k);
 }
 
+void spike2_publisher::vpmu_mech(unsigned i, unsigned count, int32_t pos)
+{
+	if (!m_mapped || i >= spike2_padled::VPMU_MECHS) return;
+	m_b->vpmu_mech[i] = pos;
+	if (m_b->vpmu_mechs != count) m_b->vpmu_mechs = count;
+}
+
 void spike2_publisher::led_map_now()
 {
 	m_mapped = true;

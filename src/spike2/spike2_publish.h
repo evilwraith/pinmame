@@ -41,6 +41,8 @@ public:
 	// Where a board's stepper (or a motor run to a named input) is: step_pos, and its bit in step_cfg.
 	// The mechanisms' model (spike2_motors) calls this; nothing is written before the block carries its magic
 	void stepper(unsigned node, unsigned k, int32_t pos);
+	// model=vpmu: mech i of VPMU's device model of count (spike2_padled::vpmu_mech)
+	void vpmu_mech(unsigned i, unsigned count, int32_t pos);
 	// An LED of the CPU board itself, node 0 in the games' own LED tables: its LED 0 is "BACKBOX GI", the
 	// light behind the translite, set through the bridge (spike2_devices: command 09) and not by a frame.
 	// PAD's shim publishes nothing for it. Kept until the block carries its magic

@@ -51,6 +51,7 @@ constexpr int kDriveTps = 4780, kDriveUntil = 4784, kDrivePulseT = 5808, kDriveH
 constexpr int kRulePwr = 15556, kRuleIn = 15812;
 constexpr int kStepCfg = 16072, kStepPos = 16088, kSteppers = 4; // version 8: a board's steppers, steps from home
 constexpr int kMagMode = 16344;                                 // version 9: the Mag Sensor board's mode
+constexpr int kVpmuMechs = 16348, kVpmuMech = 16352, kVpmuMechMax = 8; // ours, after PAD's layout: the mechs of VPMU's device model
 constexpr int kMinPulseMs = 40;   // a coil pulse shorter than a frame still shows
 constexpr int kSettleMs = 2500;   // the table's balls roll into its trough before the game is handed its switches
 constexpr unsigned kLedMagic = 0x44454C50u; // 'PLED'
@@ -1534,13 +1535,23 @@ int spike2_known_set(const char* name, char* description, unsigned size)
 }
 
 // Where the game last sent a board's stepper (steps from home, 0 until it has been homed or moved), or the
-// Mag Sensor board's mode (Metallica: 3 = grab, 0 = off). 0 for a number the map does not name.
+// Mag Sensor board's mode (Metallica: 3 = grab, 0 = off), for a number the map names. For one it does not
+// name: 0 on a PAD map, mech <number> of VPMU's device model on a map with "face manual".
 int spike2_get_mech(int number)
 {
    const std::lock_guard<std::mutex> lock(g.mx);
    const auto it = g.mechs.find(number);
-   if (it == g.mechs.end() || !g.led)
+   if (!g.led)
       return 0;
+   if (it == g.mechs.end()) {
+      // A table written for VPMU (the map numbers the machine as its manual does) asks for VPMU's mechs by
+      // VPMU's numbers, 0 on: the helper publishes them while VPMU's device model answers the boards
+      if (!g.manual || number < 0 || number >= kVpmuMechMax || number >= (int)U32(g.led, kVpmuMechs))
+         return 0;
+      int pos;
+      memcpy(&pos, g.led + kVpmuMech + number * 4, 4);
+      return pos;
+   }
    const Mech& m = it->second;
    if (m.node < 0) {
       const int mode = U32(g.led, 4) >= 9 ? (int)U32(g.led, kMagMode) : 0;
