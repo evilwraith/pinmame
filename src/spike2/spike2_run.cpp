@@ -1442,6 +1442,7 @@ struct SwitchFeed {
    signed char moved[64][64];       // a mechanism's edge not applied yet: 1 closed, 0 open, -1 none
    bool first = true, started = false, hostSpoke = false;
    bool boardOwned[256] = {};       // model=vpmu: the map's fake end stops, which VPMU's boards close themselves
+   bool magnetBoard[64] = {};       // model=vpmu: a magnet sensor board, whose inputs 1-3 are its own answers
    int said = 0;
 
    SwitchFeed() { memset(moved, -1, sizeof(moved)); }
@@ -1494,7 +1495,11 @@ struct SwitchFeed {
             // model=vpmu: the host's changes go to VPMU's model, which keeps its own rest state (a trough full
             // of balls) until a switch is closed or changes here; what the game sees is the model's, the host's
             // switches and what its boards' mechanisms close, and that is the merged state a table reads
-            if ((started ? h != was : h != 0) && !boardOwned[id])
+            // A magnet sensor board (Metallica's coffin) grabs and holds a ball by itself and says so on its
+            // inputs 1-3 (grab success, the status' two bits); a table gives it input 0, a ball at the magnet.
+            // A PAD table writes those three from its script, as PAD's shim needs it to: not passed on
+            const bool boardsOwn = boardOwned[id] || (magnetBoard[sw.node & 63] && sw.input >= 1 && sw.input <= 3);
+            if ((started ? h != was : h != 0) && !boardsOwn)
                g_vpmuModel->set_switch(sw.node, sw.input, h != 0, MonoNs());
             const unsigned char seen = g_vpmuModel->switch_closed(sw.node, sw.input) ? 1 : 0;
             byMechanism = started && seen != h;
@@ -1627,6 +1632,15 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
    const std::vector<VpmuMech> vpmuMechs = g_vpmuModel ? ReadVpmuMechs(boardOwned) : std::vector<VpmuMech>();
    for (const unsigned id : boardOwned)
       feed.boardOwned[id] = true;
+   if (g_vpmuModel) {
+      for (const spike2_devices::board& b : dev->boards()) {
+         if (b.type != "magsensornode" || b.node >= 64 || !(g_fitted & (1u << (b.node & 31))))
+            continue;
+         feed.magnetBoard[b.node] = true;
+         Log("model=vpmu: board %d is a magnet sensor board: its inputs 1-3 (grab success, status) are the board's, the host's writes to them are not passed on; input 0 (a ball at the magnet) is the table's",
+            (int)b.node);
+      }
+   }
    uint64_t nextMechNs = 0;
    pid_t game = 0;
    BusWatch watch;
@@ -1772,12 +1786,19 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          }
       }
       feed.Apply(dev);
-      if (g_vpmuModel && !vpmuMechs.empty() && MonoNs() >= nextMechNs) {
-         // the map's "mech <n> stepper <node> <k>": VPMU's mech n, where the library reads that place
+      if (g_vpmuModel && MonoNs() >= nextMechNs) {
          nextMechNs = MonoNs() + 20000000ull;
+         // VPMU's mechs under VPMU's own numbers (0 on), which a table written for VPMU asks for: GetMech(n)
+         int16_t at[spike2_padled::VPMU_MECHS] = {};
+         unsigned count = 0;
+         bool moving = false;
+         while (count < spike2_padled::VPMU_MECHS && g_vpmuModel->mech(count, at[count], moving, MonoNs()))
+            count++;
+         for (unsigned i = 0; i < count; i++)
+            dev->published().vpmu_mech(i, count, at[i]);
+         // the map's "mech <n> stepper <node> <k>": VPMU's mech n, where the library reads that place
          for (const VpmuMech& v : vpmuMechs) {
             int16_t pos = 0;
-            bool moving = false;
             if (g_vpmuModel->mech(v.n, pos, moving, MonoNs()))
                dev->published().stepper(v.node, v.k, pos);
          }
