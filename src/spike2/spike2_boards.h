@@ -43,3 +43,11 @@ struct spike2_board_list
 
 // game: the title's game binary (an ELF32); hexdir: the folder with its *.hex files
 bool spike2_read_boards(const std::string &game, const std::string &hexdir, spike2_board_list &out, std::string &error);
+
+// A panel the game sets the timing of at its start: the size in the record its display setup passes to
+// FB_SetTiming with the device's path ("/dev/fb0" the LCD, "/dev/fb2" the board's other display: Star Wars'
+// playfield LCD 480x272, The Mandalorian's topper 1280x800). Found as PAD's display2.py finds it: the
+// movw/movt pair that builds the path's address into r0, and the nearest pair into r1 beside it, which is
+// the record (44 bytes: XRES at 16, YRES at 32). False for a title whose program does not name the device.
+// This is the PANEL, not the size the game renders that display at (it renders it at the LCD's size).
+bool spike2_read_panel(const std::string &game, const char *device, unsigned &width, unsigned &height);

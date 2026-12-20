@@ -675,5 +675,13 @@ PINMAMEAPI int PinmameGetSpike2SetupProgress(char* const p_text, const int size,
 // started. PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without SPIKE 2
 PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size);
 
+// The running spike2 machine's other display, where the title has one (Star Wars' playfield LCD, 480x272): what the
+// game draws on the CPU board's second output, at the panel's size. PinmameGetSpike2Display2Size: 1 and the size once
+// the game has drawn a frame there, else 0. PinmameCopySpike2Display2: copies the newest frame (R, G, B, A bytes, top
+// row first, pitch bytes a row) when it is not the one *p_serial names (start with 0), updates *p_serial and returns
+// 1; 0 when there is nothing newer or the size is not the display's. For a render thread: it does not wait for the game
+PINMAMEAPI int PinmameGetSpike2Display2Size(int* const p_width, int* const p_height);
+PINMAMEAPI int PinmameCopySpike2Display2(uint8_t* const p_rgba, const int pitch, const int width, const int height, uint32_t* const p_serial);
+
 // 1 if the named game's map says the table's own sound of that name stays silent (the machine plays its own)
 PINMAMEAPI int PinmameIsSpike2SoundMuted(const char* const p_name);

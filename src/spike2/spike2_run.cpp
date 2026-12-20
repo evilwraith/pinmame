@@ -888,6 +888,17 @@ static pid_t StartHost(std::map<string, string> extra)
    std::map<string, string> env = { { "PATH", "/usr/bin:/bin" }, { "HOME", "/tmp" }, { "LD_LIBRARY_PATH", g_cart + ':' + dst + "/lib" },
       { "WAYLAND_DISPLAY", g_wl }, { "XDG_RUNTIME_DIR", g_rt }, { "PAD_GL_WINDOW", "1" }, { "PAD_GL_WAYLAND", "1" }, { "PAD_WL_OUTPUT", g_lcd },
       { "PAD_GL_MALI_DIR", g_cart }, { "PAD_GAME", g_title } };
+   // A title with a second display (Star Wars' playfield LCD) draws it for a panel the cabinet does not have: the
+   // host opens no window for it and hands its picture out in dump/padfb2, at the size of the panel the game's own
+   // program sets up for /dev/fb2, for the library to give the table (spike2_display2_copy). A conf line wins
+   unsigned panelW = 0, panelH = 0;
+   if (spike2_read_panel(TreePath() + "/game", "/dev/fb2", panelW, panelH)) {
+      env["PAD_GL2_SHM"] = g_stage + "/dump/padfb2";
+      env["PAD_GL2_OFF"] = "1";
+      env["PAD_GL2_WIN_W"] = std::to_string(panelW);
+      env["PAD_GL2_WIN_H"] = std::to_string(panelH);
+      Log("the game has a second display, a %ux%u panel: its picture goes to the table (dump/padfb2)", panelW, panelH);
+   }
    for (const auto& [k, v] : extra) {
       if (k.rfind("PAD_GL_", 0) == 0)
          env[k] = v;

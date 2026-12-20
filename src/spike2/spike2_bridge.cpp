@@ -722,6 +722,69 @@ bool Attach()
    return true;
 }
 
+// ---- the machine's other display -----------------------------------------------------------------
+//
+// The LCD host hands out what the game composes for the CPU board's second output (Star Wars' playfield
+// LCD) in <stage>/dump/padfb2, at the panel's size (padglhost.c, PAD_GL2_SHM; the layout is said there):
+// a header of 64 bytes, then R G B A rows from the top. Word 5 is odd while the host writes the pixels.
+// A host's render thread reads it, so it has a lock of its own, held for one copy at most.
+const uint32_t kFb2Magic = 0x32424650u; // 'PFB2'
+const size_t kFb2Head = 64;
+struct Display2 {
+   std::mutex mx;
+   string path;            // empty: no machine runs
+   const uint8_t* p = nullptr;
+   size_t bytes = 0;
+   uint32_t width = 0, height = 0;
+   int64_t nextTryMs = 0;
+   time_t notBefore = 0;   // the game's start: a block made before it is a run's that ended without its stage removed
+} s_fb2;
+
+void Display2Close()
+{
+   if (s_fb2.p)
+      munmap(const_cast<uint8_t*>(s_fb2.p), s_fb2.bytes);
+   s_fb2.p = nullptr;
+   s_fb2.bytes = 0;
+   s_fb2.width = s_fb2.height = 0;
+}
+
+// Under s_fb2.mx. The file appears when the game first draws on that display, tens of seconds into its boot,
+// and never for a title without one: looked for once a second
+bool Display2Map()
+{
+   if (s_fb2.p)
+      return true;
+   if (s_fb2.path.empty())
+      return false;
+   const int64_t now = NowMs();
+   if (now < s_fb2.nextTryMs)
+      return false;
+   s_fb2.nextTryMs = now + 1000;
+   const int fd = open(s_fb2.path.c_str(), O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+   struct stat st;
+   uint32_t head[8] = {};
+   if (fstat(fd, &st) != 0 || st.st_mtime < s_fb2.notBefore || st.st_size < (off_t)kFb2Head || pread(fd, head, sizeof(head), 0) != (ssize_t)sizeof(head)
+      || head[0] != kFb2Magic || head[1] != 1 || head[2] < 16 || head[2] > 4096 || head[3] < 16 || head[3] > 4096 || head[4] != head[2] * 4
+      || (uint64_t)st.st_size < kFb2Head + (uint64_t)head[4] * head[3]) {
+      close(fd);
+      return false;
+   }
+   const size_t bytes = kFb2Head + (size_t)head[4] * head[3];
+   void* const p = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+   close(fd);
+   if (p == MAP_FAILED)
+      return false;
+   s_fb2.p = (const uint8_t*)p;
+   s_fb2.bytes = bytes;
+   s_fb2.width = head[2];
+   s_fb2.height = head[3];
+   LOGI("the game's other display (its display %u) is drawn: %ux%u, handed to the table", head[7], head[2], head[3]);
+   return true;
+}
+
 void Detach()
 {
    s_gamePid.store(0, std::memory_order_relaxed);
@@ -734,6 +797,11 @@ void Detach()
       munmap(g.led, kLedBytes);
    g.sw = nullptr;
    g.led = nullptr;
+   {
+      const std::lock_guard<std::mutex> lock(s_fb2.mx);
+      Display2Close();
+      s_fb2.path.clear();
+   }
    // the next game counts its coil fires from zero again
    memset(g.coilSeenValid, 0, sizeof(g.coilSeenValid));
    g.firstPollLogged = false;
@@ -1331,6 +1399,13 @@ int spike2_start(char* error, unsigned error_size)
    g.helperPid = h.pid;
    g.startMs = h.startMs;
    g.startWall = h.startWall;
+   {
+      const std::lock_guard<std::mutex> lock(s_fb2.mx);
+      Display2Close();
+      s_fb2.path = g.stage + "/dump/padfb2";
+      s_fb2.notBefore = g.startWall - 2;
+      s_fb2.nextTryMs = 0;
+   }
    g.nextAttachMs = 0;
    g.started = true;
    g.audioStop.store(false);
@@ -1348,6 +1423,43 @@ int spike2_read_memory(unsigned address, unsigned char* buffer, int size)
    iovec local = { buffer, (size_t)size };
    iovec remote = { reinterpret_cast<void*>((uintptr_t)address), (size_t)size };
    return process_vm_readv(pid, &local, 1, &remote, 1, 0) == (ssize_t)size ? size : 0;
+}
+
+int spike2_display2_size(unsigned* width, unsigned* height)
+{
+   const std::lock_guard<std::mutex> lock(s_fb2.mx);
+   if (!Display2Map() || __atomic_load_n(reinterpret_cast<const uint32_t*>(s_fb2.p) + 6, __ATOMIC_RELAXED) == 0)
+      return 0;
+   if (width)
+      *width = s_fb2.width;
+   if (height)
+      *height = s_fb2.height;
+   return 1;
+}
+
+int spike2_display2_copy(unsigned char* rgba, unsigned pitch, unsigned width, unsigned height, unsigned* serial)
+{
+   const std::lock_guard<std::mutex> lock(s_fb2.mx);
+   if (!rgba || !serial || !Display2Map() || width != s_fb2.width || height != s_fb2.height || pitch < width * 4)
+      return 0;
+   const uint32_t* const head = reinterpret_cast<const uint32_t*>(s_fb2.p);
+   const uint8_t* const px = s_fb2.p + kFb2Head;
+   // The host writes a frame in under a millisecond, thirty times a second: a copy that met it is made once
+   // more, and a second meeting leaves the caller the frame it has
+   for (int attempt = 0; attempt < 2; attempt++) {
+      const uint32_t gen = __atomic_load_n(head + 5, __ATOMIC_ACQUIRE), frames = __atomic_load_n(head + 6, __ATOMIC_RELAXED);
+      if (gen & 1)
+         continue;
+      if (frames == 0 || frames == *serial)
+         return 0;
+      for (unsigned y = 0; y < height; y++)
+         memcpy(rgba + (size_t)y * pitch, px + (size_t)y * width * 4, (size_t)width * 4);
+      if (__atomic_load_n(head + 5, __ATOMIC_ACQUIRE) == gen) {
+         *serial = frames;
+         return 1;
+      }
+   }
+   return 0;
 }
 
 void spike2_stop(void)

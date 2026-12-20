@@ -124,6 +124,15 @@ int spike2_get_mech(int number);
    be read (no game yet, an address the game has not mapped). One system call, no lock, any thread */
 int spike2_read_memory(unsigned address, unsigned char *buffer, int size);
 
+/* The machine's other display, where a title has one (Star Wars' playfield LCD, 480x272): the picture the
+   game composes for the CPU board's second output, at the panel's size, as the LCD host hands it out.
+   spike2_display2_size: 1 and the size once the game has drawn a frame there. spike2_display2_copy: when
+   the newest frame is not the one *serial names, copies it (R G B A, top row first, pitch bytes a row),
+   sets *serial and returns 1; 0 when there is none, no newer one, or the size is not the display's. Made
+   for a render thread, each frame: one short lock of its own and one copy, no wait for the game */
+int spike2_display2_size(unsigned *width, unsigned *height);
+int spike2_display2_copy(unsigned char *rgba, unsigned pitch, unsigned width, unsigned height, unsigned *serial);
+
 /* 1 if the map says the table's own sound of that name stays silent ("mute <name>": the machine
    plays its own music and voices, and a table made for another ROM still carries that ROM's) */
 int spike2_sound_muted(const char *name);
