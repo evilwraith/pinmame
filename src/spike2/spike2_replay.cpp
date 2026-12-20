@@ -182,6 +182,17 @@ int boards(int argc, char **argv)
 int main(int argc, char **argv)
 {
 	if (argc >= 4 && !std::strcmp(argv[1], "boards")) return boards(argc, argv);
+	if (argc >= 3 && !std::strcmp(argv[1], "panels")) { // the panels a game program sets the timing of (spike2_read_panel)
+		for (int i = 2; i < argc; i++) {
+			unsigned w = 0, h = 0, w2 = 0, h2 = 0;
+			const bool lcd = spike2_read_panel(argv[i], "/dev/fb0", w, h), other = spike2_read_panel(argv[i], "/dev/fb2", w2, h2);
+			std::printf("%s:", argv[i]);
+			if (lcd) std::printf(" fb0 %ux%u", w, h);
+			if (other) std::printf(" fb2 %ux%u", w2, h2);
+			std::printf("%s\n", lcd || other ? "" : " no panel record");
+		}
+		return 0;
+	}
 	if (argc < 3) { std::fprintf(stderr, "usage: spike2_replay <bus.rec> <node list> [-v]\n"); return 2; }
 	bool verbose = false, seeded = false;
 	spike2_devices dev;

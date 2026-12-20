@@ -159,6 +159,13 @@ struct spike2_vpmu::impl
 	spike2_devices::handle bus, spi, i2c[16];
 	std::function<void(const std::string &)> log;
 	unsigned long long writes = 0, reads = 0, bytes_in = 0, bytes_out = 0, waits = 0, faults = 0;
+	// A pinnode's quadrature counter (bus command 0x60; Batman 66's Batmobile spinner): the game asks for the
+	// count when it sees one of the counter's two inputs change, and nothing else shows what it was told.
+	// Counted here, and the first answers that are not 0 said in the log
+	bool quad_asked = false;
+	uint8_t quad_frame[8] = {};
+	unsigned long long quad_queries = 0, quad_counted = 0;
+	unsigned quad_said = 0;
 };
 
 spike2_vpmu::spike2_vpmu() : m(new impl) {}
@@ -209,6 +216,11 @@ long spike2_vpmu::bus_write(int tid, uint32_t buf, uint32_t len, uint64_t now_ns
 {
 	uint64_t wait = 0;
 	std::string note;
+	// one frame a write: [0x80 | node][length][command][data ...][checksum][answer's length]
+	if (len >= 6 && len <= sizeof(m->quad_frame) && task_read(tid, buf, m->quad_frame, len) && (m->quad_frame[0] & 0x80) && m->quad_frame[2] == 0x60) {
+		m->quad_asked = true;
+		m->quad_queries++;
+	}
 	m->mem.task = tid;
 	const int32_t r = m->dev.write(m->bus, buf, len, now_ns, wait, note);
 	m->mem.commit();
@@ -233,6 +245,22 @@ long spike2_vpmu::bus_read(int tid, uint32_t buf, uint32_t len, uint64_t now_ns,
 	m->reads++;
 	if (r == spike2_devices::EMPTY) return 0;
 	if (r > 0 && !wrote) { m->faults++; return -EFAULT; }
+	if (r > 0 && m->quad_asked) {
+		m->quad_asked = false;
+		uint8_t answer[4] = {};
+		if (task_read(tid, buf, answer, std::min<uint32_t>(uint32_t(r), sizeof(answer))) && answer[0]) {
+			const int count = int8_t(answer[0]);
+			m->quad_counted += unsigned(count < 0 ? -count : count);
+			if (m->quad_said < 12 && m->log) {
+				m->quad_said++;
+				char text[160];
+				snprintf(text, sizeof(text), "node bus: node %d quadrature counter %d (inputs %d and %d) answered %d: query %llu, %llu steps counted so far%s",
+					m->quad_frame[0] & 0x7f, m->quad_frame[5], m->quad_frame[3], m->quad_frame[4], count, m->quad_queries, m->quad_counted,
+					m->quad_said == 12 ? " (the last one said)" : "");
+				m->log(text);
+			}
+		}
+	}
 	if (r > 0) m->bytes_out += unsigned(r);
 	else if (r < 0) m->faults++;
 	return r;
@@ -341,5 +369,10 @@ std::string spike2_vpmu::report(uint64_t now_ns)
 	snprintf(text, sizeof(text), "%llu writes (%llu bytes), %llu reads (%llu bytes), %llu waits, %llu faults; %zu switches, %zu coils, %zu LED channels;%s",
 		m->writes, m->bytes_in, m->reads, m->bytes_out, m->waits, m->faults, m->dev.switches().size(), m->dev.coils().size(), m->dev.leds().size(),
 		mechs.empty() ? " no mech yet" : mechs.c_str());
-	return text;
+	std::string all = text;
+	if (m->quad_queries) {
+		snprintf(text, sizeof(text), "; %llu quadrature queries, %llu steps counted", m->quad_queries, m->quad_counted);
+		all += text;
+	}
+	return all;
 }

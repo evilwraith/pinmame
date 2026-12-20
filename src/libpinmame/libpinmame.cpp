@@ -4427,6 +4427,35 @@ PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int 
 #endif
 }
 
+PINMAMEAPI int PinmameGetSpike2Display2Size(int* const p_width, int* const p_height)
+{
+#if HAS_SPIKE2
+	unsigned width = 0, height = 0;
+	if (!spike2_display2_size(&width, &height))
+		return 0;
+	if (p_width)
+		*p_width = (int)width;
+	if (p_height)
+		*p_height = (int)height;
+	return 1;
+#else
+	(void)p_width; (void)p_height;
+	return 0;
+#endif
+}
+
+PINMAMEAPI int PinmameCopySpike2Display2(uint8_t* const p_rgba, const int pitch, const int width, const int height, uint32_t* const p_serial)
+{
+#if HAS_SPIKE2
+	if (pitch <= 0 || width <= 0 || height <= 0)
+		return 0;
+	return spike2_display2_copy(p_rgba, (unsigned)pitch, (unsigned)width, (unsigned)height, p_serial);
+#else
+	(void)p_rgba; (void)pitch; (void)width; (void)height; (void)p_serial;
+	return 0;
+#endif
+}
+
 PINMAMEAPI int PinmameIsSpike2SoundMuted(const char* const p_name)
 {
 #if HAS_SPIKE2

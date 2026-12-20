@@ -300,3 +300,55 @@ bool spike2_read_boards(const std::string &game, const std::string &hexdir, spik
 	if (out.boards.empty()) { error = game + ": no node board with firmware in " + hexdir; return false; }
 	return true;
 }
+
+bool spike2_read_panel(const std::string &game, const char *device, unsigned &width, unsigned &height)
+{
+	image im;
+	{
+		std::ifstream in(game, std::ios::binary | std::ios::ate);
+		if (!in) return false;
+		const std::streamoff size = in.tellg();
+		if (size <= 0) return false;
+		im.b.resize(size_t(size));
+		in.seekg(0);
+		if (!in.read(reinterpret_cast<char *>(im.b.data()), size)) return false;
+	}
+	std::string error;
+	if (!load_segments(im, error)) return false;
+	const uint8_t *const rx = im.b.data() + im.rx.off;
+	const void *const hit = memmem(rx, im.rx.size, device, std::strlen(device) + 1);
+	if (!hit) return false;
+	const uint32_t text = im.rx.va + uint32_t(static_cast<const uint8_t *>(hit) - rx);
+
+	// Every address a movw/movt pair builds (ARM, always: movw 0xE30xxxxx, movt 0xE34xxxxx; a movt completes
+	// the last movw of its register within 16 instructions)
+	struct pair { uint32_t at, reg, value; };
+	std::vector<pair> r0, r1;
+	struct { uint32_t at, imm; bool set; } low[16] = {};
+	const uint32_t words = im.rx.size / 4;
+	for (uint32_t i = 0; i < words; i++) {
+		const uint32_t w = im.u32(size_t(im.rx.off) + size_t(i) * 4), reg = (w >> 12) & 15, imm = ((w >> 4) & 0xF000) | (w & 0xFFF);
+		if ((w & 0xFFF00000) == 0xE3000000) low[reg] = { i, imm, true };
+		else if ((w & 0xFFF00000) == 0xE3400000 && low[reg].set && i - low[reg].at <= 16) {
+			const uint32_t value = imm << 16 | low[reg].imm;
+			low[reg].set = false;
+			if (reg == 0 && value == text) r0.push_back({ i, reg, value });
+			else if (reg == 1 && (image::in(value, im.rx) || image::in(value, im.rw))) r1.push_back({ i, reg, value });
+		}
+	}
+	for (const pair &site : r0) {
+		// the nearest record, not the last in the window: the two calls stand back to back
+		const pair *best = nullptr;
+		for (const pair &c : r1) {
+			const uint32_t d = c.at > site.at ? c.at - site.at : site.at - c.at;
+			if (d <= 10 && (!best || d < (best->at > site.at ? best->at - site.at : site.at - best->at))) best = &c;
+		}
+		if (!best) continue;
+		const segment &seg = image::in(best->value, im.rx) ? im.rx : im.rw;
+		if (best->value - seg.va + 44 > seg.size) continue;
+		const size_t rec = image::at(best->value, seg);
+		const uint32_t x = im.u32(rec + 16), y = im.u32(rec + 32);
+		if (x >= 100 && x <= 8192 && y >= 100 && y <= 8192) { width = x, height = y; return true; }
+	}
+	return false;
+}
