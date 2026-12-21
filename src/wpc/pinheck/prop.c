@@ -421,6 +421,7 @@ static int cpus_allowed(void)
 	for (; pm; pm &= pm - 1) n++;
 	return n;
 }
+static void fast_cores(const char * const name) { (void)name; } /* (see the other branch) */
 static void worker_loop(void *arg);
 static unsigned __stdcall os_entry(void *arg) { worker_loop(arg); return 0; }
 /* CRT thread start, at the emulation thread's priority */
@@ -460,6 +461,9 @@ static void os_head_moved(prop_os * const o) { SetEvent(o->sev); }
 #else
 #include <pthread.h>
 #include <sched.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 typedef struct prop_os { pthread_t th; pthread_mutex_t m; pthread_cond_t c, sc; int wake; } prop_os;
 static unsigned get_acq(volatile unsigned *v) { return __atomic_load_n(v, __ATOMIC_ACQUIRE); }
@@ -498,8 +502,44 @@ static int cpus_allowed(void)
 	return 2;
 #endif
 }
+/* On a CPU with cores of two speeds (the RK3588 of the AtGames cabinets: four Cortex-A76 and four A55 a third as fast)
+   the kernel moves a thread that is not busy all the time to the slow cores for stretches, and at real speed this
+   machine's three threads (the PIC32's, the Propeller's worker, the scan cog's) are each busy half to three quarters
+   of the time: beside a table that renders, America's Most Haunted's sound ran dry a tenth of the time with a ball
+   in play, and half as often once the three were kept to the fast cores by hand. The calling thread is kept to the
+   fastest cores it is allowed on, when there are at least three of them and slower ones as well; name: for top. */
+static void fast_cores(const char * const name)
+{
+#ifdef __linux__
+	cpu_set_t allowed, fast;
+	int cap[64], n, top = 0, slower = 0, nf = 0;
+	if (name) prctl(PR_SET_NAME, name, 0, 0, 0);
+	if (sched_getaffinity(0, sizeof(allowed), &allowed)) return;
+	for (n = 0; n < 64; n++) {
+		char path[64];
+		FILE *f;
+		cap[n] = 0;
+		if (!CPU_ISSET(n, &allowed)) continue;
+		sprintf(path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", n);
+		f = fopen(path, "r");
+		if (!f) return; /* no capacities: the cores are alike */
+		if (fscanf(f, "%d", &cap[n]) != 1) cap[n] = 0;
+		fclose(f);
+		if (cap[n] > top) top = cap[n];
+	}
+	CPU_ZERO(&fast);
+	for (n = 0; n < 64; n++) {
+		if (!cap[n]) continue;
+		if (cap[n] * 10 >= top * 9) { CPU_SET(n, &fast); nf++; }
+		else slower = 1;
+	}
+	if (slower && nf >= 3) sched_setaffinity(0, sizeof(fast), &fast);
+#else
+	(void)name;
+#endif
+}
 static void worker_loop(void *arg);
-static void *os_entry(void *arg) { worker_loop(arg); return NULL; }
+static void *os_entry(void *arg) { fast_cores("pinheck-prop"); worker_loop(arg); return NULL; }
 static int os_start(prop_os * const o, void *arg)
 {
 	pthread_mutex_init(&o->m, NULL);
@@ -770,6 +810,8 @@ int prop_start_thread(pinheck_prop * const p)
 	if (!w) return -1;
 	p->worker = w;
 	p->owner = self_id();
+	/* (the PIC32's thread, which calls this, as well) */
+	fast_cores(NULL);
 	if (os_start(&w->os, p)) {
 		free(w);
 		p->worker = NULL;
@@ -859,6 +901,7 @@ static void *lz_entry(void *arg)
 	prop_lazy * const z = (prop_lazy *)arg;
 	unsigned h = 0, idle = 0;
 	uint64_t t0 = 0;
+	fast_cores("pinheck-scan");
 	for (;;) {
 		const unsigned t = get_acq(&z->tail);
 		if (h == t) {
