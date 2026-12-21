@@ -22,7 +22,7 @@ enum { EV_NONE, EV_HUB, EV_EXEC, EV_DONE, EV_WAITPIN, EV_RESTART, EV_SLEEP };
 #define P8_INLINE static
 #define P8_COLD static
 #endif
-enum { LOOP_SEARCH, LOOP_RECORD, LOOP_SLEEP };
+enum { LOOP_SEARCH, LOOP_RECORD, LOOP_SLEEP, LOOP_LEARN }; /* LEARN: on the plain path for the Spin runner (p8x32a_spin.inc) */
 /* p8x32a_loop.dirty: DIRTY_REG a register changed (complete(), logged by spin_log), which a Spin loop may do within an iteration;
    DIRTY_IO anything else, also register writes on the paths that only run while searching (run_local, event_run, the JIT) */
 enum { DIRTY_IO = 1, DIRTY_REG = 2 }; // leave IO at 1!
@@ -132,8 +132,27 @@ P8_INLINE void jit_write(p8x32a * const p, const int n, const unsigned s, const 
 
 P8_COLD void lazy_run(p8x32a *p, uint64_t t);
 static void lazy_exit(p8x32a *p);
+/* the Spin runner's recorder (p8x32a_spin.inc) */
+static void sp_rec_exec(p8x32a *p, int n, uint64_t t0);
+static void sp_rec_hub(p8x32a *p, int n, uint32_t a, uint32_t q);
+/* the runner's reads ahead: a write of sz bytes at hub address a at time h by cog n; cog n's own are dropped */
+P8_COLD void sp_ah_write(p8x32a *p, int n, unsigned a, unsigned sz, uint64_t h);
+static void sp_ah_drop(p8x32a *p, int n);
+#define SP_AH_WRITE(p, n, a, sz, h) do { if ((p)->sp_nah && (p)->sp_ahl[(a) >> 2]) sp_ah_write((p), (n), (a), (sz), (h)); } while (0)
 /* the lazy cog catches up to t */
 #define lazy_catch(p, t) do { if ((p)->lz_on && (t) > (p)->lz_at) lazy_run((p), (t)); } while (0)
+
+/* the lazy cog comes back from the chip it ran on (bus.away_start): its state is here again */
+static void lazy_home(p8x32a * const p)
+{
+	if (!p->lz_away) return;
+	p->lz_away = 0;
+	p->bus.away_back(p->bus.ctx);
+	/* called back soon after it went: it stays longer before it goes again */
+	p->lz_wait_away = p->now - p->lz_went >= (1u << 24) ? 1u << 16 : p->lz_wait_away < (1u << 24) ? p->lz_wait_away * 2 : p->lz_wait_away;
+	if (!p->lz_wait_away) p->lz_wait_away = 1u << 16;
+	p->lz_back = p->now + p->lz_wait_away;
+}
 
 /* a hub write at h: journal the replaced bytes for the lazy cog */
 P8_COLD void lazy_write(p8x32a * const p, const unsigned ha, const unsigned sz, const uint32_t v, const uint64_t h)
@@ -141,6 +160,11 @@ P8_COLD void lazy_write(p8x32a * const p, const unsigned ha, const unsigned sz, 
 	unsigned k;
 	for (k = 0; k < sz; k++)
 		if (p->hub[ha + k] != (uint8_t)(v >> (8 * k))) break;
+	/* away, it journals for itself and keeps its own hub RAM: it needs every write that changes a byte */
+	if (p->lz_away) {
+		if (k != sz) p->bus.away_write(p->bus.ctx, ha, sz, v, h);
+		return;
+	}
 	if (k == sz || h - 1 <= p->lz_at) return;
 	if (p->jn_off || p->jn == P8X32A_JN) {
 		if (!p->jn_off) p->jn_full++;
@@ -313,6 +337,7 @@ uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir)
 {
 	uint32_t o = 0, d = 0;
 	int n;
+	lazy_home(p);
 	lazy_catch(p, t);
 	if (p->lz_on) o = regval(&p->lz_reg, t) & p->lz_pins;
 	for (n = 0; n < 8; n++) {
@@ -460,6 +485,7 @@ static void flush(p8x32a * const p, const uint64_t t)
 P8_COLD uint32_t ina_lazy(p8x32a * const p, const uint64_t t)
 {
 	uint32_t ext;
+	lazy_home(p);
 	lazy_catch(p, t);
 	flush(p, t);
 	ext = p->bus.pins_in ? p->bus.pins_in(p->bus.ctx, t) : 0;
@@ -959,7 +985,7 @@ static void loop_in(p8x32a * const p, const int n, const unsigned op, const uint
 {
 	p8x32a_loop * const l = &p->loop[n];
 	const uint32_t mask = (op == 0x18 || op == 0x19) ? d : 0xFFFFFFFFu;
-	if (l->nin == 4 || l->spin) { l->dirty |= DIRTY_IO; return; }
+	if (l->nin == 4 || l->spin == 1) { l->dirty |= DIRTY_IO; return; }
 	l->in_mask[l->nin] = mask;
 	l->in_val[l->nin++] = s & mask;
 }
@@ -968,7 +994,7 @@ static void loop_in(p8x32a * const p, const int n, const unsigned op, const uint
 static void loop_edge(p8x32a * const p, const int n, const unsigned head, const uint64_t t)
 {
 	p8x32a_loop * const l = &p->loop[n];
-	if (l->spin) return;
+	if (l->spin || l->state == LOOP_LEARN) return;
 	if (l->state == LOOP_RECORD) {
 		if (head == l->head || l->nins > P8X32A_PAT / 2) { l->edge = 1; l->edge_head = (uint16_t)head; l->edge_t = t; }
 		return;
@@ -1002,6 +1028,23 @@ static int spin_at_fetch(const p8x32a_cog * const c)
 	return c->ev == EV_HUB && ((c->p - 1) & 511) == SPIN_FETCH && c->i == SPIN_FETCH_WORD && c->run && (c->ptr & 0x3FFF) == SPIN_PTR;
 }
 
+/* A PASM loop that moves registers on its way round (an idle FullDuplexSerial steps a pointer through its buffer
+   indices, 12 instructions and two hub reads an iteration) is never clean for loop_edge. It is recorded like a Spin
+   loop instead (p8x32a_loop.spin = 2): from one wait for a hub slot to the next wait at the same instruction, the
+   register writes logged, and it sleeps if the cog RAM is then as it was and nothing changed outside the cog. Unlike
+   a Spin loop it may read INA, as a polling loop does. */
+static int pasm_at_hub(const p8x32a_cog * const c)
+{
+	return c->ev == EV_HUB && c->run && OP(c->i) <= 2 && (c->ptr & 0x3FFF) != SPIN_PTR;
+}
+
+/* is the cog back at the event its recording began with */
+static int spin_at_head(const p8x32a_cog * const c, const p8x32a_loop * const l, const p8x32a_spin * const sp)
+{
+	if (l->spin == 2) return pasm_at_hub(c) && ((c->p - 1) & 511) == sp->head;
+	return spin_at_fetch(c) && (uint16_t)c->ram[SPIN_PCURR] == sp->head;
+}
+
 static void spin_fail(p8x32a * const p, const int n)
 {
 	p8x32a_spin * const sp = &p->spin[n];
@@ -1023,13 +1066,14 @@ static void spin_log(p8x32a * const p, const int n, const unsigned r, const uint
 	sp->log_e[sp->nlog++] = (uint16_t)l->nsnap;
 }
 
-/* at a fetch while searching */
+/* at a fetch, or a PASM cog's wait for a hub slot, while searching */
 static void spin_search(p8x32a * const p, const int n)
 {
 	p8x32a_cog * const c = &p->cog[n];
 	p8x32a_loop * const l = &p->loop[n];
 	p8x32a_spin * const sp = &p->spin[n];
-	const uint16_t pc = (uint16_t)c->ram[SPIN_PCURR];
+	const int pasm = !spin_at_fetch(c);
+	const uint16_t pc = pasm ? (uint16_t)((c->p - 1) & 511) : (uint16_t)c->ram[SPIN_PCURR];
 	int k;
 	if (sp->skip) { sp->skip--; return; }
 	if (p->lz_on && n == p->lz) return;
@@ -1042,7 +1086,7 @@ static void spin_search(p8x32a * const p, const int n)
 	}
 	loop_reset(l);
 	l->state = LOOP_RECORD;
-	l->spin = 1;
+	l->spin = pasm ? 2 : 1;
 	l->nsnap = 1;
 	l->nin = 0;
 	sp->head = pc;
@@ -1059,9 +1103,10 @@ static void spin_post(p8x32a * const p, const int n)
 	p8x32a_loop * const l = &p->loop[n];
 	p8x32a_spin * const sp = &p->spin[n];
 	if ((l->dirty & DIRTY_IO) || c->ev == EV_NONE || c->ev == EV_RESTART) { spin_fail(p, n); return; }
-	if (spin_at_fetch(c) && (uint16_t)c->ram[SPIN_PCURR] == sp->head) {
+	if (spin_at_head(c, l, sp)) {
 		const uint64_t per = c->ev_t - sp->snap_t[0];
-		int same;
+		uint32_t m = 0;
+		int same, k;
 		if (!per || per % 16 || memcmp(c->ram, sp->ram0, sizeof(sp->ram0))) { spin_fail(p, n); return; }
 		c->ev_t -= per;
 		c->t0 -= per;
@@ -1071,9 +1116,13 @@ static void spin_post(p8x32a * const p, const int n)
 		c->t0 += per;
 		c->latch += per;
 		if (!same || !loop_same(p, n, p->now)) { spin_fail(p, n); return; }
+		/* the pins it reads wake it, as they wake a polling loop */
+		for (k = 0; k < l->nin; k++) m |= l->in_mask[k];
+		m = (m & ~p->bus.pure_in) ? 0xFFFFFFFFu : m;
+		if (p->lz_on && (m & p->lz_pins)) { spin_fail(p, n); return; }
 		sp->fails = 0;
 		l->period = per;
-		l->wake = 0;
+		l->wake = m;
 		l->t0 = c->ev_t;
 		l->state = LOOP_SLEEP;
 		p->sleepers |= (uint8_t)(1u << n);
@@ -1140,6 +1189,8 @@ static void loop_post(p8x32a * const p, const int n)
 static void idle(p8x32a * const p, const int n)
 {
 	p8x32a_cog * const c = &p->cog[n];
+	p->spinrun &= (uint8_t)~(1u << n);
+	if (p->sp[n].nah) sp_ah_drop(p, n);
 	if (c->restart_at != P8X32A_NEVER) { c->ev = EV_RESTART; c->ev_t = c->restart_at + 2; }
 	else c->ev = EV_NONE;
 }
@@ -1248,6 +1299,7 @@ static void sys(p8x32a * const p, const int n, const uint64_t h)
 	case 0:
 		p->cfg = (uint8_t)dc;
 		/* send the lazy cog's earlier pin changes before the host retimes */
+		lazy_home(p);
 		lazy_catch(p, h);
 		if (p->bus.clkset) p->bus.clkset(p->bus.ctx, h + 1, p->cfg);
 		/* the host may retime its queued edges: sleepers re-check */
@@ -1305,6 +1357,7 @@ static void do_hub(p8x32a * const p, const int n)
 			const uint32_t v = c->d;
 			const unsigned sz = op == 2 ? 4 : op == 1 ? 2 : 1, ha = a & ~(sz - 1);
 			CHK_WRITE(ha, sz, h);
+			SP_AH_WRITE(p, n, ha, sz, h);
 			if (p->lz_on) lazy_write(p, ha, sz, v, h);
 			if (hub_store(p, ha, sz, v)) {
 				p->loop[n].dirty |= DIRTY_IO;
@@ -1313,6 +1366,7 @@ static void do_hub(p8x32a * const p, const int n)
 		}
 		q = op == 2 ? w : op == 1 ? (w >> ((a & 2) * 8)) & 0xFFFF : (w >> ((a & 3) * 8)) & 0xFF;
 		if (p->loop[n].state == LOOP_RECORD) loop_hub_access(p, n, a, op);
+		else if (p->sp[n].rec) sp_rec_hub(p, n, a, q);
 	}
 	if (m3 >= c->disable_at) { idle(p, n); return; }
 	complete(p, n, m3, q, p->sys_c);
@@ -1369,6 +1423,7 @@ static void exec(p8x32a * const p, const int n)
 	c->cond = (uint8_t)(((COND(i) >> ((c->c << 1) | c->z)) & 1) && !c->cancel);
 	c->s = FIM(i) ? SRC(i) : SRC(i) == 0x1F2 ? ina(p, t2, (op == 0x18 || op == 0x19) ? c->ram[DST(i)] : 0xFFFFFFFFu) : sread(p, n, SRC(i), t2);
 	c->d = c->ram[DST(i)];
+	if (p->sp[n].rec) sp_rec_exec(p, n, t0);
 	if (!c->run || (c->cond && (op == 3 || op >= 0x3C)) || (!FIM(i) && (SRC(i) == 0x1F1 || SRC(i) == 0x1FC || SRC(i) == 0x1FD)))
 		p->loop[n].dirty |= DIRTY_IO;
 	else if (!FIM(i) && SRC(i) == 0x1F2 && p->loop[n].state == LOOP_RECORD)
@@ -1415,8 +1470,12 @@ static void restart(p8x32a * const p, const int n)
 	c->c = c->z = c->cancel = c->run = 0;
 	c->disable_at = P8X32A_NEVER;
 	c->restart_at = P8X32A_NEVER;
+	p->spinrun &= (uint8_t)~(1u << n);
+	p->sp[n].rec = 0;
 	exec(p, n);
 }
+
+#include "p8x32a_spin.inc"
 
 /* an instruction touching nothing other cogs or the pins can see */
 static int local(const p8x32a_cog * const c)
@@ -1462,6 +1521,9 @@ static void dec_fill(p8x32a_dec * const e, const uint32_t i)
 	if (op <= 2 && FWR(i) && !FWC(i)) e->fl |= F_HUBRD;
 	/* as p8x32a_jit_build takes it */
 	e->jh = (uint8_t)(op <= 2 && !FWC(i) && (FIM(i) || SRC(i) <= 0x1F0) && (!FWR(i) || DST(i) < 0x1F0));
+	/* and a write to a counter or pin register by a plain instruction (the translator asks st.evfn, st.spwfn) */
+	if (FWR(i) && DST(i) >= 0x1F4 && ((op >= 0x08 && op <= 0x0E) || (op >= 0x14 && op <= 0x16) || (op >= 0x18 && op <= 0x21) || op == 0x28) &&
+	    (FIM(i) || SRC(i) < 0x1F0)) e->jh = 1;
 }
 
 /* do_hub + complete for cog n's hub op i at h; returns fl (Z bit 0, C bit 1) */
@@ -1476,6 +1538,7 @@ static unsigned hub_rw(p8x32a * const p, const int n, const uint32_t i, const ui
 	if (!FWR(i) && a < 0x8000) {
 		const unsigned sz = op == 2 ? 4 : op == 1 ? 2 : 1, ha = a & ~(sz - 1);
 		CHK_WRITE(ha, sz, h);
+		SP_AH_WRITE(p, n, ha, sz, h);
 		if (p->lz_on) lazy_write(p, ha, sz, d, h);
 		if (hub_store(p, ha, sz, d)) {
 			l->dirty |= DIRTY_IO;
@@ -1566,6 +1629,36 @@ static uint32_t jit_hub(p8x32a_jst * const st)
 	return hub_rw(p, n, st->hi, st->hs, st->hd, st->latch + 2, st->latch + 4, st->fl);
 }
 
+/* a translated block's read of INA, as event_run reads it */
+static uint32_t jit_ina(p8x32a_jst * const st)
+{
+	p8x32a * const p = (p8x32a *)st->chip;
+	const uint64_t now = st->hlatch;
+	if (*st->pgen != st->gen || p->stop || st->loop->state != LOOP_SEARCH) return 0;
+	if (((now << 4) | 8 | (uint64_t)st->n) >= st->lim || now + 2 >= st->dis) return 0;
+	p->now = now;
+	st->hs = ina(p, now, st->hd);
+	return 1;
+}
+
+/* a translated block's write to a counter or pin register, as event_run makes it: may it run now; the write */
+static uint32_t jit_ev(p8x32a_jst * const st)
+{
+	p8x32a * const p = (p8x32a *)st->chip;
+	const uint64_t now = st->hlatch;
+	if (*st->pgen != st->gen || p->stop || st->loop->state != LOOP_SEARCH) return 0;
+	if (((now << 4) | 8 | (uint64_t)st->n) >= st->lim || now + 2 >= st->dis) return 0;
+	p->now = now;
+	return 1;
+}
+
+static uint32_t jit_spw(p8x32a_jst * const st)
+{
+	special_write((p8x32a *)st->chip, (int)st->n, st->hd, st->hs, st->hlatch + 1);
+	st->loop->dirty |= DIRTY_IO;
+	return 0;
+}
+
 #ifdef P8X32A_CHECK
 static void jit_chk(p8x32a_jst * const st)
 {
@@ -1639,6 +1732,9 @@ static int run_local(p8x32a * const p, const int n, const uint64_t t, const uint
 	st.n = (unsigned)n;
 	st.chip = p;
 	st.hubfn = jit_hub;
+	st.inafn = jit_ina;
+	st.evfn = jit_ev;
+	st.spwfn = jit_spw;
 	st.pnow = &p->now;
 #ifdef P8X32A_CHECK
 	st.chkfn = jit_chk;
@@ -1687,7 +1783,9 @@ static int run_local(p8x32a * const p, const int n, const uint64_t t, const uint
 		}
 		if (!lb && e->word != ix) dec_fill(e, ix);
 		/* event instructions are never translated */
-		if (lb || (p->jit_build && !(fl & 4) && (e->kind != K_NL || (p->lz_on && n == p->lz ? e->fl & (F_OUTA | F_HUBRD) : e->jh)) && !(e->fl & F_INA))) {
+		/* (an unconditional read of INA may be in a block: the translator asks jit_ina; one that cannot gives no block) */
+		if (lb || (p->jit_build && !(fl & 4) && (e->kind != K_NL || (p->lz_on && n == p->lz ? e->fl & (F_OUTA | F_HUBRD) : e->jh)) &&
+		    (!(e->fl & F_INA) || (e->cond == 15 && e->kind != K_NL && !(p->lz_on && n == p->lz))))) {
 			const unsigned a = (pc - 1) & 511;
 			p8x32a_jblk *b = lb ? lb : jit_get(p, n, a, ix);
 			unsigned k;
@@ -1960,6 +2058,11 @@ P8_COLD void lazy_run(p8x32a * const p, const uint64_t t)
 {
 	p8x32a_cog * const c = &p->cog[p->lz];
 	const uint64_t now = p->now;
+	if (p->lz_away) {
+		p->bus.away_until(p->bus.ctx, t);
+		p->lz_at = p->lz_to = t;
+		return;
+	}
 	p->lz_to = t;
 	lazy_due(p, t);
 	c->ev_t = p->lz_evt;
@@ -1989,6 +2092,7 @@ static void lazy_exit(p8x32a * const p)
 {
 	p8x32a_cog * const c = &p->cog[p->lz];
 	int k;
+	lazy_home(p);
 	lazy_catch(p, p->now);
 	flush(p, p->now);
 	for (k = 0; k < p->lz_nh; k++) add_pending(p, p->lz_ht[k], p->lz_pins, P8X32A_PEND_COG(p->lz));
@@ -2053,8 +2157,78 @@ static void lazy_try(p8x32a * const p, const uint64_t t)
 		c->outa.prev = c->outa.cur = 0;
 		jit_drop(p, n);
 		if (p->bus.lazy) p->bus.lazy(p->bus.ctx, t, g, p->lz_out, g);
+		if (p->bus.away_start && p->bus.away_start(p->bus.ctx)) { p->lz_away = 1; p->lz_went = t; }
 		return;
 	}
+}
+
+/* ---- the lazy cog on a chip of its own ---- */
+
+void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void *jit, p8x32a_jit_fn jit_build, int again)
+{
+	int n, k;
+	if (again) {
+		/* all but the translator's tables, which are away's own; the changed-word history is the cog's */
+		memcpy(away, p, offsetof(p8x32a, jit_build));
+		memcpy(away->jvar[p->lz], p->jvar[p->lz], sizeof(away->jvar[0]));
+		away->bus = *bus;
+		away->lz_away = 0;
+		away->spinrun = 0;
+		return;
+	}
+	memcpy(away, p, sizeof(*away));
+	away->bus = *bus;
+	away->jit = jit;
+	away->jit_build = jit_build;
+	away->lz_away = 0;
+	away->sp_on = 0;
+	away->sp_window = away->sp_nah = 0;
+	away->spinrun = 0;
+	away->sp_dump = NULL;
+	/* p's blocks are p's translator's */
+	memset(away->jblk, 0, sizeof(away->jblk));
+	memset(away->jlink, 0, sizeof(away->jlink));
+	memset(away->jcode, 0, sizeof(away->jcode));
+	memset(away->jres, 0, sizeof(away->jres));
+	for (n = 0; n < 8; n++)
+		for (k = 0; k < 512; k++) away->jlink[n][k].len = ~0u;
+}
+
+void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h)
+{
+	lazy_write(away, a, sz, v, h);
+	hub_store(away, a, sz, v);
+}
+
+void p8x32a_lazy_until(p8x32a *away, uint64_t t)
+{
+	lazy_catch(away, t);
+}
+
+void p8x32a_lazy_take(p8x32a *p, const p8x32a *away)
+{
+	const int n = away->lz;
+	p->cog[n] = away->cog[n];
+	p->lz_nh = away->lz_nh;
+	p->lz_out = away->lz_out;
+	memcpy(p->lz_hout, away->lz_hout, sizeof(p->lz_hout));
+	memcpy(p->lz_ht, away->lz_ht, sizeof(p->lz_ht));
+	p->lz_reg = away->lz_reg;
+	p->lz_at = away->lz_at;
+	p->lz_to = away->lz_to;
+	p->lz_evt = away->lz_evt;
+	p->jn = away->jn;
+	memcpy(p->jn_sz, away->jn_sz, sizeof(p->jn_sz));
+	memcpy(p->jn_old, away->jn_old, sizeof(p->jn_old));
+	memcpy(p->jn_a, away->jn_a, sizeof(p->jn_a));
+	memcpy(p->jn_t, away->jn_t, sizeof(p->jn_t));
+	memcpy(p->jmap, away->jmap, sizeof(p->jmap));
+	p->jn_full += away->jn_full - p->jn_full;
+	p->jn_writes = away->jn_writes;
+	/* the blocks it ran were the other translator's: this one's are made again as they are met */
+	memcpy(p->jvar[n], away->jvar[n], sizeof(p->jvar[n]));
+	jit_drop(p, n);
+	p->jres[n] = NULL;
 }
 
 /* scheduling key: earliest event, then hub events, then lowest cog */
@@ -2094,7 +2268,8 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 		gen = p->sched_gen;
 	again:
 		p->now = b->ev_t;
-		if (b->ev == EV_HUB) {
+		if (p->spinrun >> best & 1) sp_run(p, best, t, bk2, gen);
+		else if (b->ev == EV_HUB) {
 			if (!b->run || p->loop[best].state != LOOP_SEARCH || !run_local(p, best, t, bk2, gen)) do_hub(p, best);
 		} else switch (b->ev) {
 		case EV_EXEC:
@@ -2111,12 +2286,17 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 		if (p->loop[best].state == LOOP_RECORD) loop_post(p, best);
 		/* local instructions may run ahead of other cogs */
 		while (b->ev == EV_EXEC && b->ev_t <= t && (local(b) || issue_local(b))) {
-			if (p->loop[best].state == LOOP_RECORD || !local(b)) exec(p, best);
+			if (p->loop[best].state != LOOP_SEARCH || !local(b)) exec(p, best);
 			else run_local(p, best, t, bk2, gen);
 			if (p->loop[best].state == LOOP_RECORD) loop_post(p, best);
 		}
 #ifdef P8X32A_SPIN_LOOPS
-		if (p->loop[best].state == LOOP_SEARCH && spin_at_fetch(b)) spin_search(p, best);
+		/* the Spin runner takes a cog waiting at a fetch (or, observing, has the interpreter log the bytecode) */
+		if (p->sp_on && p->loop[best].state == LOOP_SEARCH && !(p->spinrun >> best & 1) && spin_at_fetch(b)) {
+			if (p->sp_on == 1) sp_observe(p, best);
+			else sp_enter(p, best);
+		}
+		if (p->loop[best].state == LOOP_SEARCH && !(p->spinrun >> best & 1) && ((!p->sp_on && spin_at_fetch(b)) || pasm_at_hub(b))) spin_search(p, best);
 #endif
 		/* run again while still the earliest */
 		if (gen == p->sched_gen && b->ev != EV_NONE && b->ev_t <= t && !p->stop && ev_key(b, best) < bk2) goto again;
@@ -2131,11 +2311,14 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 	flush(p, t);
 	p->now = t;
 	if (!p->lz_on && p->lazy_ok) lazy_try(p, t);
+	/* a lazy cog called back from its own chip goes there again */
+	else if (p->lz_on && !p->lz_away && p->bus.away_start && t >= p->lz_back && !p->stop && p->bus.away_start(p->bus.ctx)) { p->lz_away = 1; p->lz_went = t; }
 }
 
 void p8x32a_reset(p8x32a *p, uint64_t t)
 {
 	int n;
+	lazy_home(p);
 	for (n = 0; n < 8; n++) {
 		p8x32a_cog * const c = &p->cog[n];
 		uint32_t ram[512];
@@ -2159,8 +2342,13 @@ void p8x32a_reset(p8x32a *p, uint64_t t)
 	memset(p->nco_lvl, 0, sizeof(p->nco_lvl));
 	p->pins_ok = 0;
 	p->sleepers = p->waiters = 0;
+	p->spinrun = 0;
+	p->sp_nah = 0;
+	memset(p->sp_ahl, 0, sizeof(p->sp_ahl));
 	for (n = 0; n < 8; n++) {
 		loop_reset(&p->loop[n]);
+		p->sp[n].rec = 0;
+		p->sp[n].nah = 0;
 #ifdef P8X32A_SPIN_LOOPS
 		p->spin[n].nseen = 0;
 		p->spin[n].skip = p->spin[n].fails = 0;

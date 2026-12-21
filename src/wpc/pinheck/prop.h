@@ -13,6 +13,7 @@ extern "C" {
 #define PROP_SEGS  32
 #define PROP_PIC_PINS ((1u << 24) | (1u << 25) | (1u << 26))
 #define PROP_SAMPS 1024
+#define PROP_P24H 8192 /* P24 changes kept over one run of queued commands: more clock cycles than the run spans */
 /* gap that keeps the two threads' fields on separate cache lines: Intel's adjacent-line prefetcher fetches 64 byte lines in pairs, Apple's M cores have 128 byte lines */
 #define PROP_PAD 128
 
@@ -57,12 +58,18 @@ typedef struct pinheck_prop {
 	void *pins_lazy_ctx;
 	uint32_t lazy_mask;
 	uint32_t lz_mask, lz_out, lz_dir; /* the lazy cog's pins and their last state */
+	/* P24 as the PIC32 reads it (prop_p24), kept from pins_out; while p24_rec, its changes with their times */
+	uint8_t p24_level, p24_rec, p24_over;
+	unsigned p24_n;
+	uint64_t p24_t[PROP_P24H];
+	uint8_t p24_v[PROP_P24H];
 	/* With the worker thread, the fields above are the worker's. What the emulation thread uses for each post is
 	   kept off the worker's lines, so that a post does not fetch a line back from the worker's core */
 	char pad_poster[PROP_PAD];
 	prop_clock_fn clock; /* the PIC32 cycle now */
 	void *clock_ctx;
 	void *worker; /* worker thread, NULL = calls run inline */
+	void *lazy;   /* the lazy cog's thread (prop_lazy_start), NULL = it runs with the others */
 	uint64_t owner; /* the thread that started the worker: the only one whose prop_sync waits for it */
 	uint32_t samp_post, samp_cmd[PROP_SAMPS]; /* P24 samples (prop_sample): posted, and the queue position of each */
 	char pad_worker[PROP_PAD];
@@ -73,6 +80,13 @@ typedef struct pinheck_prop {
 } pinheck_prop;
 
 void prop_init(pinheck_prop * const p, const uint8_t *rom32k, uint8_t *eemem);
+/* The lazy cog (the display's scan) on a thread and a chip of its own: it is sent the others' hub writes and the times
+   it may run to, and its pin changes reach pins_lazy from that thread. jit, jit_build: a translator of its own, or
+   NULL. prop_lazy_sync waits until it has done all it was sent: call it, after prop_sync, before reading what pins_lazy
+   fills. 0 if started */
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build);
+void prop_lazy_stop(pinheck_prop * const p);
+void prop_lazy_sync(pinheck_prop * const p);
 void prop_attach_sd(pinheck_prop * const p, prop_spi_fn fn, void *ctx);
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx);
 void prop_set_tx(pinheck_prop * const p, prop_tx_fn fn, void *ctx);
