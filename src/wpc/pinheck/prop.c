@@ -13,6 +13,10 @@
 #define PIN_DI   (1u << 2)
 #define PIN_CS   (1u << 3)
 #define PIN_PGM  (1u << 13)
+/* P31, the programming port's receive line: on the board it goes to the PROP_UART header and
+   nowhere else (no pull-up), so it floats unless a terminal is plugged in. Read as an idle line:
+   read low, the firmware's serial driver receives a break for ever and its cog never idles. */
+#define PIN_RX   (1u << 31)
 #define PIN_P24  (1u << 24)
 #define PIN_P25  (1u << 25)
 #define PIN_SCL  (1u << 28)
@@ -83,7 +87,7 @@ static uint32_t pins_in(void *ctx, uint64_t t)
 		if (e->prop > t) break;
 		v = e->pins;
 	}
-	return v | p->ee_bits | (p->sd_do ? PIN_DO : 0) | PIN_CS | PIN_PGM;
+	return v | p->ee_bits | (p->sd_do ? PIN_DO : 0) | PIN_CS | PIN_PGM | PIN_RX;
 }
 
 static uint64_t pins_next(void *ctx, uint64_t t)
