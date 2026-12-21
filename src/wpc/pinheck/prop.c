@@ -146,6 +146,8 @@ static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 		int mosi = (dir & PIN_DI) ? (out & PIN_DI) != 0 : 1;
 		p->sd_do = p->sd(p->sd_ctx, cs, sclk, mosi) != 0;
 	}
+	/* while the lazy cog is on its own chip its pins reach pins_lazy from there; "as last sent" is not known here */
+	if (p->chip.lz_away) ch &= ~p->lz_mask;
 	if (p->pins && (ch & p->pins_mask)) p->pins(p->pins_ctx, t, out, dir);
 }
 
@@ -805,6 +807,206 @@ int prop_sample_get(pinheck_prop * const p, uint32_t token, int wait)
 		get_acq(&p->samp_done);
 	}
 	return p->samp_val[token % PROP_SAMPS];
+}
+#endif
+
+/* ---- the lazy cog on a thread of its own ---- */
+
+#if defined(PINHECK_NO_THREADS) || defined(_WIN32)
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build) { (void)p; (void)jit; (void)jit_build; return -1; }
+void prop_lazy_stop(pinheck_prop * const p) { (void)p; }
+void prop_lazy_sync(pinheck_prop * const p) { (void)p; }
+#else
+/* The display's scan cog reads hub RAM and drives its own pins, nothing else, and the core runs it behind the other
+   cogs through a journal of their hub writes (p8x32a.c, lazy cogs). Here it runs on a second chip, a copy with
+   only that cog, on this thread: the first chip sends every hub write that changes a byte and every time the cog may
+   run to (the bus's away_* calls), in order, through a queue; the second applies them as the first did itself. Its
+   pin changes reach pins_lazy from this thread. It comes back (away_back) whenever the first chip needs its state. */
+#define PROP_LZQ 4096u
+typedef struct prop_lzitem { uint64_t t; uint32_t v; uint16_t a; uint8_t sz, until; } prop_lzitem;
+typedef struct prop_lazy {
+	pinheck_prop *p;
+	p8x32a *chip;
+	void *jit;
+	p8x32a_jit_fn jit_build;
+	uint64_t given;          /* chip.lazies at the last give, 0 before the first */
+	pthread_t th;
+	char pad0[PROP_PAD];
+	volatile unsigned head;  /* the thread's: all before it done */
+	char pad1[PROP_PAD];
+	volatile unsigned tail;  /* the sender's: all before it may be taken */
+	unsigned fill, head_seen; /* the sender's: next free (sent on at an until, or 4096 on) */
+	char pad2[PROP_PAD];
+	volatile unsigned quit, sleeping;
+	pthread_mutex_t m;
+	pthread_cond_t c;
+	prop_lzitem q[PROP_LZQ];
+} prop_lazy;
+
+/* what was sent on may be taken: wake the thread if it sleeps */
+static void lz_post(prop_lazy * const z)
+{
+	put_rel(&z->tail, z->fill);
+	if (xchg(&z->sleeping, 0)) {
+		pthread_mutex_lock(&z->m);
+		pthread_cond_signal(&z->c);
+		pthread_mutex_unlock(&z->m);
+	}
+}
+
+static void *lz_entry(void *arg)
+{
+	prop_lazy * const z = (prop_lazy *)arg;
+	unsigned h = 0, idle = 0;
+	uint64_t t0 = 0;
+	for (;;) {
+		const unsigned t = get_acq(&z->tail);
+		if (h == t) {
+			if (get_acq(&z->quit)) break;
+			/* (a sleeper costs its waker a system call: stay up through the gaps between two runs of the chip) */
+			if (!spin(&t0, &idle)) continue;
+			{
+				/* sleep until the next post (a post after the flag is set finds it and signals under the lock) */
+				pthread_mutex_lock(&z->m);
+				xchg(&z->sleeping, 1);
+				if (get_acq(&z->tail) == h && !get_acq(&z->quit)) pthread_cond_wait(&z->c, &z->m);
+				xchg(&z->sleeping, 0);
+				pthread_mutex_unlock(&z->m);
+				idle = 0;
+			}
+			continue;
+		}
+		idle = 0;
+		for (; h != t; h++) {
+			const prop_lzitem * const e = &z->q[h % PROP_LZQ];
+			if (e->until) p8x32a_lazy_until(z->chip, e->t);
+			else p8x32a_lazy_put(z->chip, e->a, e->sz, e->v, e->t);
+		}
+		put_rel(&z->head, h);
+	}
+	return NULL;
+}
+
+static void lz_send(prop_lazy * const z, const uint64_t t, const unsigned a, const unsigned sz, const uint32_t v, const unsigned until)
+{
+	prop_lzitem *e;
+	while (z->fill - z->head_seen >= PROP_LZQ) {
+		lz_post(z);
+		z->head_seen = get_acq(&z->head);
+		if (z->fill - z->head_seen >= PROP_LZQ) CPU_RELAX_ANY();
+	}
+	e = &z->q[z->fill % PROP_LZQ];
+	e->t = t;
+	e->v = v;
+	e->a = (uint16_t)a;
+	e->sz = (uint8_t)sz;
+	e->until = (uint8_t)until;
+	z->fill++;
+	if (until || z->fill - z->tail >= PROP_LZQ / 4) lz_post(z);
+}
+
+/* wait until the thread has done all that was sent on */
+static void lz_wait(prop_lazy * const z)
+{
+	unsigned k = 0;
+	while (get_acq(&z->head) != get_acq(&z->tail)) {
+		if (++k < 20000) CPU_RELAX_ANY();
+		else sched_yield();
+	}
+}
+
+static void away_pins(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
+{
+	pinheck_prop * const p = ((prop_lazy *)ctx)->p;
+	if (p->pins_lazy) p->pins_lazy(p->pins_lazy_ctx, t, out, dir);
+}
+
+static int away_start(void *ctx)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	p8x32a_bus bus;
+	if (!z) return 0;
+	lz_post(z);
+	lz_wait(z);
+	memset(&bus, 0, sizeof(bus));
+	bus.ctx = z;
+	bus.lazy_pins = away_pins;
+	p8x32a_lazy_give(&p->chip, z->chip, &bus, z->jit, z->jit_build, z->given == p->chip.lazies);
+	z->given = p->chip.lazies;
+	return 1;
+}
+
+static void away_write(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h)
+{
+	lz_send((prop_lazy *)((pinheck_prop *)ctx)->lazy, h, a, sz, v, 0);
+}
+
+static void away_until(void *ctx, uint64_t t)
+{
+	lz_send((prop_lazy *)((pinheck_prop *)ctx)->lazy, t, 0, 0, 0, 1);
+}
+
+static void away_back(void *ctx)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	lz_post(z);
+	lz_wait(z);
+	p8x32a_lazy_take(&p->chip, z->chip);
+	/* its pins as last sent, for pins_out */
+	p->lz_out = p->chip.lz_out;
+}
+
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build)
+{
+	prop_lazy *z;
+	if (p->lazy) return 0;
+	if (cpus_allowed() < 3) return -1;
+	z = (prop_lazy *)calloc(1, sizeof(*z));
+	if (!z) return -1;
+	z->chip = (p8x32a *)malloc(sizeof(*z->chip));
+	if (!z->chip) { free(z); return -1; }
+	z->p = p;
+	z->jit = jit;
+	z->jit_build = jit_build;
+	pthread_mutex_init(&z->m, NULL);
+	pthread_cond_init(&z->c, NULL);
+	if (pthread_create(&z->th, NULL, lz_entry, z)) { free(z->chip); free(z); return -1; }
+	p->lazy = z;
+	p->chip.bus.away_start = away_start;
+	p->chip.bus.away_write = away_write;
+	p->chip.bus.away_until = away_until;
+	p->chip.bus.away_back = away_back;
+	return 0;
+}
+
+/* (the chip must not be running: the cog comes home first) */
+void prop_lazy_stop(pinheck_prop * const p)
+{
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	if (!z) return;
+	if (p->chip.lz_away) {
+		p->chip.lz_away = 0;
+		away_back(p);
+	}
+	p->chip.bus.away_start = NULL;
+	put_rel(&z->quit, 1);
+	pthread_mutex_lock(&z->m);
+	pthread_cond_signal(&z->c);
+	pthread_mutex_unlock(&z->m);
+	pthread_join(z->th, NULL);
+	pthread_cond_destroy(&z->c);
+	pthread_mutex_destroy(&z->m);
+	free(z->chip);
+	free(z);
+	p->lazy = NULL;
+}
+
+void prop_lazy_sync(pinheck_prop * const p)
+{
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	if (z) lz_wait(z);
 }
 #endif
 

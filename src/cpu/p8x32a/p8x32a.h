@@ -28,6 +28,13 @@ typedef struct p8x32a_bus {
 	uint32_t pure_in; /* inputs that change only at pins_next edges */
 	void (*lazy)(void *ctx, uint64_t t, uint32_t mask, uint32_t out, uint32_t dir); /* from t the lazy cog owns mask */
 	void (*lazy_pins)(void *ctx, uint64_t t, uint32_t out, uint32_t dir);   /* the lazy cog's pins changed */
+	/* The lazy cog may run on a chip of its own, on another thread (p8x32a_lazy_give and the functions after it):
+	   away_start: 1 if the host took it; away_write: a hub write at h that changed bytes; away_until: it may run
+	   to t; away_back: the host waits for it and gives it back with p8x32a_lazy_take */
+	int (*away_start)(void *ctx);
+	void (*away_write)(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h);
+	void (*away_until)(void *ctx, uint64_t t);
+	void (*away_back)(void *ctx);
 } p8x32a_bus;
 
 typedef struct p8x32a_reg {
@@ -216,6 +223,9 @@ typedef struct p8x32a {
 	uint8_t sleepers;
 	uint8_t waiters;            /* cogs in WAITPEQ/WAITPNE (bit n); a bit may outlive its wait */
 	uint8_t lz_on, lz, lz_nh;   /* the lazy cog; its pending pin changes */
+	uint8_t lz_away;            /* it runs on another chip (bus.away_start) */
+	uint32_t lz_wait_away;      /* cycles it stays home after it was called back, doubling when called back soon */
+	uint64_t lz_back, lz_went;  /* when it may go again; when it went */
 	uint32_t lazy_ok;           /* pins a lazy cog may drive; 0 = none */
 	uint32_t lz_pins, lz_out, lz_hout[P8X32A_LZH];
 	p8x32a_reg lz_reg;          /* the lazy cog's OUTA */
@@ -267,6 +277,13 @@ typedef struct p8x32a {
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
 void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify); /* the Spin runner: 0 off, 1 observe, 2 run */
 void p8x32a_spin_report(const p8x32a *p, void *file);           /* what it knows, as text (FILE *) */
+/* The lazy cog on a chip of its own. give: away becomes a copy of p with only that cog to run, its own bus (lazy_pins)
+   and translator (again: the same cog as at the last give, away keeps the blocks it translated); put / until: what p's away_write / away_until were told, in that order, on away's thread;
+   take: its state comes back to p (away must have done all it was given) */
+void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void *jit, p8x32a_jit_fn jit_build, int again);
+void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h);
+void p8x32a_lazy_until(p8x32a *away, uint64_t t);
+void p8x32a_lazy_take(p8x32a *p, const p8x32a *away);
 void p8x32a_reset(p8x32a *p, uint64_t t);
 void p8x32a_run_until(p8x32a *p, uint64_t t);
 uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir);

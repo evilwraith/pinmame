@@ -138,12 +138,29 @@ static void sp_rec_hub(p8x32a *p, int n, uint32_t a, uint32_t q);
 /* the lazy cog catches up to t */
 #define lazy_catch(p, t) do { if ((p)->lz_on && (t) > (p)->lz_at) lazy_run((p), (t)); } while (0)
 
+/* the lazy cog comes back from the chip it ran on (bus.away_start): its state is here again */
+static void lazy_home(p8x32a * const p)
+{
+	if (!p->lz_away) return;
+	p->lz_away = 0;
+	p->bus.away_back(p->bus.ctx);
+	/* called back soon after it went: it stays longer before it goes again */
+	p->lz_wait_away = p->now - p->lz_went >= (1u << 24) ? 1u << 16 : p->lz_wait_away < (1u << 24) ? p->lz_wait_away * 2 : p->lz_wait_away;
+	if (!p->lz_wait_away) p->lz_wait_away = 1u << 16;
+	p->lz_back = p->now + p->lz_wait_away;
+}
+
 /* a hub write at h: journal the replaced bytes for the lazy cog */
 P8_COLD void lazy_write(p8x32a * const p, const unsigned ha, const unsigned sz, const uint32_t v, const uint64_t h)
 {
 	unsigned k;
 	for (k = 0; k < sz; k++)
 		if (p->hub[ha + k] != (uint8_t)(v >> (8 * k))) break;
+	/* away, it journals for itself and keeps its own hub RAM: it needs every write that changes a byte */
+	if (p->lz_away) {
+		if (k != sz) p->bus.away_write(p->bus.ctx, ha, sz, v, h);
+		return;
+	}
 	if (k == sz || h - 1 <= p->lz_at) return;
 	if (p->jn_off || p->jn == P8X32A_JN) {
 		if (!p->jn_off) p->jn_full++;
@@ -316,6 +333,7 @@ uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir)
 {
 	uint32_t o = 0, d = 0;
 	int n;
+	lazy_home(p);
 	lazy_catch(p, t);
 	if (p->lz_on) o = regval(&p->lz_reg, t) & p->lz_pins;
 	for (n = 0; n < 8; n++) {
@@ -463,6 +481,7 @@ static void flush(p8x32a * const p, const uint64_t t)
 P8_COLD uint32_t ina_lazy(p8x32a * const p, const uint64_t t)
 {
 	uint32_t ext;
+	lazy_home(p);
 	lazy_catch(p, t);
 	flush(p, t);
 	ext = p->bus.pins_in ? p->bus.pins_in(p->bus.ctx, t) : 0;
@@ -1275,6 +1294,7 @@ static void sys(p8x32a * const p, const int n, const uint64_t h)
 	case 0:
 		p->cfg = (uint8_t)dc;
 		/* send the lazy cog's earlier pin changes before the host retimes */
+		lazy_home(p);
 		lazy_catch(p, h);
 		if (p->bus.clkset) p->bus.clkset(p->bus.ctx, h + 1, p->cfg);
 		/* the host may retime its queued edges: sleepers re-check */
@@ -1993,6 +2013,11 @@ P8_COLD void lazy_run(p8x32a * const p, const uint64_t t)
 {
 	p8x32a_cog * const c = &p->cog[p->lz];
 	const uint64_t now = p->now;
+	if (p->lz_away) {
+		p->bus.away_until(p->bus.ctx, t);
+		p->lz_at = p->lz_to = t;
+		return;
+	}
 	p->lz_to = t;
 	lazy_due(p, t);
 	c->ev_t = p->lz_evt;
@@ -2022,6 +2047,7 @@ static void lazy_exit(p8x32a * const p)
 {
 	p8x32a_cog * const c = &p->cog[p->lz];
 	int k;
+	lazy_home(p);
 	lazy_catch(p, p->now);
 	flush(p, p->now);
 	for (k = 0; k < p->lz_nh; k++) add_pending(p, p->lz_ht[k], p->lz_pins, P8X32A_PEND_COG(p->lz));
@@ -2086,8 +2112,77 @@ static void lazy_try(p8x32a * const p, const uint64_t t)
 		c->outa.prev = c->outa.cur = 0;
 		jit_drop(p, n);
 		if (p->bus.lazy) p->bus.lazy(p->bus.ctx, t, g, p->lz_out, g);
+		if (p->bus.away_start && p->bus.away_start(p->bus.ctx)) { p->lz_away = 1; p->lz_went = t; }
 		return;
 	}
+}
+
+/* ---- the lazy cog on a chip of its own ---- */
+
+void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void *jit, p8x32a_jit_fn jit_build, int again)
+{
+	int n, k;
+	if (again) {
+		/* all but the translator's tables, which are away's own; the changed-word history is the cog's */
+		memcpy(away, p, offsetof(p8x32a, jit_build));
+		memcpy(away->jvar[p->lz], p->jvar[p->lz], sizeof(away->jvar[0]));
+		away->bus = *bus;
+		away->lz_away = 0;
+		away->spinrun = 0;
+		return;
+	}
+	memcpy(away, p, sizeof(*away));
+	away->bus = *bus;
+	away->jit = jit;
+	away->jit_build = jit_build;
+	away->lz_away = 0;
+	away->sp_on = 0;
+	away->spinrun = 0;
+	away->sp_dump = NULL;
+	/* p's blocks are p's translator's */
+	memset(away->jblk, 0, sizeof(away->jblk));
+	memset(away->jlink, 0, sizeof(away->jlink));
+	memset(away->jcode, 0, sizeof(away->jcode));
+	memset(away->jres, 0, sizeof(away->jres));
+	for (n = 0; n < 8; n++)
+		for (k = 0; k < 512; k++) away->jlink[n][k].len = ~0u;
+}
+
+void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h)
+{
+	lazy_write(away, a, sz, v, h);
+	hub_store(away, a, sz, v);
+}
+
+void p8x32a_lazy_until(p8x32a *away, uint64_t t)
+{
+	lazy_catch(away, t);
+}
+
+void p8x32a_lazy_take(p8x32a *p, const p8x32a *away)
+{
+	const int n = away->lz;
+	p->cog[n] = away->cog[n];
+	p->lz_nh = away->lz_nh;
+	p->lz_out = away->lz_out;
+	memcpy(p->lz_hout, away->lz_hout, sizeof(p->lz_hout));
+	memcpy(p->lz_ht, away->lz_ht, sizeof(p->lz_ht));
+	p->lz_reg = away->lz_reg;
+	p->lz_at = away->lz_at;
+	p->lz_to = away->lz_to;
+	p->lz_evt = away->lz_evt;
+	p->jn = away->jn;
+	memcpy(p->jn_sz, away->jn_sz, sizeof(p->jn_sz));
+	memcpy(p->jn_old, away->jn_old, sizeof(p->jn_old));
+	memcpy(p->jn_a, away->jn_a, sizeof(p->jn_a));
+	memcpy(p->jn_t, away->jn_t, sizeof(p->jn_t));
+	memcpy(p->jmap, away->jmap, sizeof(p->jmap));
+	p->jn_full += away->jn_full - p->jn_full;
+	p->jn_writes = away->jn_writes;
+	/* the blocks it ran were the other translator's: this one's are made again as they are met */
+	memcpy(p->jvar[n], away->jvar[n], sizeof(p->jvar[n]));
+	jit_drop(p, n);
+	p->jres[n] = NULL;
 }
 
 /* scheduling key: earliest event, then hub events, then lowest cog */
@@ -2170,11 +2265,14 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 	flush(p, t);
 	p->now = t;
 	if (!p->lz_on && p->lazy_ok) lazy_try(p, t);
+	/* a lazy cog called back from its own chip goes there again */
+	else if (p->lz_on && !p->lz_away && p->bus.away_start && t >= p->lz_back && !p->stop && p->bus.away_start(p->bus.ctx)) { p->lz_away = 1; p->lz_went = t; }
 }
 
 void p8x32a_reset(p8x32a *p, uint64_t t)
 {
 	int n;
+	lazy_home(p);
 	for (n = 0; n < 8; n++) {
 		p8x32a_cog * const c = &p->cog[n];
 		uint32_t ram[512];

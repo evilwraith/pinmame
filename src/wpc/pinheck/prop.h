@@ -69,6 +69,7 @@ typedef struct pinheck_prop {
 	prop_clock_fn clock; /* the PIC32 cycle now */
 	void *clock_ctx;
 	void *worker; /* worker thread, NULL = calls run inline */
+	void *lazy;   /* the lazy cog's thread (prop_lazy_start), NULL = it runs with the others */
 	uint64_t owner; /* the thread that started the worker: the only one whose prop_sync waits for it */
 	uint32_t samp_post, samp_cmd[PROP_SAMPS]; /* P24 samples (prop_sample): posted, and the queue position of each */
 	char pad_worker[PROP_PAD];
@@ -79,6 +80,13 @@ typedef struct pinheck_prop {
 } pinheck_prop;
 
 void prop_init(pinheck_prop * const p, const uint8_t *rom32k, uint8_t *eemem);
+/* The lazy cog (the display's scan) on a thread and a chip of its own: it is sent the others' hub writes and the times
+   it may run to, and its pin changes reach pins_lazy from that thread. jit, jit_build: a translator of its own, or
+   NULL. prop_lazy_sync waits until it has done all it was sent: call it, after prop_sync, before reading what pins_lazy
+   fills. 0 if started */
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build);
+void prop_lazy_stop(pinheck_prop * const p);
+void prop_lazy_sync(pinheck_prop * const p);
 void prop_attach_sd(pinheck_prop * const p, prop_spi_fn fn, void *ctx);
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx);
 void prop_set_tx(pinheck_prop * const p, prop_tx_fn fn, void *ctx);

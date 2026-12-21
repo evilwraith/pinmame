@@ -820,6 +820,8 @@ static void pinheck_dmd_lazy_cb(void *ctx, uint64_t t, uint32_t out, uint32_t di
 static void pinheck_dmd_vblank(void)
 {
 	prop_sync(&prop);
+	/* the subframes come from the scan cog's own thread when it has one */
+	prop_lazy_sync(&prop);
 #ifdef PINHECK_TEST_HOOKS
 	if (dmd_log) {
 		uint32_t n = dmd_head - dmd_tail;
@@ -1123,14 +1125,21 @@ static void pinheck_sh_stop(void)
 
 static struct CustomSound_interface pinheck_sndInt = { pinheck_sh_start, pinheck_sh_stop, 0 };
 
+#ifdef PINMAME_JIT_ASMJIT
+static void *lazy_jit; /* the translator of the display scan cog's own chip (prop_lazy_start) */
+#endif
+
 static MACHINE_INIT(pinheck)
 {
 	pic32mx_board board = { NULL, pinheck_port_write, pinheck_port_read, PINHECK_UART_TX, pinheck_i2c_pins, pinheck_unmapped, pinheck_exception, pinheck_hold, pinheck_port_settle };
 
 	prop_stop_thread(&prop);
+	prop_lazy_stop(&prop);
 #ifdef PINMAME_JIT_ASMJIT
 	p8x32a_jit_free(prop.chip.jit);
 	prop.chip.jit = NULL;
+	p8x32a_jit_free(lazy_jit);
+	lazy_jit = NULL;
 #endif
 	memset(&locals, 0, sizeof(locals));
 #ifdef PINHECK_TEST_HOOKS
@@ -1209,6 +1218,15 @@ static MACHINE_INIT(pinheck)
 	/* test hooks PINHECK_THREADS=0: no worker thread; PINHECK_THREAD_FLIP: the governor tries both modes */
 	if (!pinheck_test_off("PINHECK_THREADS"))
 		prop_gov_start(&prop, &gov, pinheck_host_s(), pinheck_test_on("PINHECK_THREAD_FLIP"));
+	/* the display's scan cog on a thread of its own (prop.c); test hook PINHECK_LAZY_THREAD=0: with the others */
+	if (!pinheck_test_off("PINHECK_THREADS") && !pinheck_test_off("PINHECK_LAZY_THREAD")) {
+#ifdef PINMAME_JIT_ASMJIT
+		if (prop.chip.jit_build) lazy_jit = p8x32a_jit_new();
+		prop_lazy_start(&prop, lazy_jit, lazy_jit ? p8x32a_jit_build : NULL);
+#else
+		prop_lazy_start(&prop, NULL, NULL);
+#endif
+	}
 }
 
 static MACHINE_RESET(pinheck)
@@ -1252,10 +1270,13 @@ static MACHINE_STOP(pinheck)
 {
 	if (!locals.idle) boot_stop(&boot);
 	prop_stop_thread(&prop);
+	prop_lazy_stop(&prop);
 #ifdef PINMAME_JIT_ASMJIT
 	p8x32a_jit_free(prop.chip.jit);
 	prop.chip.jit = NULL;
 	prop.chip.jit_build = NULL;
+	p8x32a_jit_free(lazy_jit);
+	lazy_jit = NULL;
 #endif
 	if (pinheck_test_on("PINHECK_SPIN_REPORT")) p8x32a_spin_report(&prop.chip, stderr);
 	if (!locals.idle && dmd_on) pinheck_dmd_stop();
