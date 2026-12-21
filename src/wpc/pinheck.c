@@ -1173,14 +1173,19 @@ static MACHINE_INIT(pinheck)
 	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
 	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every
 	   bytecode through the interpreter and its proof, none run by a handler; PINHECK_SPIN_VERIFY=n: one in n;
-	   PINHECK_SPIN_REPORT: what it knows, to stderr at the end */
+	   PINHECK_SPIN_REPORT: what it knows, to stderr at the end. The runner's cogs read hub RAM up to
+	   PINHECK_SPIN_AHEAD clock cycles ahead of the other cogs (p8x32a_spin_ahead; test hook of that name, 0: none) */
+#define PINHECK_SPIN_AHEAD 1024
 #ifdef PINHECK_TEST_HOOKS
 	{
 		const char * const e = pinheck_env("PINHECK_SPIN"), * const v = pinheck_env("PINHECK_SPIN_VERIFY");
+		const char * const w = pinheck_env("PINHECK_SPIN_AHEAD");
 		p8x32a_spin_runner(&prop.chip, e ? atoi(e) : 2, v ? (unsigned)atoi(v) : 4096);
+		p8x32a_spin_ahead(&prop.chip, w ? (unsigned)atoi(w) : PINHECK_SPIN_AHEAD);
 	}
 #else
 	p8x32a_spin_runner(&prop.chip, 2, 4096);
+	p8x32a_spin_ahead(&prop.chip, PINHECK_SPIN_AHEAD);
 #endif
 	prop_set_log(&prop, pinheck_prop_log, NULL);
 	prop_set_tx(&prop, pinheck_prop_tx, NULL);

@@ -135,6 +135,10 @@ static void lazy_exit(p8x32a *p);
 /* the Spin runner's recorder (p8x32a_spin.inc) */
 static void sp_rec_exec(p8x32a *p, int n, uint64_t t0);
 static void sp_rec_hub(p8x32a *p, int n, uint32_t a, uint32_t q);
+/* the runner's reads ahead: a write of sz bytes at hub address a at time h by cog n; cog n's own are dropped */
+P8_COLD void sp_ah_write(p8x32a *p, int n, unsigned a, unsigned sz, uint64_t h);
+static void sp_ah_drop(p8x32a *p, int n);
+#define SP_AH_WRITE(p, n, a, sz, h) do { if ((p)->sp_nah && (p)->sp_ahl[(a) >> 2]) sp_ah_write((p), (n), (a), (sz), (h)); } while (0)
 /* the lazy cog catches up to t */
 #define lazy_catch(p, t) do { if ((p)->lz_on && (t) > (p)->lz_at) lazy_run((p), (t)); } while (0)
 
@@ -1186,6 +1190,7 @@ static void idle(p8x32a * const p, const int n)
 {
 	p8x32a_cog * const c = &p->cog[n];
 	p->spinrun &= (uint8_t)~(1u << n);
+	if (p->sp[n].nah) sp_ah_drop(p, n);
 	if (c->restart_at != P8X32A_NEVER) { c->ev = EV_RESTART; c->ev_t = c->restart_at + 2; }
 	else c->ev = EV_NONE;
 }
@@ -1352,6 +1357,7 @@ static void do_hub(p8x32a * const p, const int n)
 			const uint32_t v = c->d;
 			const unsigned sz = op == 2 ? 4 : op == 1 ? 2 : 1, ha = a & ~(sz - 1);
 			CHK_WRITE(ha, sz, h);
+			SP_AH_WRITE(p, n, ha, sz, h);
 			if (p->lz_on) lazy_write(p, ha, sz, v, h);
 			if (hub_store(p, ha, sz, v)) {
 				p->loop[n].dirty |= DIRTY_IO;
@@ -1532,6 +1538,7 @@ static unsigned hub_rw(p8x32a * const p, const int n, const uint32_t i, const ui
 	if (!FWR(i) && a < 0x8000) {
 		const unsigned sz = op == 2 ? 4 : op == 1 ? 2 : 1, ha = a & ~(sz - 1);
 		CHK_WRITE(ha, sz, h);
+		SP_AH_WRITE(p, n, ha, sz, h);
 		if (p->lz_on) lazy_write(p, ha, sz, d, h);
 		if (hub_store(p, ha, sz, d)) {
 			l->dirty |= DIRTY_IO;
@@ -2175,6 +2182,7 @@ void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void
 	away->jit_build = jit_build;
 	away->lz_away = 0;
 	away->sp_on = 0;
+	away->sp_window = away->sp_nah = 0;
 	away->spinrun = 0;
 	away->sp_dump = NULL;
 	/* p's blocks are p's translator's */
@@ -2335,9 +2343,12 @@ void p8x32a_reset(p8x32a *p, uint64_t t)
 	p->pins_ok = 0;
 	p->sleepers = p->waiters = 0;
 	p->spinrun = 0;
+	p->sp_nah = 0;
+	memset(p->sp_ahl, 0, sizeof(p->sp_ahl));
 	for (n = 0; n < 8; n++) {
 		loop_reset(&p->loop[n]);
 		p->sp[n].rec = 0;
+		p->sp[n].nah = 0;
 #ifdef P8X32A_SPIN_LOOPS
 		p->spin[n].nseen = 0;
 		p->spin[n].skip = p->spin[n].fails = 0;

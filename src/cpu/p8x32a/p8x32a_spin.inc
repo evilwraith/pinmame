@@ -232,6 +232,7 @@ static void sp_do(p8x32a * const p, const int n, p8x32a_sp * const x)
 	} else if (a < 0x8000) {
 		const unsigned ha = a & ~(sz - 1);
 		CHK_WRITE(ha, sz, h);
+		SP_AH_WRITE(p, n, ha, sz, h);
 		if (p->lz_on) lazy_write(p, ha, sz, x->hv, h);
 		if (hub_store(p, ha, sz, x->hv) && p->sleepers) loop_hub_write(p, n, ha, sz, h);
 	}
@@ -250,6 +251,129 @@ static void sp_do(p8x32a * const p, const int n, p8x32a_sp * const x)
 	x->prev = x->hsite;
 }
 
+/* ---- reads ahead ----
+   The runner's cogs make most of the chip's hub accesses, four in five of them reads, and each one waited for its
+   turn among the other cogs' events. A read changes nothing, so it may be made early if the value is the one it would
+   have had: that holds unless some cog writes the long between now and the read's time. Writes are made in order of
+   time by every path (hub_rw, do_hub, sp_do), so each one looks whether a read ahead of a later time has the long
+   (sp_ah_write); if so that cog goes back to the read: its state as it was with the read issued (sp_ah_read keeps
+   it), pending at the read's time, the later reads dropped. At the cog's next turn (sp_run) every read it made ahead
+   is behind the turn's time and stands. Writes are never made ahead: the cog waits at its next write as before. */
+
+/* cog n no longer has reads ahead (its turn has come, or it stops or restarts) */
+static void sp_ah_drop(p8x32a * const p, const int n)
+{
+	p8x32a_sp * const x = &p->sp[n];
+	unsigned i;
+	for (i = 0; i < x->nah; i++)
+		if (x->ah[i].ha < 0x8000) p->sp_ahl[x->ah[i].ha >> 2]--;
+	p->sp_nah -= x->nah;
+	x->nah = 0;
+}
+
+/* cog n goes back to its read ahead i: pending at it, as sp_hub leaves a cog whose access waits. Returns 2. */
+static int sp_ah_back(p8x32a * const p, const int n, const unsigned i, const int last)
+{
+	p8x32a_cog * const c = &p->cog[n];
+	p8x32a_sp * const x = &p->sp[n];
+	const p8x32a_spck * const k = &x->ah[i];
+	unsigned j;
+	for (j = i; j < x->nah; j++)
+		if (x->ah[j].ha < 0x8000) p->sp_ahl[x->ah[j].ha >> 2]--;
+	p->sp_nah -= x->nah - i;
+	x->nah = i;
+	if (last) p->sp_redo_last++;
+	else p->sp_redo++;
+	memcpy(x->reg, k->reg, sizeof(x->reg));
+	memcpy(x->reg0, k->reg0, sizeof(x->reg0));
+	memcpy(x->v, k->v, sizeof(x->v));
+	memcpy(x->ev, k->ev, k->nev * sizeof(x->ev[0]));
+	x->row = k->row;
+	x->nev = k->nev;
+	x->op = k->op;
+	x->step = k->step;
+	x->prev = k->prev;
+	x->end = k->end;
+	x->fetching = k->fetching;
+	x->over = k->over;
+	x->base = k->base;
+	x->flat = k->flat;
+	x->lat = k->lat;
+	x->ha = k->ha;
+	x->hv = 0;
+	x->hsz = k->hsz;
+	x->hwr = 0;
+	x->hsite = k->hsite;
+	x->hk = k->hk;
+	c->ev = EV_HUB;
+	c->ev_t = k->h;
+	c->latch = k->lat;
+	c->s = x->ha;
+	c->d = 0;
+	c->i = (uint32_t)(k->hsz == 4 ? 2 : k->hsz == 2 ? 1 : 0) << 26 | 1u << 23 | 15u << 18;
+	p->sched_gen++;
+	return 2;
+}
+
+/* a write of sz bytes at a, at time h, by cog w: a cog that read any of them ahead, for a later time, goes back */
+P8_COLD void sp_ah_write(p8x32a * const p, const int w, const unsigned a, const unsigned sz, const uint64_t h)
+{
+	int n;
+	for (n = 0; n < 8; n++) {
+		p8x32a_sp * const x = &p->sp[n];
+		unsigned i;
+		if (n == w || !x->nah) continue;
+		for (i = 0; i < x->nah; i++) {
+			const p8x32a_spck * const k = &x->ah[i];
+			const unsigned ka = k->ha & ~((unsigned)k->hsz - 1);
+			if (k->h > h && ka < a + sz && a < ka + k->hsz) { sp_ah_back(p, n, i, 0); break; }
+		}
+	}
+}
+
+/* the access issued in x (a read whose time h is past other cogs' events) is made now */
+static void sp_ah_read(p8x32a * const p, const int n, p8x32a_sp * const x, const uint64_t h)
+{
+	p8x32a_spck * const k = &x->ah[x->nah++];
+	const unsigned sz = x->hsz, a = x->ha;
+	const uint32_t w = rd32(p, a);
+	k->h = h;
+	k->lat = x->lat;
+	k->base = x->base;
+	k->flat = x->flat;
+	memcpy(k->reg, x->reg, sizeof(k->reg));
+	memcpy(k->reg0, x->reg0, sizeof(k->reg0));
+	memcpy(k->v, x->v, sizeof(k->v));
+	memcpy(k->ev, x->ev, x->nev * sizeof(x->ev[0]));
+	k->row = x->row;
+	k->ha = a;
+	k->nev = x->nev;
+	k->hk = x->hk;
+	k->op = x->op;
+	k->step = x->step;
+	k->prev = x->prev;
+	k->end = x->end;
+	k->fetching = x->fetching;
+	k->hsz = (uint8_t)sz;
+	k->hsite = x->hsite;
+	k->over = x->over;
+	if (a < 0x8000) p->sp_ahl[a >> 2]++;
+	p->sp_nah++;
+	p->sp_ahead++;
+	/* as sp_do makes it; the chip's time stays where the turn is */
+	x->hq = sz == 4 ? w : sz == 2 ? (w >> ((a & 2) * 8)) & 0xFFFF : (w >> ((a & 3) * 8)) & 0xFF;
+	if (!x->fetching) {
+		p8x32a_spev * const e = &x->ev[x->nev++];
+		e->kind = SPE_RD;
+		e->sz = (uint8_t)sz;
+		e->k = x->hk;
+		e->a = a;
+		e->v = x->hq;
+	}
+	x->base = x->lat + 5;
+	x->prev = x->hsite;
+}
+
 /* a handler's hub access at a site. 0: made, a read's value in x->hq; 1: it waits, the cog is pending;
    2: the cog is the interpreter's again, or stopped (in a proof: the proof failed) */
 static int sp_hub(p8x32a * const p, const int n, p8x32a_sp * const x, const unsigned site, const unsigned wr, const unsigned sz, const uint32_t addr, const uint32_t val)
@@ -261,7 +385,10 @@ static int sp_hub(p8x32a * const p, const int n, p8x32a_sp * const x, const unsi
 	k = x->row->k[x->prev][site];
 	if (k == SP_KNONE) return sp_leave(p, n, 1);
 	t0 = x->base + 4 * (uint64_t)k;
-	if (t0 >= c->disable_at) { p->spinrun &= (uint8_t)~(1u << n); idle(p, n); return 2; }
+	if (t0 >= c->disable_at) {
+		if (x->nah) return sp_ah_back(p, n, x->nah - 1, 1);
+		p->spinrun &= (uint8_t)~(1u << n); idle(p, n); return 2;
+	}
 	latch = next_slot(p, n, t0 + 3);
 	h = latch + 2;
 	x->ha = addr & 0xFFFF;
@@ -271,9 +398,16 @@ static int sp_hub(p8x32a * const p, const int n, p8x32a_sp * const x, const unsi
 	x->hsite = (uint8_t)site;
 	x->hk = (uint16_t)k;
 	x->lat = latch;
-	if (p->sched_gen == x->gen && !p->stop && h <= x->t && ((h << 4) | (uint64_t)n) < x->lim && c->disable_at == P8X32A_NEVER) {
-		sp_do(p, n, x);
-		return 0;
+	if (p->sched_gen == x->gen && !p->stop && h <= x->t && c->disable_at == P8X32A_NEVER) {
+		if (((h << 4) | (uint64_t)n) < x->lim) {
+			sp_do(p, n, x);
+			return 0;
+		}
+		/* a read may be made ahead of the other cogs (below) */
+		if (!wr && h <= x->ah_end && x->nah < P8X32A_SP_AHEAD && x->nev <= P8X32A_SP_AHEV && !x->over) {
+			sp_ah_read(p, n, x, h);
+			return 0;
+		}
 	}
 	c->ev = EV_HUB;
 	c->ev_t = h;
@@ -313,6 +447,9 @@ static int sp_leave(p8x32a * const p, const int n, const int learn)
 	p8x32a_sp * const x = &p->sp[n];
 	const uint64_t now = p->now;
 	unsigned i = 0, hubs = 0, done = 0;
+	/* with reads ahead open the bytecode is not the interpreter's yet: back to the last of them, which is then made in
+	   its turn, and the handler gets here again with none open */
+	if (x->nah) return sp_ah_back(p, n, x->nah - 1, 1);
 	p->spinrun &= (uint8_t)~(1u << n);
 	if (x->nev) p->sp_deopt++;
 	/* (a log that overflowed cannot be replayed: SP_NEED keeps a long loop from getting here) */
@@ -411,6 +548,9 @@ static void sp_run(p8x32a * const p, const int n, const uint64_t t, const uint64
 	x->t = t;
 	x->lim = lim;
 	x->gen = gen;
+	/* the reads made ahead were before this turn's access, and no write came in between */
+	if (x->nah) sp_ah_drop(p, n);
+	x->ah_end = p->sp_window ? c->ev_t + p->sp_window : 0;
 	if (c->disable_at != P8X32A_NEVER) {
 		if (x->lat >= c->disable_at) { p->spinrun &= (uint8_t)~(1u << n); idle(p, n); return; }
 		sp_do(p, n, x);
@@ -448,7 +588,7 @@ static void sp_run(p8x32a * const p, const int n, const uint64_t t, const uint64
 #define Q x->hq
 /* an event at a site, and the step the handler resumes at when it waited (each use its own step; a site may serve
    in several branches that never share a row) */
-#define SP_EV(step_, call) do { const int r_ = (call); if (r_) { if (r_ == 1) x->step = step_; return r_; } /* resumes here */ case step_:; } while (0)
+#define SP_EV(step_, call) do { int r_; x->step = step_; r_ = (call); if (r_) return r_; /* resumes here */ case step_:; } while (0)
 #define RDS(step_, site, sz, addr) SP_EV(step_, sp_hub(p, n, x, site, 0, sz, addr, 0))
 #define WRS(step_, site, sz, addr, val) SP_EV(step_, sp_hub(p, n, x, site, 1, sz, addr, val))
 #define RD(site, sz, addr) RDS(site, site, sz, addr)
@@ -925,6 +1065,11 @@ void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify)
 	sp_handlers();
 	p->sp_on = (uint8_t)mode;
 	p->sp_verify = verify;
+}
+
+void p8x32a_spin_ahead(p8x32a *p, unsigned window)
+{
+	p->sp_window = window;
 }
 
 void p8x32a_spin_report(const p8x32a *p, void *file)

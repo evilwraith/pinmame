@@ -185,6 +185,20 @@ typedef struct p8x32a_sprow {
 	uint16_t k[P8X32A_SP_SITES][P8X32A_SP_SITES];
 } p8x32a_sprow;
 
+/* A read the runner made ahead of the other cogs (p8x32a_spin.inc, "reads ahead"): the runner's state as it was with
+   that read issued, to come back to if another cog writes the long before the read's time */
+#define P8X32A_SP_AHEAD 16  /* reads ahead a cog may have open */
+#define P8X32A_SP_AHEV 12   /* events of the bytecode so far that such a read may have behind it */
+typedef struct p8x32a_spck {
+	uint64_t h, lat, base, flat;
+	uint32_t reg[6], reg0[6], v[8];
+	p8x32a_sprow *row;
+	uint32_t ha;
+	uint16_t nev, hk;
+	uint8_t op, step, prev, end, fetching, hsz, hsite, over;
+	p8x32a_spev ev[P8X32A_SP_AHEV];
+} p8x32a_spck;
+
 typedef struct p8x32a_sp {
 	uint8_t rec;            /* the recorder: 1 armed at a pending fetch, 2 logging */
 	uint8_t op, step, prev, dry, over, end, fetching;
@@ -198,7 +212,10 @@ typedef struct p8x32a_sp {
 	uint64_t flat, base, lat, rec_t0; /* the fetch's hub slot; start of the first slot after the last access; the issued access's slot */
 	uint64_t t, lim;
 	unsigned gen;
+	unsigned nah;           /* reads ahead open */
+	uint64_t ah_end;        /* this turn's reads ahead reach no later */
 	p8x32a_spev evs[P8X32A_SP_LOG];
+	p8x32a_spck ah[P8X32A_SP_AHEAD];
 } p8x32a_sp;
 
 /* a decoded instruction word, valid while word matches the instruction being run */
@@ -274,6 +291,10 @@ typedef struct p8x32a {
 	uint16_t sp_nrow;
 	uint16_t sp_idx[4096];      /* row + 1 by hash of its key */
 	uint64_t sp_run, sp_lle, sp_deopt, sp_inexact; /* bytecodes run by handlers; left to the interpreter; given back midway; faults */
+	unsigned sp_window;         /* reads ahead: how many clock cycles past its turn's start a cog may read (0: none) */
+	unsigned sp_nah;            /* reads ahead open, all cogs */
+	uint8_t sp_ahl[8192];       /* by long of hub RAM: reads ahead open on it */
+	uint64_t sp_ahead, sp_redo, sp_redo_last; /* reads made ahead; taken back for another cog's write; for a bytecode left to the interpreter */
 	p8x32a_sp sp[8];
 	p8x32a_sprow sp_row[P8X32A_SP_ROWS];
 	struct { p8x32a_sprow *row; uint16_t k; uint8_t prev, site; } sp_note[160]; /* slots a proof found, kept if it holds */
@@ -283,6 +304,9 @@ typedef struct p8x32a {
 
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
 void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify); /* the Spin runner: 0 off, 1 observe, 2 run */
+/* window > 0: a runner cog reads hub RAM up to that many clock cycles ahead of the other cogs; a write to a long read
+   ahead, at a time before the read's, takes the cog back to that read (exact: the read is then made in its turn) */
+void p8x32a_spin_ahead(p8x32a *p, unsigned window);
 void p8x32a_spin_report(const p8x32a *p, void *file);           /* what it knows, as text (FILE *) */
 /* The lazy cog on a chip of its own. give: away becomes a copy of p with only that cog to run, its own bus (lazy_pins)
    and translator (again: the same cog as at the last give, away keeps the blocks it translated); put / until: what p's away_write / away_until were told, in that order, on away's thread;
