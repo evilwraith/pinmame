@@ -140,6 +140,9 @@ typedef struct p8x32a_jst {
 	uint64_t *pnow;        /* p8x32a.now */
 	uint32_t ca, csz;      /* test builds: chkfn checks a hub read */
 	void (*chkfn)(struct p8x32a_jst *st);
+	/* a block's read of INA at hlatch through the mask hd: 1 with the pins in hs if event_run would run it now,
+	   0 if it must wait (the block stops before it) */
+	uint32_t (*inafn)(struct p8x32a_jst *st);
 } p8x32a_jst;
 #define P8X32A_JOUT 256 /* the OUTA writes a run of blocks may leave */
 #define P8X32A_JN 64    /* journal entries */

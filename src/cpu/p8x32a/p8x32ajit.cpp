@@ -61,6 +61,10 @@ bool supported(uint32_t i, int outa)
 	// a hub op that may end a block (run_local's dec jh)
 	if (op <= 2) return !fwc(i) && (fim(i) || src_of(i) <= 0x1F0) && (!fwr(i) || dst_of(i) < 0x1F0);
 	if (!op_ok(op)) return false;
+#ifdef P8JIT_A64
+	// an unconditional read of INA: the block asks st.inafn (AArch64 emitter only)
+	if (!fim(i) && src_of(i) == 0x1F2 && !outa && cond_of(i) == 15 && !is_jump(op) && !(fwr(i) && dst_of(i) >= 0x1F0)) return true;
+#endif
 	if (!fim(i) && src_of(i) >= 0x1F0 && (src_of(i) > 0x1F1 || is_jump(op))) return false;
 	if (fwr(i) && dst_of(i) >= 0x1F0)
 		return outa && dst_of(i) == 0x1F4 && ((op >= OP_ROR && op <= OP_SAR) || (op >= OP_MOVS && op <= OP_MOVI) || (op >= OP_AND && op <= OP_SUB) || op == OP_MOV);
@@ -1201,6 +1205,24 @@ struct Emit {
 				// CNT: this instruction's time
 				a.add(RAX, T2, 4 * k);
 				a.mov(ECX, EAX);
+			} else if (src_of(i) == 0x1F2) {
+				// INA at this instruction's time, through D for a test: st.inafn reads it as event_run would,
+				// or says it must wait and the block stops before this slot
+				Label got = a.new_label();
+				a.add(RAX, T2, 4 * k);
+				a.str(RAX, stf(offsetof(p8x32a_jst, hlatch)));
+				if (op == 0x18 || op == 0x19) {
+					a.ldr(EDX, cog(dst_of(i)));
+					a.str(EDX, stf(offsetof(p8x32a_jst, hd)));
+				} else
+					sti(a, offsetof(p8x32a_jst, hd), ~0u);
+				a.str(FL, stf(offsetof(p8x32a_jst, fl)));
+				ccall(offsetof(p8x32a_jst, inafn));
+				a.cbnz(EAX, got);
+				movi32(a, ESI, i);
+				stop_before(k, ESI, true);
+				a.bind(got);
+				a.ldr(ECX, stf(offsetof(p8x32a_jst, hs)));
 			} else a.ldr(ECX, cog(src_of(i)));
 			a.ldr(EDX, cog(dst_of(i)));
 		}

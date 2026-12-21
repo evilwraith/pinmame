@@ -1619,6 +1619,18 @@ static uint32_t jit_hub(p8x32a_jst * const st)
 	return hub_rw(p, n, st->hi, st->hs, st->hd, st->latch + 2, st->latch + 4, st->fl);
 }
 
+/* a translated block's read of INA, as event_run reads it */
+static uint32_t jit_ina(p8x32a_jst * const st)
+{
+	p8x32a * const p = (p8x32a *)st->chip;
+	const uint64_t now = st->hlatch;
+	if (*st->pgen != st->gen || p->stop || st->loop->state != LOOP_SEARCH) return 0;
+	if (((now << 4) | 8 | (uint64_t)st->n) >= st->lim || now + 2 >= st->dis) return 0;
+	p->now = now;
+	st->hs = ina(p, now, st->hd);
+	return 1;
+}
+
 #ifdef P8X32A_CHECK
 static void jit_chk(p8x32a_jst * const st)
 {
@@ -1692,6 +1704,7 @@ static int run_local(p8x32a * const p, const int n, const uint64_t t, const uint
 	st.n = (unsigned)n;
 	st.chip = p;
 	st.hubfn = jit_hub;
+	st.inafn = jit_ina;
 	st.pnow = &p->now;
 #ifdef P8X32A_CHECK
 	st.chkfn = jit_chk;
@@ -1740,7 +1753,9 @@ static int run_local(p8x32a * const p, const int n, const uint64_t t, const uint
 		}
 		if (!lb && e->word != ix) dec_fill(e, ix);
 		/* event instructions are never translated */
-		if (lb || (p->jit_build && !(fl & 4) && (e->kind != K_NL || (p->lz_on && n == p->lz ? e->fl & (F_OUTA | F_HUBRD) : e->jh)) && !(e->fl & F_INA))) {
+		/* (an unconditional read of INA may be in a block: the translator asks jit_ina; one that cannot gives no block) */
+		if (lb || (p->jit_build && !(fl & 4) && (e->kind != K_NL || (p->lz_on && n == p->lz ? e->fl & (F_OUTA | F_HUBRD) : e->jh)) &&
+		    (!(e->fl & F_INA) || (e->cond == 15 && e->kind != K_NL && !(p->lz_on && n == p->lz))))) {
 			const unsigned a = (pc - 1) & 511;
 			p8x32a_jblk *b = lb ? lb : jit_get(p, n, a, ix);
 			unsigned k;
