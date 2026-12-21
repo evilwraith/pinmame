@@ -315,6 +315,8 @@ static int sp_leave(p8x32a * const p, const int n, const int learn)
 	unsigned i = 0, hubs = 0, done = 0;
 	p->spinrun &= (uint8_t)~(1u << n);
 	if (x->nev) p->sp_deopt++;
+	/* (a log that overflowed cannot be replayed: SP_NEED keeps a long loop from getting here) */
+	if (x->over) p->sp_inexact++;
 	memcpy(c->ram + SP_REG0, x->reg0, sizeof(x->reg0));
 	c->i = c->ix = SPIN_FETCH_WORD;
 	c->cond = 1;
@@ -456,6 +458,9 @@ static void sp_run(p8x32a * const p, const int n, const uint64_t t, const uint64
 #define SP_END } return 0
 /* no handler for this form: the interpreter's */
 #define SP_NONE return x->dry ? 3 : sp_leave(p, n, 0)
+/* A loop longer than the log cannot be given back midway (sp_leave replays the log): every transition it can take
+   must be known before it starts, or the interpreter takes the whole bytecode */
+#define SP_NEED(prev_, site) do { if (!x->dry && x->row->k[prev_][site] == SP_KNONE) return sp_leave(p, n, 1); } while (0)
 /* the rest of the bytecode is known by its sub-opcode */
 #define SP_SUB(sub) do { x->row = sp_row(p, x->op, (sub) + 1u); if (!x->row) SP_NONE; if (!x->dry && x->row->st != 1) return sp_leave(p, n, x->row->st == 0); } while (0)
 /* a jump offset of one or two bytes at PC, sign-extended into A */
@@ -708,6 +713,11 @@ static int sp_h_bytes_fill(SP_ARGS)
 	RD(3, 4, DC - 12);
 	C = Q;
 	DC -= 12;
+	if (A) {
+		SP_NEED(3, 4);
+		SP_NEED(4, 4);
+		SP_NEED(4, 0);
+	}
 	for (D = 0; D < A; D++) WR(4, 1, C + D, B);
 	SP_END;
 }
@@ -723,6 +733,12 @@ static int sp_h_bytes_move(SP_ARGS)
 	C = Q;
 	DC -= 12;
 	if (C <= B) SP_NONE;
+	if (A) {
+		SP_NEED(3, 4);
+		SP_NEED(4, 5);
+		SP_NEED(5, 4);
+		SP_NEED(5, 0);
+	}
 	while (A) {
 		A--;
 		RD(4, 1, B + A);
