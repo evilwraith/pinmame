@@ -22,7 +22,7 @@ enum { EV_NONE, EV_HUB, EV_EXEC, EV_DONE, EV_WAITPIN, EV_RESTART, EV_SLEEP };
 #define P8_INLINE static
 #define P8_COLD static
 #endif
-enum { LOOP_SEARCH, LOOP_RECORD, LOOP_SLEEP };
+enum { LOOP_SEARCH, LOOP_RECORD, LOOP_SLEEP, LOOP_LEARN }; /* LEARN: on the plain path for the Spin runner (p8x32a_spin.inc) */
 /* p8x32a_loop.dirty: DIRTY_REG a register changed (complete(), logged by spin_log), which a Spin loop may do within an iteration;
    DIRTY_IO anything else, also register writes on the paths that only run while searching (run_local, event_run, the JIT) */
 enum { DIRTY_IO = 1, DIRTY_REG = 2 }; // leave IO at 1!
@@ -132,6 +132,9 @@ P8_INLINE void jit_write(p8x32a * const p, const int n, const unsigned s, const 
 
 P8_COLD void lazy_run(p8x32a *p, uint64_t t);
 static void lazy_exit(p8x32a *p);
+/* the Spin runner's recorder (p8x32a_spin.inc) */
+static void sp_rec_exec(p8x32a *p, int n, uint64_t t0);
+static void sp_rec_hub(p8x32a *p, int n, uint32_t a, uint32_t q);
 /* the lazy cog catches up to t */
 #define lazy_catch(p, t) do { if ((p)->lz_on && (t) > (p)->lz_at) lazy_run((p), (t)); } while (0)
 
@@ -968,7 +971,7 @@ static void loop_in(p8x32a * const p, const int n, const unsigned op, const uint
 static void loop_edge(p8x32a * const p, const int n, const unsigned head, const uint64_t t)
 {
 	p8x32a_loop * const l = &p->loop[n];
-	if (l->spin) return;
+	if (l->spin || l->state == LOOP_LEARN) return;
 	if (l->state == LOOP_RECORD) {
 		if (head == l->head || l->nins > P8X32A_PAT / 2) { l->edge = 1; l->edge_head = (uint16_t)head; l->edge_t = t; }
 		return;
@@ -1163,6 +1166,7 @@ static void loop_post(p8x32a * const p, const int n)
 static void idle(p8x32a * const p, const int n)
 {
 	p8x32a_cog * const c = &p->cog[n];
+	p->spinrun &= (uint8_t)~(1u << n);
 	if (c->restart_at != P8X32A_NEVER) { c->ev = EV_RESTART; c->ev_t = c->restart_at + 2; }
 	else c->ev = EV_NONE;
 }
@@ -1336,6 +1340,7 @@ static void do_hub(p8x32a * const p, const int n)
 		}
 		q = op == 2 ? w : op == 1 ? (w >> ((a & 2) * 8)) & 0xFFFF : (w >> ((a & 3) * 8)) & 0xFF;
 		if (p->loop[n].state == LOOP_RECORD) loop_hub_access(p, n, a, op);
+		else if (p->sp[n].rec) sp_rec_hub(p, n, a, q);
 	}
 	if (m3 >= c->disable_at) { idle(p, n); return; }
 	complete(p, n, m3, q, p->sys_c);
@@ -1392,6 +1397,7 @@ static void exec(p8x32a * const p, const int n)
 	c->cond = (uint8_t)(((COND(i) >> ((c->c << 1) | c->z)) & 1) && !c->cancel);
 	c->s = FIM(i) ? SRC(i) : SRC(i) == 0x1F2 ? ina(p, t2, (op == 0x18 || op == 0x19) ? c->ram[DST(i)] : 0xFFFFFFFFu) : sread(p, n, SRC(i), t2);
 	c->d = c->ram[DST(i)];
+	if (p->sp[n].rec) sp_rec_exec(p, n, t0);
 	if (!c->run || (c->cond && (op == 3 || op >= 0x3C)) || (!FIM(i) && (SRC(i) == 0x1F1 || SRC(i) == 0x1FC || SRC(i) == 0x1FD)))
 		p->loop[n].dirty |= DIRTY_IO;
 	else if (!FIM(i) && SRC(i) == 0x1F2 && p->loop[n].state == LOOP_RECORD)
@@ -1438,8 +1444,12 @@ static void restart(p8x32a * const p, const int n)
 	c->c = c->z = c->cancel = c->run = 0;
 	c->disable_at = P8X32A_NEVER;
 	c->restart_at = P8X32A_NEVER;
+	p->spinrun &= (uint8_t)~(1u << n);
+	p->sp[n].rec = 0;
 	exec(p, n);
 }
+
+#include "p8x32a_spin.inc"
 
 /* an instruction touching nothing other cogs or the pins can see */
 static int local(const p8x32a_cog * const c)
@@ -2117,7 +2127,8 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 		gen = p->sched_gen;
 	again:
 		p->now = b->ev_t;
-		if (b->ev == EV_HUB) {
+		if (p->spinrun >> best & 1) sp_run(p, best, t, bk2, gen);
+		else if (b->ev == EV_HUB) {
 			if (!b->run || p->loop[best].state != LOOP_SEARCH || !run_local(p, best, t, bk2, gen)) do_hub(p, best);
 		} else switch (b->ev) {
 		case EV_EXEC:
@@ -2134,12 +2145,17 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 		if (p->loop[best].state == LOOP_RECORD) loop_post(p, best);
 		/* local instructions may run ahead of other cogs */
 		while (b->ev == EV_EXEC && b->ev_t <= t && (local(b) || issue_local(b))) {
-			if (p->loop[best].state == LOOP_RECORD || !local(b)) exec(p, best);
+			if (p->loop[best].state != LOOP_SEARCH || !local(b)) exec(p, best);
 			else run_local(p, best, t, bk2, gen);
 			if (p->loop[best].state == LOOP_RECORD) loop_post(p, best);
 		}
 #ifdef P8X32A_SPIN_LOOPS
-		if (p->loop[best].state == LOOP_SEARCH && (spin_at_fetch(b) || pasm_at_hub(b))) spin_search(p, best);
+		/* the Spin runner takes a cog waiting at a fetch (or, observing, has the interpreter log the bytecode) */
+		if (p->sp_on && p->loop[best].state == LOOP_SEARCH && !(p->spinrun >> best & 1) && spin_at_fetch(b)) {
+			if (p->sp_on == 1) sp_observe(p, best);
+			else sp_enter(p, best);
+		}
+		if (p->loop[best].state == LOOP_SEARCH && !(p->spinrun >> best & 1) && ((!p->sp_on && spin_at_fetch(b)) || pasm_at_hub(b))) spin_search(p, best);
 #endif
 		/* run again while still the earliest */
 		if (gen == p->sched_gen && b->ev != EV_NONE && b->ev_t <= t && !p->stop && ev_key(b, best) < bk2) goto again;
@@ -2182,8 +2198,10 @@ void p8x32a_reset(p8x32a *p, uint64_t t)
 	memset(p->nco_lvl, 0, sizeof(p->nco_lvl));
 	p->pins_ok = 0;
 	p->sleepers = p->waiters = 0;
+	p->spinrun = 0;
 	for (n = 0; n < 8; n++) {
 		loop_reset(&p->loop[n]);
+		p->sp[n].rec = 0;
 #ifdef P8X32A_SPIN_LOOPS
 		p->spin[n].nseen = 0;
 		p->spin[n].skip = p->spin[n].fails = 0;

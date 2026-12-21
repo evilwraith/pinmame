@@ -1161,6 +1161,18 @@ static MACHINE_INIT(pinheck)
 	if (!pinheck_test_off("PINHECK_JIT") && (prop.chip.jit = p8x32a_jit_new()) != NULL)
 		prop.chip.jit_build = p8x32a_jit_build;
 #endif
+	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
+	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every
+	   bytecode through the interpreter and its proof, none run by a handler; PINHECK_SPIN_VERIFY=n: one in n;
+	   PINHECK_SPIN_REPORT: what it knows, to stderr at the end */
+#ifdef PINHECK_TEST_HOOKS
+	{
+		const char * const e = pinheck_env("PINHECK_SPIN"), * const v = pinheck_env("PINHECK_SPIN_VERIFY");
+		p8x32a_spin_runner(&prop.chip, e ? atoi(e) : 2, v ? (unsigned)atoi(v) : 4096);
+	}
+#else
+	p8x32a_spin_runner(&prop.chip, 2, 4096);
+#endif
 	prop_set_log(&prop, pinheck_prop_log, NULL);
 	prop_set_tx(&prop, pinheck_prop_tx, NULL);
 	/* a reset re-runs MACHINE_INIT but not the sound start: restart the audio's time base with the Propeller's */
@@ -1245,6 +1257,7 @@ static MACHINE_STOP(pinheck)
 	prop.chip.jit = NULL;
 	prop.chip.jit_build = NULL;
 #endif
+	if (pinheck_test_on("PINHECK_SPIN_REPORT")) p8x32a_spin_report(&prop.chip, stderr);
 	if (!locals.idle && dmd_on) pinheck_dmd_stop();
 #ifdef PINHECK_TEST_HOOKS
 	if (test.uart1) fclose(test.uart1);

@@ -150,6 +150,43 @@ struct p8x32a_jblk {
 /* translate the run at cog address a; var[k]: bits slot k has changed in; outa: record OUTA writes (lazy cog) */
 typedef p8x32a_jblk *(*p8x32a_jit_fn)(void *jit, p8x32a_jblk *old, unsigned a, uint32_t ix, const uint32_t *ram, const uint32_t *var, int outa);
 
+/* The Spin runner (p8x32a_spin.inc): a cog running the ROM's Spin interpreter is run bytecode by bytecode in C, with
+   the interpreter itself as the referee: it runs a bytecode once on the plain path while its events are logged, the
+   handler is run against that log, and only what the log proved is used. */
+#define P8X32A_SP_LOG 256   /* events of one bytecode that can be logged */
+#define P8X32A_SP_SITES 24  /* event sites of a handler; 0 and the last three are ways to the next fetch */
+#define P8X32A_SP_ROWS 768
+typedef struct p8x32a_spev {
+	uint8_t kind, sz;
+	uint16_t k;             /* instruction slots since the last hub access (or the fetch) */
+	uint32_t a, v;
+} p8x32a_spev;
+
+/* what is known of one bytecode (and sub-opcode): the slots between its events, site to site */
+typedef struct p8x32a_sprow {
+	uint32_t key;           /* opcode | (sub-opcode + 1) << 8 */
+	uint8_t st, why;        /* st: 0 not proven, 1 proven, 2 failed (why, at), 3 no handler */
+	uint16_t at;
+	uint32_t n, used;       /* times proven; times run */
+	uint16_t k[P8X32A_SP_SITES][P8X32A_SP_SITES];
+} p8x32a_sprow;
+
+typedef struct p8x32a_sp {
+	uint8_t rec;            /* the recorder: 1 armed at a pending fetch, 2 logging */
+	uint8_t op, step, prev, dry, over, end, fetching;
+	uint8_t hsz, hwr, hsite;
+	uint16_t nev, rec_kend, di, hk;
+	p8x32a_spev *ev;        /* this bytecode's events so far (the runner's, then the recorder's) */
+	p8x32a_sprow *row;
+	uint32_t reg[6], reg0[6]; /* dcall, pbase, vbase, dbase, pcurr, dcurr ($1EA to $1EF); reg0: at the fetch */
+	uint32_t v[8];          /* a handler's values across its events */
+	uint32_t ha, hv, hq;    /* the event issued: address, value written; hq: value read */
+	uint64_t flat, base, lat, rec_t0; /* the fetch's hub slot; start of the first slot after the last access; the issued access's slot */
+	uint64_t t, lim;
+	unsigned gen;
+	p8x32a_spev evs[P8X32A_SP_LOG];
+} p8x32a_sp;
+
 /* a decoded instruction word, valid while word matches the instruction being run */
 typedef struct p8x32a_dec {
 	uint32_t word;
@@ -214,9 +251,22 @@ typedef struct p8x32a {
 	uint8_t jcode[8][64];
 	uint64_t jot[P8X32A_JOUT];
 	uint32_t jov[P8X32A_JOUT];
+	uint8_t sp_on;              /* the Spin runner: 0 off, 1 log every bytecode, 2 run what is proven */
+	uint8_t spinrun;            /* bit n: the runner has cog n */
+	unsigned sp_verify, sp_vc;  /* every sp_verify-th bytecode goes through the interpreter again (0: none) */
+	uint16_t sp_nrow;
+	uint16_t sp_idx[4096];      /* row + 1 by hash of its key */
+	uint64_t sp_run, sp_lle, sp_deopt, sp_inexact; /* bytecodes run by handlers; left to the interpreter; given back midway; faults */
+	p8x32a_sp sp[8];
+	p8x32a_sprow sp_row[P8X32A_SP_ROWS];
+	struct { p8x32a_sprow *row; uint16_t k; uint8_t prev, site; } sp_note[160]; /* slots a proof found, kept if it holds */
+	uint16_t sp_nnote;
+	void *sp_dump;              /* test: FILE the logs go to */
 } p8x32a;
 
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
+void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify); /* the Spin runner: 0 off, 1 observe, 2 run */
+void p8x32a_spin_report(const p8x32a *p, void *file);           /* what it knows, as text (FILE *) */
 void p8x32a_reset(p8x32a *p, uint64_t t);
 void p8x32a_run_until(p8x32a *p, uint64_t t);
 uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir);
