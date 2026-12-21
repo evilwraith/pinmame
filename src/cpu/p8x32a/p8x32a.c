@@ -959,7 +959,7 @@ static void loop_in(p8x32a * const p, const int n, const unsigned op, const uint
 {
 	p8x32a_loop * const l = &p->loop[n];
 	const uint32_t mask = (op == 0x18 || op == 0x19) ? d : 0xFFFFFFFFu;
-	if (l->nin == 4 || l->spin) { l->dirty |= DIRTY_IO; return; }
+	if (l->nin == 4 || l->spin == 1) { l->dirty |= DIRTY_IO; return; }
 	l->in_mask[l->nin] = mask;
 	l->in_val[l->nin++] = s & mask;
 }
@@ -1002,6 +1002,23 @@ static int spin_at_fetch(const p8x32a_cog * const c)
 	return c->ev == EV_HUB && ((c->p - 1) & 511) == SPIN_FETCH && c->i == SPIN_FETCH_WORD && c->run && (c->ptr & 0x3FFF) == SPIN_PTR;
 }
 
+/* A PASM loop that moves registers on its way round (an idle FullDuplexSerial steps a pointer through its buffer
+   indices, 12 instructions and two hub reads an iteration) is never clean for loop_edge. It is recorded like a Spin
+   loop instead (p8x32a_loop.spin = 2): from one wait for a hub slot to the next wait at the same instruction, the
+   register writes logged, and it sleeps if the cog RAM is then as it was and nothing changed outside the cog. Unlike
+   a Spin loop it may read INA, as a polling loop does. */
+static int pasm_at_hub(const p8x32a_cog * const c)
+{
+	return c->ev == EV_HUB && c->run && OP(c->i) <= 2 && (c->ptr & 0x3FFF) != SPIN_PTR;
+}
+
+/* is the cog back at the event its recording began with */
+static int spin_at_head(const p8x32a_cog * const c, const p8x32a_loop * const l, const p8x32a_spin * const sp)
+{
+	if (l->spin == 2) return pasm_at_hub(c) && ((c->p - 1) & 511) == sp->head;
+	return spin_at_fetch(c) && (uint16_t)c->ram[SPIN_PCURR] == sp->head;
+}
+
 static void spin_fail(p8x32a * const p, const int n)
 {
 	p8x32a_spin * const sp = &p->spin[n];
@@ -1023,13 +1040,14 @@ static void spin_log(p8x32a * const p, const int n, const unsigned r, const uint
 	sp->log_e[sp->nlog++] = (uint16_t)l->nsnap;
 }
 
-/* at a fetch while searching */
+/* at a fetch, or a PASM cog's wait for a hub slot, while searching */
 static void spin_search(p8x32a * const p, const int n)
 {
 	p8x32a_cog * const c = &p->cog[n];
 	p8x32a_loop * const l = &p->loop[n];
 	p8x32a_spin * const sp = &p->spin[n];
-	const uint16_t pc = (uint16_t)c->ram[SPIN_PCURR];
+	const int pasm = !spin_at_fetch(c);
+	const uint16_t pc = pasm ? (uint16_t)((c->p - 1) & 511) : (uint16_t)c->ram[SPIN_PCURR];
 	int k;
 	if (sp->skip) { sp->skip--; return; }
 	if (p->lz_on && n == p->lz) return;
@@ -1042,7 +1060,7 @@ static void spin_search(p8x32a * const p, const int n)
 	}
 	loop_reset(l);
 	l->state = LOOP_RECORD;
-	l->spin = 1;
+	l->spin = pasm ? 2 : 1;
 	l->nsnap = 1;
 	l->nin = 0;
 	sp->head = pc;
@@ -1059,9 +1077,10 @@ static void spin_post(p8x32a * const p, const int n)
 	p8x32a_loop * const l = &p->loop[n];
 	p8x32a_spin * const sp = &p->spin[n];
 	if ((l->dirty & DIRTY_IO) || c->ev == EV_NONE || c->ev == EV_RESTART) { spin_fail(p, n); return; }
-	if (spin_at_fetch(c) && (uint16_t)c->ram[SPIN_PCURR] == sp->head) {
+	if (spin_at_head(c, l, sp)) {
 		const uint64_t per = c->ev_t - sp->snap_t[0];
-		int same;
+		uint32_t m = 0;
+		int same, k;
 		if (!per || per % 16 || memcmp(c->ram, sp->ram0, sizeof(sp->ram0))) { spin_fail(p, n); return; }
 		c->ev_t -= per;
 		c->t0 -= per;
@@ -1071,9 +1090,13 @@ static void spin_post(p8x32a * const p, const int n)
 		c->t0 += per;
 		c->latch += per;
 		if (!same || !loop_same(p, n, p->now)) { spin_fail(p, n); return; }
+		/* the pins it reads wake it, as they wake a polling loop */
+		for (k = 0; k < l->nin; k++) m |= l->in_mask[k];
+		m = (m & ~p->bus.pure_in) ? 0xFFFFFFFFu : m;
+		if (p->lz_on && (m & p->lz_pins)) { spin_fail(p, n); return; }
 		sp->fails = 0;
 		l->period = per;
-		l->wake = 0;
+		l->wake = m;
 		l->t0 = c->ev_t;
 		l->state = LOOP_SLEEP;
 		p->sleepers |= (uint8_t)(1u << n);
@@ -2116,7 +2139,7 @@ void p8x32a_run_until(p8x32a *p, uint64_t t)
 			if (p->loop[best].state == LOOP_RECORD) loop_post(p, best);
 		}
 #ifdef P8X32A_SPIN_LOOPS
-		if (p->loop[best].state == LOOP_SEARCH && spin_at_fetch(b)) spin_search(p, best);
+		if (p->loop[best].state == LOOP_SEARCH && (spin_at_fetch(b) || pasm_at_hub(b))) spin_search(p, best);
 #endif
 		/* run again while still the earliest */
 		if (gen == p->sched_gen && b->ev != EV_NONE && b->ev_t <= t && !p->stop && ev_key(b, best) < bk2) goto again;
