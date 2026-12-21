@@ -1091,6 +1091,78 @@ static void careful_pre(mips32_state * const s, careful * const k)
 	}
 }
 
+/* A register with bits not known yet (a port read; in PinHeck's games every read of the port that carries the
+   Propeller's reply line, 175,000 a second in America's Most Haunted, each for another pin of the port) keeps the core
+   on the careful path until the register is written again, instruction by instruction, though nothing reads it:
+   digitalRead masks its pin out of the value at once, and the register is overwritten thirteen instructions later in
+   the caller. This looks ahead from the load, over at most PROV_SCAN instructions on the one path they can take (no
+   conditional branch; a jump or a return through a register not written on the way), for a write of the whole
+   register with no read of it before (an AND that masks the unknown bits out is no read, as in careful_pre). Found,
+   fast_run runs them; anything that leaves the path is an exception (exc_seq moves), and then, or when fast_run
+   cannot run one of them, the careful path goes on as before with the register still marked. */
+#define PROV_SCAN 24
+static void prov_scan(mips32_state * const s)
+{
+	const unsigned r = s->prov_reg;
+	const uint32_t m = prov_regmask(s);
+	const uint32_t * const g = REGS(s);
+	uint32_t pc = s->pc, npc = s->npc, written = 0;
+	/* a jump in the delay slot of a jump is not followed */
+	int jumped = npc != pc + 4;
+	unsigned n;
+
+	s->pr_gen = s->prov_gen;
+	s->pr_seq = s->exc_seq;
+	s->pr_end = 0;
+	if ((s->srsctl & 7) != s->prov_set) return;
+	for (n = 1; n <= PROV_SCAN; n++) {
+		uint32_t op, rd, t = npc + 4;
+		int wr, jmp = 0;
+		if (!FETCHABLE(s, pc)) return;
+		op = FETCH(s, pc);
+		wr = gpr_use(op, &rd);
+		if (wr == -2) return;
+		switch (op >> 26) {
+		case 0x00:
+			switch (FUNCT(op)) {
+			case 0x08: case 0x09: /* JR, JALR */
+				if (jumped || RS(op) == r || (written >> RS(op) & 1)) return;
+				t = g[RS(op)];
+				jmp = 1;
+				break;
+			/* SYSCALL, BREAK, the traps; MULT and DIV take more than a cycle */
+			case 0x0C: case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B:
+			case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x36:
+				return;
+			}
+			break;
+		case 0x02: case 0x03: /* J, JAL */
+			if (jumped) return;
+			t = (npc & 0xF0000000u) | (op & 0x03FFFFFFu) << 2;
+			jmp = 1;
+			break;
+		/* conditional branches and traps, the coprocessors (ERET, WAIT), SPECIAL2 (MUL's extra cycle) */
+		case 0x01: case 0x04: case 0x05: case 0x06: case 0x07: case 0x14: case 0x15: case 0x16: case 0x17:
+		case 0x10: case 0x11: case 0x12: case 0x13: case 0x1C:
+			return;
+		}
+		if (rd >> r & 1) {
+			int safe = 0;
+			if ((op >> 26) == 0x00 && FUNCT(op) == 0x24 && RS(op) != RT(op)) {
+				const unsigned o = RS(op) == r ? RT(op) : RS(op);
+				safe = !(written >> o & 1) && !(g[o] & m);
+			} else if ((op >> 26) == 0x0C)
+				safe = !(UIMM(op) & m);
+			if (!safe) return;
+		}
+		if (wr == (int)r) { s->pr_end = s->cycles + n; return; }
+		if (wr > 0) written |= 1u << wr;
+		jumped = jmp;
+		pc = npc;
+		npc = t;
+	}
+}
+
 static int irq_pending(const mips32_state * const s)
 {
 	return s->eic_ripl > (int)ST_IPL(s->status) && (s->status & (ST_IE | ST_EXL | ST_ERL)) == ST_IE;
@@ -1099,6 +1171,8 @@ static int irq_pending(const mips32_state * const s)
 int mips32_run(mips32_state *s, int cycles)
 {
 	const uint64_t start = s->cycles, end = start + (uint64_t)(cycles > 0 ? cycles : 0);
+	uint64_t lim;
+	int ahead;
 
 	s->stop = 0;
 	s->count_at = s->c0 = s->cycles;
@@ -1116,7 +1190,17 @@ int mips32_run(mips32_state *s, int cycles)
 				if (s->stop) break;
 			}
 		}
-		if (!s->waiting && !s->prov && fast_run(s, end < s->ti_at ? end : s->ti_at)) {
+		lim = end < s->ti_at ? end : s->ti_at;
+		ahead = 0;
+		if (s->prov) {
+			if (s->pr_gen != s->prov_gen) prov_scan(s);
+			/* on the path prov_scan followed: fast_run up to the write of the register */
+			ahead = s->pr_end > s->cycles && s->exc_seq == s->pr_seq;
+			if (ahead && s->pr_end < lim) lim = s->pr_end;
+		}
+		if (!s->waiting && (!s->prov || ahead) && fast_run(s, lim)) {
+			/* the last of them wrote the register whole: known */
+			if (ahead && s->cycles == s->pr_end && s->exc_seq == s->pr_seq) s->prov = 0;
 		} else if (s->waiting) {
 			uint64_t burn = end - s->cycles;
 			count_sync(s, s->cycles);

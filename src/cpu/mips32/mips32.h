@@ -86,6 +86,11 @@ struct mips32_state {
 	int prov_kind;
 	unsigned prov_set, prov_reg, prov_gen, prov_n;
 	uint32_t prov_v, prov_mask, prov_tok, unc, unc_tok;
+	/* the instructions ahead of that register's load that are known not to read it, the last one writing it whole
+	   (prov_scan): fast_run may run them. pr_end: the cycle count after the last, 0 none; for prov_gen pr_gen, while
+	   exc_seq is pr_seq */
+	uint64_t pr_end;
+	unsigned pr_gen, pr_seq;
 #ifdef MIPS32_IDLE_LOOPS
 	/* idle loops (fast_run): the last taken backward branch's target, its cycle and registers, stores that changed memory */
 	uint32_t lp_head, lp_state, lp_wr, lp_wr0;
