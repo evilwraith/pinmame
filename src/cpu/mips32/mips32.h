@@ -54,6 +54,14 @@ typedef struct mips32_bus {
 
 /* fast_run's data first, in as few cache lines as it fits (checked in mips32.c): its scalars in line 0, the region
    table and what mips32_run checks between fast_run calls in lines 1-2, then the register sets, aligned so that each takes exactly two lines */
+/* Translated blocks (mips32jit.cpp). A block runs the instructions from its address on the current register set and
+   the state, as fast_run would, and returns the cycles it took << 32 | the address to go on at; cyc is the most it can
+   take, fn NULL where nothing translates. mips32_run uses them from a block's start while a whole block fits. */
+typedef uint64_t (*mips32_jfn)(uint32_t *regs, mips32_state *s);
+typedef struct mips32_jblk { mips32_jfn fn; uint32_t cyc; } mips32_jblk;
+typedef struct mips32_jit_mem { uint32_t ram_size, flash_pa, flash_size; } mips32_jit_mem;
+typedef const mips32_jblk *(*mips32_jit_fn)(void *jit, uint32_t pc, const uint8_t *code, uint32_t nwords, const mips32_jit_mem *m);
+
 struct mips32_state {
 	uint32_t pc, npc, hi, lo;
 	int delay;
@@ -91,6 +99,15 @@ struct mips32_state {
 	   exc_seq is pr_seq */
 	uint64_t pr_end;
 	unsigned pr_gen, pr_seq;
+	/* the translator (mips32_jit): blocks by address for the program at kseg0 address jva, jsize bytes at jcode; the
+	   RAM (physical 0) and that program's memory as a block's loads and stores reach them */
+	void *jit;
+	mips32_jit_fn jit_build;
+	const mips32_jblk **jtab;
+	const uint8_t *jcode, *jflash;
+	uint8_t *jram;
+	uint32_t jva, jsize;
+	mips32_jit_mem jmem;
 #ifdef MIPS32_IDLE_LOOPS
 	/* idle loops (fast_run): the last taken backward branch's target, its cycle and registers, stores that changed memory */
 	uint32_t lp_head, lp_state, lp_wr, lp_wr0;
@@ -102,6 +119,9 @@ struct mips32_state {
 void mips32_init(mips32_state *s, const mips32_bus *bus, int shadow_sets, uint32_t prid);
 void mips32_reset(mips32_state *s);
 void mips32_direct(mips32_state *s, int slot, uint32_t base, uint32_t size, const uint8_t *rd, uint8_t *wr);
+/* translate the program in direct region code_slot, mapped at kseg0 address va, with the RAM in ram_slot (physical 0);
+   tab: one zeroed entry per instruction word, kept by the caller; jit NULL: none */
+void mips32_jit(mips32_state *s, void *jit, mips32_jit_fn build, const mips32_jblk **tab, uint32_t va, int code_slot, int ram_slot);
 int mips32_run(mips32_state *s, int cycles);
 uint32_t *mips32_regs(mips32_state *s);
 void mips32_uncertain(mips32_state *s, uint32_t mask, uint32_t token); /* from bus.read: bits of this read not known yet */

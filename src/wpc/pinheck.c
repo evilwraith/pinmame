@@ -22,6 +22,7 @@
 #include "pinheck/prop.h"
 #ifdef PINMAME_JIT_ASMJIT
 #include "cpu/p8x32a/p8x32ajit.h"
+#include "cpu/mips32/mips32jit.h"
 #endif
 #include "pinheck/rtc.h"
 #include "pinheck/bootldr.h"
@@ -620,10 +621,19 @@ static int64_t pinheck_local_now(void)
 	return (int64_t)t + (int64_t)difftime(t, mktime(&u));
 }
 
+#ifdef PINMAME_JIT_ASMJIT
+static void *pic_jit;  /* the PIC32's translator (mips32jit.cpp) and its blocks by address */
+static const mips32_jblk **pic_jtab;
+#endif
+
 static void pinheck_tick(int param)
 {
 	pic32mx *soc = pic32cpu_soc();
 	(void)param;
+#ifdef PINMAME_JIT_ASMJIT
+	/* the PIC32's translator, again after every reset of the PIC32, which clears it */
+	if (pic_jit && pic_jtab && !soc->cpu.jit_build && soc->flash) mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+#endif
 	if (locals.idle) return;
 	prop_catch_up(&prop, soc->cpu.cycles);
 #ifdef PINHECK_TEST_HOOKS
@@ -1169,6 +1179,18 @@ static MACHINE_INIT(pinheck)
 #ifdef PINMAME_JIT_ASMJIT
 	if (!pinheck_test_off("PINHECK_JIT") && (prop.chip.jit = p8x32a_jit_new()) != NULL)
 		prop.chip.jit_build = p8x32a_jit_build;
+#endif
+#ifdef PINMAME_JIT_ASMJIT
+	/* the PIC32's program translated as well (mips32jit.cpp; test hook PINHECK_MIPS_JIT=0: interpreted). The blocks
+	   are kept over a reset: the program does not change */
+	{
+		pic32mx * const soc = pic32cpu_soc();
+		if (!pic_jit && !pinheck_test_off("PINHECK_MIPS_JIT")) {
+			pic_jit = mips32_jit_new();
+			pic_jtab = pic_jit ? (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab)) : NULL;
+		}
+		(void)soc; /* attached by pinheck_tick: the CPU's reset, which comes after this, clears the PIC32 */
+	}
 #endif
 	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
 	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every

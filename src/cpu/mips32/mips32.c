@@ -994,6 +994,56 @@ out:
 	return 1;
 }
 
+/* Translated blocks, from a block's start (not in a delay slot) in kernel mode, while a whole block fits before lim;
+   returns whether any ran. A block that runs nothing has met an instruction that is fast_run's or the careful path's. */
+static int jit_run(mips32_state * const s, const uint64_t lim)
+{
+	uint32_t * const r = REGS(s);
+	uint32_t pc = s->pc;
+	uint64_t cyc = s->cycles;
+	if (s->delay || s->npc != pc + 4 || USER(s)) return 0;
+	for (;;) {
+		const uint32_t i = pc - s->jva;
+		const mips32_jblk *b;
+		uint64_t q;
+		if (i >= s->jsize || (i & 3)) break;
+		b = s->jtab[i >> 2];
+		if (!b) {
+			b = s->jit_build(s->jit, pc, s->jcode + i, (s->jsize - i) >> 2, &s->jmem);
+			if (!b) break;
+			s->jtab[i >> 2] = b;
+		}
+		if (!b->fn || cyc + b->cyc > lim) break;
+		q = b->fn(r, s);
+		if (!(q >> 32)) break;
+		cyc += q >> 32;
+		pc = (uint32_t)q;
+	}
+	if (cyc == s->cycles) return 0;
+	s->pc = pc;
+	s->npc = pc + 4;
+	s->cycles = cyc;
+	return 1;
+}
+
+void mips32_jit(mips32_state *s, void *jit, mips32_jit_fn build, const mips32_jblk **tab, uint32_t va, int code_slot, int ram_slot)
+{
+	const mips32_region * const code = &s->region[code_slot], * const ram = &s->region[ram_slot];
+	s->jit = NULL;
+	s->jit_build = NULL;
+	if (!jit || !build || !tab || !code->rd || !ram->wr || ram->base || (va & 0x1FFFFFFFu) != code->base) return;
+	s->jit = jit;
+	s->jit_build = build;
+	s->jtab = tab;
+	s->jva = va;
+	s->jsize = code->size & ~3u;
+	s->jcode = s->jflash = code->rd;
+	s->jram = ram->wr;
+	s->jmem.ram_size = ram->size;
+	s->jmem.flash_pa = code->base;
+	s->jmem.flash_size = code->size;
+}
+
 /* registers an instruction reads (mask) and writes (*rd, -1: none or not always); -2: other register sets */
 #define R1(n) (1u << (n))
 static int gpr_use(const uint32_t op, uint32_t * const rd)
@@ -1198,7 +1248,7 @@ int mips32_run(mips32_state *s, int cycles)
 			ahead = s->pr_end > s->cycles && s->exc_seq == s->pr_seq;
 			if (ahead && s->pr_end < lim) lim = s->pr_end;
 		}
-		if (!s->waiting && (!s->prov || ahead) && fast_run(s, lim)) {
+		if (!s->waiting && (!s->prov || ahead) && ((s->jit_build && jit_run(s, lim)) || fast_run(s, lim))) {
 			/* the last of them wrote the register whole: known */
 			if (ahead && s->cycles == s->pr_end && s->exc_seq == s->pr_seq) s->prov = 0;
 		} else if (s->waiting) {
