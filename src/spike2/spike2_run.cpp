@@ -70,13 +70,16 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -130,18 +133,103 @@ static volatile sig_atomic_t g_stop = 0;
 
 static double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count(); }
 
+// Nothing that answers the game may wait for the drive. The log is on the table's drive, the cabinets' USB drive
+// behind a one-threaded FUSE file system: while VPX loads a large table there (HDP, 2026-12-21: 1.2 GB of texture
+// cache), a line's write took up to 8 s, the thread that answers the node bus stood in it (598 polls for half a
+// minute, a six line report spread over 17 s), and the game, with boards that did not answer, switched the bus off
+// and exited (status 5). So a line is stamped where it is logged and written by a thread of its own, as is every
+// other file written to that drive while the game runs (OnDrive). A child between fork and exec has no such
+// thread: it writes at once.
+static std::mutex g_driveMutex;
+static std::condition_variable g_driveCv;
+static std::deque<std::function<void()>> g_driveJobs;
+static bool g_driveEnd = false;
+static std::thread g_driveThread;
+static pid_t g_drivePid = 0;
+static unsigned g_driveDropped = 0;
+
+static void DriveWriter()
+{
+   std::unique_lock<std::mutex> lock(g_driveMutex);
+   for (;;) {
+      g_driveCv.wait(lock, [] { return g_driveEnd || !g_driveJobs.empty(); });
+      if (g_driveJobs.empty())
+         break; // the end, and nothing left
+      std::deque<std::function<void()>> jobs;
+      jobs.swap(g_driveJobs);
+      const unsigned dropped = g_driveDropped;
+      g_driveDropped = 0;
+      lock.unlock();
+      for (const auto& job : jobs)
+         job();
+      if (g_log) {
+         if (dropped)
+            fprintf(g_log, "%7.2f %u log lines were dropped: the drive took none for too long\n", Now(), dropped);
+         fflush(g_log);
+      }
+      lock.lock();
+   }
+}
+
+// Run a write to the drive on the writer thread, in order with the log's lines
+static void OnDrive(std::function<void()> job)
+{
+   {
+      const std::lock_guard<std::mutex> lock(g_driveMutex);
+      if (g_driveEnd || !g_driveThread.joinable()) { // before the thread or after it: here and now
+         job();
+         return;
+      }
+      if (g_driveJobs.size() >= 20000) { // a drive that takes nothing for minutes: the run goes on, lines are lost
+         g_driveDropped++;
+         return;
+      }
+      g_driveJobs.push_back(std::move(job));
+   }
+   g_driveCv.notify_one();
+}
+
+static void LogClose()
+{
+   if (getpid() != g_drivePid)
+      return;
+   {
+      const std::lock_guard<std::mutex> lock(g_driveMutex);
+      g_driveEnd = true;
+   }
+   g_driveCv.notify_one();
+   if (g_driveThread.joinable())
+      g_driveThread.join();
+   if (g_log)
+      fflush(g_log);
+}
+
+static void LogOpen(const string& path)
+{
+   g_log = fopen(path.c_str(), "w");
+   g_drivePid = getpid();
+   g_driveThread = std::thread(DriveWriter);
+   atexit(LogClose); // every way out of main() writes what is queued
+}
+
 static void Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 static void Log(const char* format, ...)
 {
    if (!g_log)
       return;
+   char text[4096];
+   const int head = snprintf(text, sizeof(text), "%7.2f ", Now());
    va_list arg;
    va_start(arg, format);
-   fprintf(g_log, "%7.2f ", Now());
-   vfprintf(g_log, format, arg);
-   fputc('\n', g_log);
-   fflush(g_log);
+   const int body = vsnprintf(text + head, sizeof(text) - head - 1, format, arg);
    va_end(arg);
+   size_t n = size_t(head) + (body < 0 ? 0 : std::min(size_t(body), sizeof(text) - head - 2));
+   text[n++] = '\n';
+   if (getpid() != g_drivePid) { // a child before its exec
+      if (write(fileno(g_log), text, n) < 0) { }
+      return;
+   }
+   OnDrive([line = string(text, n)] { fwrite(line.data(), 1, line.size(), g_log); });
 }
 
 static void OnTerm(int) { g_stop = 1; }
@@ -1419,8 +1507,10 @@ static bool FindSwitchTable(pid_t pid, std::vector<GameSwitch>& table, uint32_t&
 // The table as a file beside the logs, <name>-switches.txt: a title's map needs its "swid <board>
 // <input> <id>" lines (which button a board-fired coil follows), and until now they came from a run
 // of PAD's shim. Written when the table is found and again when the game has filled in the numbers.
-static void WriteSwitchFile(const std::vector<GameSwitch>& table)
+static void WriteSwitchFile(const std::vector<GameSwitch>& now)
 {
+   // on the writer thread (OnDrive): the caller reads the game's memory once a second and must not wait for the drive
+   OnDrive([table = now] {
    FILE* const f = fopen((LogDir() + '/' + LogName() + "-switches.txt").c_str(), "w");
    if (!f)
       return;
@@ -1428,6 +1518,7 @@ static void WriteSwitchFile(const std::vector<GameSwitch>& table)
    for (size_t id = 1; id < table.size(); id++)
       fprintf(f, "swid %d %d %d   # number %d, rest %s\n", (int)table[id].node, (int)table[id].input, (int)id, (int)table[id].number, table[id].restHigh ? "high" : "low");
    fclose(f);
+   });
 }
 
 // The host's switches: the block the library writes (PAD's padsw: a byte per switch id at 8 for the
@@ -2235,7 +2326,7 @@ int main(int argc, char** argv)
    g_t0 = std::chrono::steady_clock::now();
    MakeDirs(LogDir());
    MakeDirs(Up(SavedPath()));
-   g_log = fopen((LogDir() + '/' + LogName() + "-helper.log").c_str(), "w");
+   LogOpen(LogDir() + '/' + LogName() + "-helper.log");
 
    struct sigaction sa = {};
    sa.sa_handler = OnTerm;
