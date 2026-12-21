@@ -67,6 +67,45 @@ unsigned procgame_audio_rate(void);
 unsigned procgame_audio_channels(void);
 unsigned procgame_audio(short *dst, unsigned frames);
 
+/* A game made for its own machine on a P3-ROC (machineType pdb) has no VPinMAME numbers: its
+   switches, coils and RGB LEDs go by the names in its machine yaml, in a block of its own beside
+   the shared one (ProcNames.h). Whether the game that runs is one is settled when it has started,
+   before the first switch is passed on, and stands until it stops.
+
+   These are safe from any thread and never wait on the game. What "changed since the last call"
+   is kept for one caller of each function. Indices are positions in the name table, from 0 */
+#define PROCGAME_NAMES_NO_GAME   0 /* no game runs */
+#define PROCGAME_NAMES_NOT_READY 1 /* the game is starting */
+#define PROCGAME_NAMES_NONE      2 /* the game runs and speaks numbers */
+#define PROCGAME_NAMES_READY     3
+#define PROCGAME_NAME_SWITCH 0
+#define PROCGAME_NAME_COIL   1
+#define PROCGAME_NAME_LED    2
+int procgame_names_state(void);
+int procgame_name_count(int kind);
+/* The name of item index into name; 0 outside the table */
+int procgame_name(int kind, int index, char *name, unsigned size);
+/* A switch by name or index: 1 active, 0 inactive. By name it may be set before the game is ready
+   and is passed on when it is; an unknown name is said once on stderr. "Before the game is ready"
+   begins at procgame_start(): with no game (PROCGAME_NAMES_NO_GAME) a call is dropped, so a host
+   sets no switch before its Run has returned with the machine running (src/wpc/procgame.c starts
+   the game in its machine init, and a table's Controller.Run waits for that) */
+void procgame_set_named_switch(const char *name, int active);
+void procgame_set_named_switch_index(int index, int active);
+/* (index, value) pairs into pairs, at most max_pairs of them; what does not fit comes at the next
+   call. Coils: the level, 0 to 100; a coil driven at any time since the last call is given as
+   driven and its 0 at the next call at the earliest. LEDs: the colour as 0x00BBGGRR. Displays (a
+   score display's line, in the order they came): (display, command), with its newest text from
+   procgame_display_text() */
+int procgame_changed_coils(int *pairs, int max_pairs);
+int procgame_changed_leds(int *pairs, int max_pairs);
+int procgame_changed_displays(int *pairs, int max_pairs);
+int procgame_display_text(int display, char *text, unsigned size);
+int procgame_flippers_enabled(void);
+/* src/wpc/procgame.c, on its own thread: the switches set above go to the game. A game with names
+   takes no numbered switch */
+void procgame_pump_named_switches(void);
+
 /* Diagnostics: the game loop's heartbeat, torn reads, and the audio dropped to stay in step */
 void procgame_stats(unsigned *heartbeat, unsigned *torn_reads, unsigned *audio_resyncs, unsigned *audio_dropped_bytes);
 

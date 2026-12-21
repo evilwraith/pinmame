@@ -625,3 +625,55 @@ PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
 // whose game did not start runs with nothing behind it, so a host should check this and stop it.
 // PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
 PINMAMEAPI PINMAME_STATUS PinmameGetProcGameError(char* const p_buffer, const int size);
+
+// A P-ROC game made for its own machine (a P3-ROC, machineType pdb: Spooky's Total Nuclear Annihilation) has no
+// VPinMAME numbers: its switches, coils and RGB LEDs go by the names in its machine yaml. For such a game the functions
+// below give a host that face; the numbered state (PinmameGetChangedLamps...) means nothing for it, and a numbered
+// switch is not passed on to it. Fork only.
+//
+// They read a block the game process publishes and never wait on the game; they may be called from any thread, and
+// while no game runs (they then answer PINMAME_PROCGAME_NAMES_NO_GAME, 0 or nothing). An index is a position in the
+// name table, from 0, fixed while the game runs. What "changed since the last call" is kept for ONE caller per
+// function and starts over when the game stops.
+typedef enum {
+	PINMAME_PROCGAME_NAMES_NO_GAME = 0,   // no P-ROC game runs
+	PINMAME_PROCGAME_NAMES_NOT_READY = 1, // the game is starting
+	PINMAME_PROCGAME_NAMES_NONE = 2,      // the game runs and speaks VPinMAME numbers
+	PINMAME_PROCGAME_NAMES_READY = 3
+} PINMAME_PROCGAME_NAMES;
+
+typedef enum {
+	PINMAME_PROCGAME_NAME_SWITCH = 0,
+	PINMAME_PROCGAME_NAME_COIL = 1,
+	PINMAME_PROCGAME_NAME_LED = 2
+} PINMAME_PROCGAME_NAME_KIND;
+
+typedef struct {
+	int index;
+	int value;
+} PinmameProcGameChange;
+
+PINMAMEAPI PINMAME_PROCGAME_NAMES PinmameGetProcGameNamesState();
+PINMAMEAPI int PinmameGetProcGameNameCount(const PINMAME_PROCGAME_NAME_KIND kind);
+// The name of an item into p_buffer; PINMAME_STATUS_EMULATOR_NOT_RUNNING outside the table or before the names are ready
+PINMAMEAPI PINMAME_STATUS PinmameGetProcGameName(const PINMAME_PROCGAME_NAME_KIND kind, const int index, char* const p_buffer, const int size);
+// A switch: state 1 active, 0 inactive (normally-closed switches are the game side's business). By name it may be set
+// while the game is starting and reaches the game when it is ready; an unknown name is reported once (stderr).
+// "Starting" begins when the procgame machine starts its game (its machine init, after PinmameRun()): a call made
+// with no game (PINMAME_PROCGAME_NAMES_NO_GAME) is dropped, not kept. So a host must not set a switch before its own
+// Run has seen the machine running (PinmameIsRunning() == 1), which is when a table's Controller.Run returns
+PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitch(const int index, const int state);
+PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitchByName(const char* const p_name, const int state);
+// Up to maxChanges (index, value) rows of what changed since the last call, returned as their count; rows that do not
+// fit come at the next call, none is dropped. The first call for a game gives every item once.
+//  Coils: value is the level, 0 (off) to 100 (percent driven). A coil that was driven at any time since the last call
+//         is reported driven at this call and its return to 0 at the next call at the earliest, however short the pulse
+//  LEDs:  value is the colour as an OLE_COLOR, 0x00BBGGRR (what VBScript's RGB(r, g, b) gives)
+PINMAMEAPI int PinmameGetProcGameChangedCoils(PinmameProcGameChange* const p_changes, const int maxChanges);
+PINMAMEAPI int PinmameGetProcGameChangedLEDs(PinmameProcGameChange* const p_changes, const int maxChanges);
+// 1 while the game has its flippers enabled (the flippers of such a table are flipped by the table)
+PINMAMEAPI int PinmameGetProcGameFlippersEnabled();
+// Score displays outside the P3-ROC (the game's lines to its display board, "<command>:<display>:<text>"): one row per
+// line in the order they came, index = the display, value = the command; the text is that display's newest
+PINMAMEAPI int PinmameGetProcGameChangedDisplays(PinmameProcGameChange* const p_changes, const int maxChanges);
+PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char* const p_buffer, const int size);
