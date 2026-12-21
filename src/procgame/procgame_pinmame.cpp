@@ -5,7 +5,9 @@
 
 #include "procgame_public.h"
 #include "ProcBridge.h"
+#include "ProcNames.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -24,6 +26,10 @@ std::string gameDir;
 std::string stopped;
 // The frame as the game drew it, before the palette (pyprocgame) or as RGB24 (SkeletonGame)
 unsigned char frame[PROC_HD_MAX_BYTES];
+// A game of its own machine: its names, and what a host asks by them. It outlives the bridge, so a
+// host's call from another thread never meets a bridge that is being made or taken down
+procgame::ProcNames names;
+std::atomic<int> namesState { PROCGAME_NAMES_NO_GAME };
 
 void copy_text(const std::string &text, char *dst, unsigned size)
 {
@@ -52,13 +58,18 @@ extern "C" int procgame_start(const char *game_dir, unsigned timeout_ms, char *e
 {
    procgame_stop();
    stopped.clear();
+   procgame::ProcNames::RemoveStale();
+   namesState = PROCGAME_NAMES_NOT_READY;
    bridge = std::make_unique<procgame::ProcBridge>();
    if (!bridge->Start(game_dir ? game_dir : "") || !bridge->WaitReady(timeout_ms)) {
       stopped = bridge->LastError(); /* procgame_running() answers it from now on */
       copy_text(stopped, error, error_size);
       bridge.reset();
+      namesState = PROCGAME_NAMES_NO_GAME;
       return 0;
    }
+   /* The game makes its name table before it reports ready: there now, or this game has none */
+   namesState = names.Attach() ? PROCGAME_NAMES_READY : PROCGAME_NAMES_NONE;
    return 1;
 }
 
@@ -68,6 +79,9 @@ extern "C" void procgame_stop(void)
       bridge->Stop();
       bridge.reset();
    }
+   namesState = PROCGAME_NAMES_NO_GAME;
+   names.Detach();
+   procgame::ProcNames::RemoveStale(); /* a game that was killed leaves its block */
 }
 
 extern "C" int procgame_running(char *reason, unsigned reason_size)
@@ -146,4 +160,114 @@ extern "C" void procgame_stats(unsigned *heartbeat, unsigned *torn_reads, unsign
    if (torn_reads) *torn_reads = bridge ? bridge->TornReads() : 0u;
    if (audio_resyncs) *audio_resyncs = bridge ? bridge->AudioResyncs() : 0u;
    if (audio_dropped_bytes) *audio_dropped_bytes = bridge ? bridge->AudioDroppedBytes() : 0u;
+}
+
+// --- a game with names -------------------------------------------------------------------------------
+
+namespace {
+
+void say_unknown()
+{
+   for (const std::string &name : names.TakeUnknownNames())
+      fprintf(stderr, "[procgame] the game has no switch named '%s'\n", name.c_str());
+}
+
+int take_pairs(size_t (procgame::ProcNames::*take)(procgame::ProcNames::Change *, size_t), int *pairs, int max_pairs)
+{
+   if (namesState != PROCGAME_NAMES_READY || !pairs || max_pairs <= 0)
+      return 0;
+   procgame::ProcNames::Change rows[256];
+   int total = 0;
+   while (total < max_pairs) {
+      const size_t want = (size_t)(max_pairs - total) < sizeof(rows) / sizeof(rows[0]) ? (size_t)(max_pairs - total) : sizeof(rows) / sizeof(rows[0]);
+      const size_t got = (names.*take)(rows, want);
+      for (size_t i = 0; i < got; i++) {
+         pairs[2 * (total + (int)i)] = rows[i].index;
+         pairs[2 * (total + (int)i) + 1] = rows[i].value;
+      }
+      total += (int)got;
+      if (got < want)
+         break;
+   }
+   return total;
+}
+
+}
+
+extern "C" int procgame_names_state(void) { return namesState; }
+
+extern "C" int procgame_name_count(int kind)
+{
+   if (namesState != PROCGAME_NAMES_READY || kind < 0 || kind > PROCGAME_NAME_LED)
+      return 0;
+   return (int)names.Count((procgame::ProcNames::Kind)kind);
+}
+
+extern "C" int procgame_name(int kind, int index, char *name, unsigned size)
+{
+   if (name && size)
+      name[0] = '\0';
+   if (namesState != PROCGAME_NAMES_READY || kind < 0 || kind > PROCGAME_NAME_LED || index < 0
+       || (size_t)index >= names.Count((procgame::ProcNames::Kind)kind))
+      return 0;
+   copy_text(names.Name((procgame::ProcNames::Kind)kind, index), name, size);
+   return 1;
+}
+
+extern "C" void procgame_set_named_switch(const char *name, int active)
+{
+   /* While the game starts too: the name table keeps it until the game is ready. Not for a game
+      that speaks numbers, and not with no game at all */
+   const int state = namesState;
+   if (!name || state == PROCGAME_NAMES_NO_GAME || state == PROCGAME_NAMES_NONE)
+      return;
+   names.SetSwitch(std::string(name), active != 0);
+   say_unknown();
+}
+
+extern "C" void procgame_set_named_switch_index(int index, int active)
+{
+   if (namesState == PROCGAME_NAMES_READY)
+      names.SetSwitch(index, active != 0);
+}
+
+extern "C" int procgame_changed_coils(int *pairs, int max_pairs) { return take_pairs(&procgame::ProcNames::TakeCoilChanges, pairs, max_pairs); }
+extern "C" int procgame_changed_leds(int *pairs, int max_pairs) { return take_pairs(&procgame::ProcNames::TakeLedChanges, pairs, max_pairs); }
+
+extern "C" int procgame_changed_displays(int *pairs, int max_pairs)
+{
+   if (namesState != PROCGAME_NAMES_READY || !pairs || max_pairs <= 0)
+      return 0;
+   procgame::ProcNames::DisplayLine rows[64];
+   const size_t got = names.TakeDisplayLines(rows, (size_t)max_pairs < sizeof(rows) / sizeof(rows[0]) ? (size_t)max_pairs : sizeof(rows) / sizeof(rows[0]));
+   for (size_t i = 0; i < got; i++) {
+      pairs[2 * i] = rows[i].display;
+      pairs[2 * i + 1] = rows[i].command;
+   }
+   return (int)got;
+}
+
+extern "C" int procgame_display_text(int display, char *text, unsigned size)
+{
+   if (text && size)
+      text[0] = '\0';
+   if (namesState != PROCGAME_NAMES_READY)
+      return 0;
+   copy_text(names.DisplayText(display), text, size);
+   return 1;
+}
+
+extern "C" int procgame_flippers_enabled(void)
+{
+   return namesState == PROCGAME_NAMES_READY && names.FlippersEnabled() ? 1 : 0;
+}
+
+extern "C" void procgame_pump_named_switches(void)
+{
+   /* On the bridge's thread, as every other call on it */
+   static std::vector<std::pair<int, bool>> queued;
+   if (!bridge || namesState != PROCGAME_NAMES_READY || !names.TakeSwitches(queued))
+      return;
+   for (const auto &sw : queued)
+      bridge->SetSwitch(sw.first, sw.second);
 }

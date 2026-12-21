@@ -203,7 +203,13 @@ static void procgame_io(int param)
 {
   (void)param;
   if (!locals.running) return;
-  procgame_sync_switches();
+  /* A game made for its own machine has no VPinMAME switch numbers: its switches come by name from
+     the host (libpinmame's PinmameSetProcGameSwitch...), and a matrix number passed on would be
+     taken for a position in its name table. Which game this is was settled when it started */
+  if (procgame_names_state() == PROCGAME_NAMES_READY)
+    procgame_pump_named_switches();
+  else
+    procgame_sync_switches();
   procgame_sync_outputs();
 }
 

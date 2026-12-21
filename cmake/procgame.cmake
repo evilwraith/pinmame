@@ -26,6 +26,7 @@ set(_PINMAME_PROCGAME_LIST_DIR ${CMAKE_CURRENT_LIST_DIR})
 function(_pinmame_procgame_add_library reference_target)
    add_library(procgame OBJECT
       ${_PINMAME_PROCGAME_LIST_DIR}/../src/procgame/ProcBridge.cpp
+      ${_PINMAME_PROCGAME_LIST_DIR}/../src/procgame/ProcNames.cpp
       ${_PINMAME_PROCGAME_LIST_DIR}/../src/procgame/procgame_pinmame.cpp
    )
    set_target_properties(procgame PROPERTIES
