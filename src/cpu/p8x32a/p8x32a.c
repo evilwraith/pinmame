@@ -1515,6 +1515,9 @@ static void dec_fill(p8x32a_dec * const e, const uint32_t i)
 	if (op <= 2 && FWR(i) && !FWC(i)) e->fl |= F_HUBRD;
 	/* as p8x32a_jit_build takes it */
 	e->jh = (uint8_t)(op <= 2 && !FWC(i) && (FIM(i) || SRC(i) <= 0x1F0) && (!FWR(i) || DST(i) < 0x1F0));
+	/* and a write to a counter or pin register by a plain instruction (the translator asks st.evfn, st.spwfn) */
+	if (FWR(i) && DST(i) >= 0x1F4 && ((op >= 0x08 && op <= 0x0E) || (op >= 0x14 && op <= 0x16) || (op >= 0x18 && op <= 0x21) || op == 0x28) &&
+	    (FIM(i) || SRC(i) < 0x1F0)) e->jh = 1;
 }
 
 /* do_hub + complete for cog n's hub op i at h; returns fl (Z bit 0, C bit 1) */
@@ -1631,6 +1634,24 @@ static uint32_t jit_ina(p8x32a_jst * const st)
 	return 1;
 }
 
+/* a translated block's write to a counter or pin register, as event_run makes it: may it run now; the write */
+static uint32_t jit_ev(p8x32a_jst * const st)
+{
+	p8x32a * const p = (p8x32a *)st->chip;
+	const uint64_t now = st->hlatch;
+	if (*st->pgen != st->gen || p->stop || st->loop->state != LOOP_SEARCH) return 0;
+	if (((now << 4) | 8 | (uint64_t)st->n) >= st->lim || now + 2 >= st->dis) return 0;
+	p->now = now;
+	return 1;
+}
+
+static uint32_t jit_spw(p8x32a_jst * const st)
+{
+	special_write((p8x32a *)st->chip, (int)st->n, st->hd, st->hs, st->hlatch + 1);
+	st->loop->dirty |= DIRTY_IO;
+	return 0;
+}
+
 #ifdef P8X32A_CHECK
 static void jit_chk(p8x32a_jst * const st)
 {
@@ -1705,6 +1726,8 @@ static int run_local(p8x32a * const p, const int n, const uint64_t t, const uint
 	st.chip = p;
 	st.hubfn = jit_hub;
 	st.inafn = jit_ina;
+	st.evfn = jit_ev;
+	st.spwfn = jit_spw;
 	st.pnow = &p->now;
 #ifdef P8X32A_CHECK
 	st.chkfn = jit_chk;

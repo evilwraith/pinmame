@@ -66,8 +66,14 @@ bool supported(uint32_t i, int outa)
 	if (!fim(i) && src_of(i) == 0x1F2 && !outa && cond_of(i) == 15 && !is_jump(op) && !(fwr(i) && dst_of(i) >= 0x1F0)) return true;
 #endif
 	if (!fim(i) && src_of(i) >= 0x1F0 && (src_of(i) > 0x1F1 || is_jump(op))) return false;
-	if (fwr(i) && dst_of(i) >= 0x1F0)
-		return outa && dst_of(i) == 0x1F4 && ((op >= OP_ROR && op <= OP_SAR) || (op >= OP_MOVS && op <= OP_MOVI) || (op >= OP_AND && op <= OP_SUB) || op == OP_MOV);
+	if (fwr(i) && dst_of(i) >= 0x1F0) {
+		const bool plain = (op >= OP_ROR && op <= OP_SAR) || (op >= OP_MOVS && op <= OP_MOVI) || (op >= OP_AND && op <= OP_SUB) || op == OP_MOV;
+#ifdef P8JIT_A64
+		// a write to a counter or pin register: the block asks st.evfn and st.spwfn (AArch64 emitter only)
+		if (!outa) return plain && dst_of(i) >= 0x1F4 && (fim(i) || src_of(i) < 0x1F0);
+#endif
+		return outa && dst_of(i) == 0x1F4 && plain;
+	}
 	return true;
 }
 
@@ -1199,6 +1205,18 @@ struct Emit {
 			else a.ldr(ECX, cogr(RSI));
 			a.ldr(EDX, cogr(DADRX));
 		} else {
+			if (!outa && fwr(i) && dst_of(i) >= 0x1F4) {
+				// a counter or pin register written: now if event_run would, else the block stops before this slot
+				Label go = a.new_label();
+				a.add(RAX, T2, 4 * k);
+				a.str(RAX, stf(offsetof(p8x32a_jst, hlatch)));
+				a.str(FL, stf(offsetof(p8x32a_jst, fl)));
+				ccall(offsetof(p8x32a_jst, evfn));
+				a.cbnz(EAX, go);
+				movi32(a, ESI, i);
+				stop_before(k, ESI, true);
+				a.bind(go);
+			}
 			if (imm) movi32(a, ECX, src_of(i));
 			else if (src_of(i) == 0x1F0) a.ldr(ECX, stf(offsetof(p8x32a_jst, par)));
 			else if (src_of(i) == 0x1F1) {
@@ -1397,7 +1415,13 @@ struct Emit {
 			a.lsl(ESI, R11D, 1);
 			a.orr(FL, FL, ESI);
 		}
-		if (!dyn && fwr(i) && dst_of(i) == 0x1F4) {
+		if (!dyn && !outa && fwr(i) && dst_of(i) >= 0x1F4) {
+			// the register takes the value (special_write)
+			a.str(EAX, stf(offsetof(p8x32a_jst, hs)));
+			sti(a, offsetof(p8x32a_jst, hd), dst_of(i));
+			a.str(FL, stf(offsetof(p8x32a_jst, fl)));
+			ccall(offsetof(p8x32a_jst, spwfn));
+		} else if (!dyn && fwr(i) && dst_of(i) == 0x1F4) {
 			// a lazy cog's OUTA write: record time + 2 and value
 			a.ldr(RSI, stf(offsetof(p8x32a_jst, ot)));
 			a.ldr(EDI, stf(offsetof(p8x32a_jst, on)));
