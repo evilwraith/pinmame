@@ -102,6 +102,17 @@ static uint64_t pins_next(void *ctx, uint64_t t)
 }
 
 /* each device only acts on changes of its own pins */
+/* P24's level changed at t */
+static void p24_set(pinheck_prop * const p, const uint64_t t, const int level)
+{
+	if (level == p->p24_level) return;
+	p->p24_level = (uint8_t)level;
+	if (!p->p24_rec) return;
+	if (p->p24_n == PROP_P24H) { p->p24_over = 1; return; }
+	p->p24_t[p->p24_n] = t;
+	p->p24_v[p->p24_n++] = (uint8_t)level;
+}
+
 static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 {
 	pinheck_prop * const p = (pinheck_prop *)ctx;
@@ -115,6 +126,7 @@ static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 	p->po_out = out;
 	p->po_dir = dir;
 	p->po_ok = 1;
+	if (ch & PIN_P24) p24_set(p, t, (dir & PIN_P24) ? (out & PIN_P24) != 0 : 0);
 	if (ch & PIN_P25) {
 		int tx = (dir & PIN_P25) ? (out & PIN_P25) != 0 : 1;
 		if (p->tx && tx != p->tx_level) {
@@ -204,6 +216,8 @@ static void restart(pinheck_prop *p, uint64_t t)
 	p->ee_bits = PIN_SCL | PIN_SDA;
 	p->sd_do = 1;
 	p->po_ok = 0;
+	/* no cog drives a pin after the reset */
+	p24_set(p, t, 0);
 	p->reset_pending = 0;
 	retime(p);
 }
@@ -599,46 +613,91 @@ static void head_moved(prop_worker * const w, unsigned h)
 	if (get_sc(&w->waiting) && (int)(h - w->want) >= 0) os_head_moved(&w->os);
 }
 
-static void run_cmd(pinheck_prop * const p, const prop_cmd * const c)
-{
-	p->stamp = c->stamp;
-	if (c->kind == CMD_CATCH_UP) do_catch_up(p, c->pic);
-	else if (c->kind == CMD_SAMPLE) {
-		/* prop_p24's catch-up and read, on this thread */
-		uint32_t dir, out;
-		do_catch_up(p, c->pic);
-		out = p8x32a_pins(&p->chip, p->chip.now, &dir);
-		p->samp_val[c->pins % PROP_SAMPS] = (uint8_t)((dir & PIN_P24) ? (out & PIN_P24) != 0 : 0);
-		put_rel(&p->samp_done, c->pins);
-	} else do_pic_pins(p, c->pic, c->pins);
-}
+/* The commands queued from h up to t, as one run of the chip. The PIC32 side posts a catch-up every few hundred of
+   its cycles and a P24 sample for every read of port F (some 167,000 a second in America's Most Haunted, nearly
+   all for the port's other pins); a worker that is behind took them one by one, each a run of a few hundred
+   Propeller cycles with its own start and end. None of them needs the chip to stop: a pin change only joins the
+   edge queue with its own time, a catch-up only names a time to reach, and a sample asks for P24 at a time, which
+   pins_out's changes give once the chip has passed it. So the chip runs to the first command's time, then once to
+   the last one's with P24's changes kept, and each sample is answered from them. The span is bounded (PROP_BATCH)
+   so a poster waiting for the queue's head is not kept and the changes fit. Returns the first command not taken. */
+#define PROP_BATCH 4000 /* PIC32 cycles; at 13 Propeller cycles to 10 (PLL16X on a 6.5 MHz crystal) under PROP_P24H */
+#define PROP_BATCH_SAMPS 512
+static int p24_check = -1; /* test hook PINHECK_P24_CHECK: run the commands one by one and compare each sample */
 
-/* The catch-ups and pin changes queued from h up to t, as one run of the chip. A pin change only joins the edge queue
-   with its own time, so the chip need not stop at the catch-ups between: it runs once, to the last of them. The
-   PIC32 side posts a catch-up every few hundred of its cycles; a worker that is behind took them one by one, each a
-   run of a few hundred Propeller cycles with its own start and end. The span is bounded so a poster waiting for
-   the queue's head is not kept. Returns the first command not taken. */
-#define PROP_BATCH 4000 /* PIC32 cycles */
 static unsigned run_batch(pinheck_prop * const p, prop_worker * const w, unsigned h, const unsigned t)
 {
-	uint64_t first = 0, last = 0;
-	int have = 0;
+	struct { uint64_t pic; uint32_t tok; } smp[PROP_BATCH_SAMPS];
+	uint64_t first = 0, last = 0, at;
+	unsigned ns = 0, k, j;
+	int have = 0, base;
+	const unsigned h0 = h;
+	if (p24_check < 0) { const char * const e = getenv("PINHECK_P24_CHECK"); p24_check = e && *e && *e != '0'; }
 	for (; h != t; h++) {
 		const prop_cmd * const c = &w->q[h % PROP_Q];
 		if (c->kind == CMD_PINS) {
-			/* a full edge queue is emptied by a catch-up to this change: the ones before it come first */
-			if (p->count == PROP_EDGES && have) { do_catch_up(p, last); have = 0; }
-			p->stamp = c->stamp;
-			do_pic_pins(p, c->pic, c->pins);
-		} else if (c->kind == CMD_CATCH_UP) {
+			/* a full edge queue is emptied by a catch-up of its own: that change starts the next run */
+			if (p->count == PROP_EDGES) { if (h == h0) { p->stamp = c->stamp; do_pic_pins(p, c->pic, c->pins); h++; } break; }
+			if (!p24_check) { p->stamp = c->stamp; do_pic_pins(p, c->pic, c->pins); }
+		} else if (c->kind == CMD_CATCH_UP || c->kind == CMD_SAMPLE) {
+			if (have && c->pic > first + PROP_BATCH) break;
+			if (c->kind == CMD_SAMPLE) {
+				if (ns == PROP_BATCH_SAMPS) break;
+				smp[ns].pic = c->pic;
+				smp[ns++].tok = c->pins;
+			}
 			if (!have) { first = last = c->pic; have = 1; }
 			if (c->pic > last) last = c->pic;
 			p->stamp = c->stamp;
-			if (last - first >= PROP_BATCH) { h++; break; }
 		} else
 			break;
 	}
-	if (have) do_catch_up(p, last);
+	if (!have && !p24_check) return h;
+	/* (the check takes the pin changes in their places, so its run starts where the chip is) */
+	if (!p24_check) do_catch_up(p, first);
+	base = p->p24_level;
+	p->p24_n = 0;
+	p->p24_over = 0;
+	p->p24_rec = 1;
+	if (p24_check) {
+		/* the old way, command by command, each sample read from the chip and compared with the changes kept */
+		static unsigned long long checked;
+		for (k = h0, j = 0; k != h; k++) {
+			const prop_cmd * const c = &w->q[k % PROP_Q];
+			p->stamp = c->stamp;
+			if (c->kind == CMD_PINS) { do_pic_pins(p, c->pic, c->pins); continue; }
+			do_catch_up(p, c->pic);
+			if (c->kind == CMD_SAMPLE) {
+				uint32_t dir, out = p8x32a_pins(&p->chip, p->chip.now, &dir);
+				const int exact = (dir & PIN_P24) ? (out & PIN_P24) != 0 : 0;
+				int v = base;
+				unsigned q;
+				for (q = 0; q < p->p24_n && p->p24_t[q] <= p->chip.now; q++) v = p->p24_v[q];
+				if (v != exact || p->p24_over) {
+					fprintf(stderr, "prop: P24 sample %u at %llu: %d from the chip, %d from %u changes kept\n", (unsigned)c->pins, (unsigned long long)p->chip.now, exact, v, p->p24_n);
+					abort();
+				}
+				if (!(++checked & 0xFFFFF)) fprintf(stderr, "prop: %llu P24 samples checked\n", checked);
+			}
+		}
+	} else
+		do_catch_up(p, last);
+	p->p24_rec = 0;
+	if (p->p24_over) {
+		if (p->log) p->log(p->log_ctx, "prop: more P24 changes in one run than are kept");
+		abort();
+	}
+	/* each sample as run_cmd reads it: P24 at the time the chip had reached once its command was done */
+	at = 0;
+	for (k = 0, j = 0; k < ns; k++) {
+		const uint64_t tp = to_prop(p, smp[k].pic);
+		int v;
+		if (tp && tp - 1 > at) at = tp - 1;
+		while (j < p->p24_n && p->p24_t[j] <= at) j++;
+		v = j ? p->p24_v[j - 1] : base;
+		p->samp_val[smp[k].tok % PROP_SAMPS] = (uint8_t)v;
+		put_rel(&p->samp_done, smp[k].tok);
+	}
 	return h;
 }
 
@@ -658,8 +717,7 @@ static void worker_loop(void *arg)
 		k = 0;
 		kind = w->q[h % PROP_Q].kind;
 		if (kind == CMD_QUIT) { put_rel(&w->head, h + 1); break; }
-		if (kind == CMD_PINS || kind == CMD_CATCH_UP) h = run_batch(p, w, h, t);
-		else { run_cmd(p, &w->q[h % PROP_Q]); h++; }
+		h = run_batch(p, w, h, t);
 		head_moved(w, h);
 	}
 }
