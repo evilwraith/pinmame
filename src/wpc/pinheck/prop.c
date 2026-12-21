@@ -613,6 +613,35 @@ static void run_cmd(pinheck_prop * const p, const prop_cmd * const c)
 	} else do_pic_pins(p, c->pic, c->pins);
 }
 
+/* The catch-ups and pin changes queued from h up to t, as one run of the chip. A pin change only joins the edge queue
+   with its own time, so the chip need not stop at the catch-ups between: it runs once, to the last of them. The
+   PIC32 side posts a catch-up every few hundred of its cycles; a worker that is behind took them one by one, each a
+   run of a few hundred Propeller cycles with its own start and end. The span is bounded so a poster waiting for
+   the queue's head is not kept. Returns the first command not taken. */
+#define PROP_BATCH 4000 /* PIC32 cycles */
+static unsigned run_batch(pinheck_prop * const p, prop_worker * const w, unsigned h, const unsigned t)
+{
+	uint64_t first = 0, last = 0;
+	int have = 0;
+	for (; h != t; h++) {
+		const prop_cmd * const c = &w->q[h % PROP_Q];
+		if (c->kind == CMD_PINS) {
+			/* a full edge queue is emptied by a catch-up to this change: the ones before it come first */
+			if (p->count == PROP_EDGES && have) { do_catch_up(p, last); have = 0; }
+			p->stamp = c->stamp;
+			do_pic_pins(p, c->pic, c->pins);
+		} else if (c->kind == CMD_CATCH_UP) {
+			if (!have) { first = last = c->pic; have = 1; }
+			if (c->pic > last) last = c->pic;
+			p->stamp = c->stamp;
+			if (last - first >= PROP_BATCH) { h++; break; }
+		} else
+			break;
+	}
+	if (have) do_catch_up(p, last);
+	return h;
+}
+
 static void worker_loop(void *arg)
 {
 	pinheck_prop * const p = (pinheck_prop *)arg;
@@ -620,15 +649,18 @@ static void worker_loop(void *arg)
 	unsigned h = w->head, t = h, k = 0;
 	uint64_t t0 = 0;
 	for (;;) {
+		int kind;
 		/* tail is read again only once the commands already seen are done: its line stays with the poster */
 		if (h == t && (t = get_acq(&w->tail)) == h) {
 			if (spin(&t0, &k)) { idle_wait(w, h); k = 0; }
 			continue;
 		}
 		k = 0;
-		if (w->q[h % PROP_Q].kind == CMD_QUIT) { put_rel(&w->head, h + 1); break; }
-		run_cmd(p, &w->q[h % PROP_Q]);
-		head_moved(w, ++h);
+		kind = w->q[h % PROP_Q].kind;
+		if (kind == CMD_QUIT) { put_rel(&w->head, h + 1); break; }
+		if (kind == CMD_PINS || kind == CMD_CATCH_UP) h = run_batch(p, w, h, t);
+		else { run_cmd(p, &w->q[h % PROP_Q]); h++; }
+		head_moved(w, h);
 	}
 }
 
