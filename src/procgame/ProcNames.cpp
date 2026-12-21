@@ -73,6 +73,10 @@ void ProcNames::Detach()
 {
    std::lock_guard<std::mutex> lock(m_mutex);
    CloseLocked();
+   // The next game is told its own unknown names
+   m_unknown.clear();
+   m_unknownSaid.clear();
+   m_unknownFull = false;
 }
 
 bool ProcNames::IsOpen() const
@@ -173,10 +177,19 @@ void ProcNames::QueueSwitchLocked(const std::string& name, bool active)
    const auto it = m_index[Switch].find(name);
    if (it != m_index[Switch].end())
       m_switches.emplace_back(it->second, active);
-   else if (!m_unknownSaid[name])
+   else if (m_unknownSaid.find(name) == m_unknownSaid.end())
    {
-      m_unknownSaid[name] = true;
-      m_unknown.push_back(name);
+      // Bounded: a table can make up names without end
+      if (m_unknownSaid.size() < kUnknownMax)
+      {
+         m_unknownSaid[name] = true;
+         m_unknown.push_back(name);
+      }
+      else if (!m_unknownFull)
+      {
+         m_unknownFull = true;
+         m_unknown.push_back(MoreUnknown());
+      }
    }
 }
 
@@ -195,7 +208,8 @@ void ProcNames::SetSwitch(const std::string& name, bool active)
          entry.second = active;
          return;
       }
-   m_early.emplace_back(name, active);
+   if (m_early.size() < kEarlyMax) // no machine has more switches than its name table can number
+      m_early.emplace_back(name, active);
 }
 
 void ProcNames::SetSwitch(int index, bool active)

@@ -1184,7 +1184,7 @@ void AudioThread(string stage, time_t startWall, int64_t startMs)
       if (held)
          memmove(buf.data(), buf.data() + whole, held);
       if (NowMs() >= nextLog) {
-         nextLog += 30000;
+         nextLog = NowMs() + 30000; // from now: after a silence the old sum was in the past and every read logged
          LOGI("audio: %llu bytes so far", (unsigned long long)total);
       }
    }

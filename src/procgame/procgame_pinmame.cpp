@@ -168,8 +168,12 @@ namespace {
 
 void say_unknown()
 {
-   for (const std::string &name : names.TakeUnknownNames())
-      fprintf(stderr, "[procgame] the game has no switch named '%s'\n", name.c_str());
+   for (const std::string &name : names.TakeUnknownNames()) {
+      if (name == procgame::ProcNames::MoreUnknown())
+         fprintf(stderr, "[procgame] further unknown switch names are not reported\n");
+      else
+         fprintf(stderr, "[procgame] the game has no switch named '%s'\n", name.c_str());
+   }
 }
 
 int take_pairs(size_t (procgame::ProcNames::*take)(procgame::ProcNames::Change *, size_t), int *pairs, int max_pairs)

@@ -63,7 +63,12 @@ public:
    // A switch by name: true active, false inactive (normally-closed is the game side's business).
    // Before Attach() the newest state per name is kept and applied when the block opens, so a
    // table that sets its trough right after starting the game is not lost. A name the table does
-   // not have is reported once by TakeUnknownNames().
+   // not have is reported once by TakeUnknownNames(). A table may send anything here (Solters' Hot
+   // Wheels table passes its plugin's own commands through SetSwitch, each one different), so what
+   // is remembered is bounded: the first kUnknownMax distinct unknown names are reported, then
+   // MoreUnknown() once, and nothing further is kept; before Attach() at most kEarlyMax names wait.
+   static constexpr size_t kUnknownMax = 32, kEarlyMax = 4096;
+   static const char* MoreUnknown() { return "(further unknown names are not reported)"; }
    void SetSwitch(const std::string& name, bool active);
    void SetSwitch(int index, bool active);
    // What to pass to ProcBridge::SetSwitch, in the order it was set.
@@ -109,6 +114,7 @@ private:
    std::vector<std::pair<int, bool>> m_switches;
    std::vector<std::string> m_unknown;
    std::map<std::string, bool> m_unknownSaid;
+   bool m_unknownFull = false;
 
    // Coils: the level last reported, the drive count last seen, and whether a pulse's 0 is owed
    std::vector<int> m_coilReported;
