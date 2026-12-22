@@ -541,6 +541,38 @@ static void pinheck_boot_tx(void *ctx, uint64_t t, int level) { (void)ctx; prop_
 static void pinheck_prop_tx(void *ctx, uint64_t t, int level) { (void)ctx; boot_rx(&boot, t, level); }
 
 /* once the bootloader stand-in has released the application, the Propeller can run on its own thread */
+#ifdef PINMAME_JIT_ASMJIT
+/* The PIC32's translator (mips32jit.cpp) and its blocks by address. They hold for the program they were made from:
+   they go when the bootloader programs the flash and when the machine stops, and stay over a reset */
+static void *pic_jit;
+static const mips32_jblk **pic_jtab;
+static unsigned int pic_jit_prog; /* boot.programmed when they were last known good */
+
+static void pic_jit_drop(void)
+{
+	pic32mx * const soc = pic32cpu_soc();
+	if (soc) mips32_jit(&soc->cpu, NULL, NULL, NULL, 0, 0, 1);
+	mips32_jit_free(pic_jit);
+	free((void *)pic_jtab);
+	pic_jit = NULL;
+	pic_jtab = NULL;
+}
+
+/* from pinheck_tick: attach it once the program runs, and again after every reset of the PIC32, which clears it */
+static void pic_jit_attach(pic32mx * const soc)
+{
+	if (soc->cpu.jit_build || !soc->flash || boot.state != BOOT_APP) return;
+	if (!pic_jit) {
+		if (pinheck_test_off("PINHECK_MIPS_JIT")) return; /* test hook PINHECK_MIPS_JIT=0: interpreted */
+		pic_jit = mips32_jit_new();
+		if (!pic_jit) return;
+		pic_jtab = (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab));
+		if (!pic_jtab) { pic_jit_drop(); return; }
+	}
+	mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+}
+#endif
+
 static uint64_t pinheck_hold(void *ctx, uint64_t cycle)
 {
 	(void)ctx;
@@ -548,6 +580,13 @@ static uint64_t pinheck_hold(void *ctx, uint64_t cycle)
 	if (boot.state == BOOT_APP && prop.worker) return 0;
 	prop_sync(&prop);
 	boot_advance(&boot, cycle);
+#ifdef PINMAME_JIT_ASMJIT
+	/* (the PIC32 runs nothing while the bootloader programs it, and comes through here before it runs again) */
+	if (boot.programmed != pic_jit_prog) {
+		pic_jit_prog = boot.programmed;
+		pic_jit_drop();
+	}
+#endif
 	return boot_hold(&boot, cycle);
 }
 
@@ -624,18 +663,12 @@ static int64_t pinheck_local_now(void)
 	return (int64_t)t + (int64_t)difftime(t, mktime(&u));
 }
 
-#ifdef PINMAME_JIT_ASMJIT
-static void *pic_jit;  /* the PIC32's translator (mips32jit.cpp) and its blocks by address */
-static const mips32_jblk **pic_jtab;
-#endif
-
 static void pinheck_tick(int param)
 {
 	pic32mx *soc = pic32cpu_soc();
 	(void)param;
 #ifdef PINMAME_JIT_ASMJIT
-	/* the PIC32's translator, again after every reset of the PIC32, which clears it */
-	if (pic_jit && pic_jtab && !soc->cpu.jit_build && soc->flash) mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+	pic_jit_attach(soc);
 #endif
 	if (locals.idle) return;
 	prop_catch_up(&prop, soc->cpu.cycles);
@@ -1185,18 +1218,6 @@ static MACHINE_INIT(pinheck)
 	if (!pinheck_test_off("PINHECK_JIT") && (prop.chip.jit = p8x32a_jit_new()) != NULL)
 		prop.chip.jit_build = p8x32a_jit_build;
 #endif
-#ifdef PINMAME_JIT_ASMJIT
-	/* the PIC32's program translated as well (mips32jit.cpp; test hook PINHECK_MIPS_JIT=0: interpreted). The blocks
-	   are kept over a reset: the program does not change */
-	{
-		pic32mx * const soc = pic32cpu_soc();
-		if (!pic_jit && !pinheck_test_off("PINHECK_MIPS_JIT")) {
-			pic_jit = mips32_jit_new();
-			pic_jtab = pic_jit ? (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab)) : NULL;
-		}
-		(void)soc; /* attached by pinheck_tick: the CPU's reset, which comes after this, clears the PIC32 */
-	}
-#endif
 	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
 	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every
 	   bytecode through the interpreter and its proof, none run by a handler; PINHECK_SPIN_VERIFY=n: one in n;
@@ -1232,6 +1253,9 @@ static MACHINE_INIT(pinheck)
 #endif
 	boot_init(&boot, memory_region(PINHECK_CPUREGION), (uint32_t)memory_region_length(PINHECK_CPUREGION), pinheck_boot_tx, NULL);
 	boot_set_log(&boot, pinheck_prop_log, NULL);
+#ifdef PINMAME_JIT_ASMJIT
+	pic_jit_prog = boot.programmed;
+#endif
 	if (hex_bytes) {
 		char msg[64];
 		sprintf(msg, "hex: %d bytes of program flash", hex_bytes);
@@ -1311,6 +1335,7 @@ static MACHINE_STOP(pinheck)
 	prop.chip.jit_build = NULL;
 	p8x32a_jit_free(lazy_jit);
 	lazy_jit = NULL;
+	pic_jit_drop();
 #endif
 	if (pinheck_test_on("PINHECK_SPIN_REPORT")) p8x32a_spin_report(&prop.chip, stderr);
 	if (!locals.idle && dmd_on) pinheck_dmd_stop();
