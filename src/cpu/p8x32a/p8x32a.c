@@ -437,6 +437,39 @@ P8_INLINE uint32_t pins_what(p8x32a * const p, const uint64_t t, const uint32_t 
 	return o;
 }
 
+/* From flushed to t (nothing pending before t, ctr_next valid) the only pin that moves is one counter's, one the bus
+   takes in runs (bus.pins_clock), and nothing else drives it: the counter, *n its changes in that time; else -1 */
+static int one_clock(p8x32a * const p, const uint64_t t, unsigned * const n)
+{
+	int k, one = -1;
+	uint32_t pin;
+	const p8x32a_cog *g;
+	uint64_t ph;
+	for (k = 0; k < p->nco_n; k++) {
+		const int j = p->nco_list[k];
+		if (p->nco_nt[j] > t) continue;
+		if (one >= 0) return -1;
+		one = j;
+	}
+	if (one < 0) return -1;
+	k = one & 1;
+	g = &p->cog[one >> 1];
+	/* the write that set it is in effect, single-ended, at most one change a cycle */
+	if (((g->ctr[k] >> 26) & 31) != 4 || p->flushed < g->ctr_at[k] || p->flushed < g->phs_t[k] || g->frq[k] >= 0x80000000u) return -1;
+	pin = 1u << (g->ctr[k] & 31);
+	if (!(pin & p->bus.clock_out) || !(p->cog_dir[one >> 1] & pin) || (p->reg_out & pin) || (p->lz_on && (p->lz_pins & pin))) return -1;
+	{
+		int j;
+		for (j = 0; j < p->nco_n; j++) {
+			const int q = p->nco_list[j];
+			if (q != one && (p->nco_lvl[q] & p->cog_dir[q >> 1] & pin)) return -1;
+		}
+	}
+	ph = (uint64_t)g->phs[k];
+	*n = (unsigned)(((ph + (uint64_t)g->frq[k] * (t - g->phs_t[k])) >> 31) - ((ph + (uint64_t)g->frq[k] * (p->flushed - g->phs_t[k])) >> 31));
+	return one;
+}
+
 static void flush(p8x32a * const p, const uint64_t t)
 {
 	for (;;) {
@@ -452,6 +485,18 @@ static void flush(p8x32a * const p, const uint64_t t)
 		if (!full) {
 			/* NCO changes up to the next pending point or t */
 			const uint64_t end = best >= 0 ? p->pend[best] : t + 1;
+			unsigned n;
+			int j;
+			if (p->bus.pins_clock && (j = one_clock(p, end - 1, &n)) >= 0) {
+				const uint32_t pin = 1u << (p->cog[j >> 1].ctr[j & 1] & 31);
+				if (n & 1) { p->nco_lvl[j] ^= pin; p->last_out ^= pin; }
+				p->bus.pins_clock(p->bus.ctx, pin, n, p->last_out, p->last_dir);
+				p->flushed = end - 1;
+				p->nco_nt[j] = ctr_toggle(&p->cog[j >> 1], j & 1, p->flushed);
+				p->nco_from[j] = p->flushed;
+				p->ctr_ok = 0;
+				continue;
+			}
 			do {
 				const uint64_t nt = nco_step(p, when, &out);
 				if (out != p->last_out && p->bus.pins_out) p->bus.pins_out(p->bus.ctx, when, out, p->last_dir);
@@ -497,6 +542,13 @@ static uint32_t ina(p8x32a * const p, const uint64_t t, const uint32_t m)
 {
 	uint32_t ext;
 	if (p->lz_on && (m & p->lz_pins)) return ina_lazy(p, t);
+	if (p->bus.pins_peek && !(m & ~p->bus.clock_in) && p->pins_ok && !(p->last_dir & m)) {
+		int k, v;
+		unsigned n = 0;
+		for (k = 0; k < p->npend; k++)
+			if (p->pend[k] <= t) break;
+		if (k == p->npend && (ctr_next(p, p->flushed) > t || one_clock(p, t, &n) >= 0) && (v = p->bus.pins_peek(p->bus.ctx, n)) >= 0) return (uint32_t)v;
+	}
 	flush(p, t);
 	ext = p->bus.pins_in ? p->bus.pins_in(p->bus.ctx, t) : 0;
 	return (p->last_dir & p->last_out) | (~p->last_dir & ext);

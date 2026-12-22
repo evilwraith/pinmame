@@ -35,6 +35,12 @@ typedef struct p8x32a_bus {
 	void (*away_write)(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h);
 	void (*away_until)(void *ctx, uint64_t t);
 	void (*away_back)(void *ctx);
+	/* optional: a run of changes of one pin alone, one of clock_out, a counter's output: pins_clock(pin, n, out, dir) for
+	   n pins_out calls, out and dir as after the last; pins_peek(n): the inputs in clock_in as they would read after n
+	   further changes of that pin, -1 if the device cannot tell without them */
+	void (*pins_clock)(void *ctx, uint32_t pin, unsigned n, uint32_t out, uint32_t dir);
+	int (*pins_peek)(void *ctx, unsigned n);
+	uint32_t clock_out, clock_in;
 } p8x32a_bus;
 
 typedef struct p8x32a_reg {

@@ -18,6 +18,8 @@ extern "C" {
 #define PROP_PAD 128
 
 typedef int (*prop_spi_fn)(void *ctx, int cs, int sclk, int mosi);
+typedef int (*prop_spi_clock_fn)(void *ctx, int cs, int mosi, unsigned n); /* n edges of SCLK alone: as n calls of the above */
+typedef int (*prop_spi_peek_fn)(void *ctx, unsigned n); /* MISO after n further edges, the card untouched; -1 not known */
 typedef void (*prop_log_fn)(void *ctx, const char *msg);
 typedef void (*prop_tx_fn)(void *ctx, uint64_t pic_cycle, int level);
 typedef void (*prop_ctr_fn)(void *ctx, uint64_t t, int cog, int ctr, uint32_t ctr_reg, uint32_t frq);
@@ -42,6 +44,8 @@ typedef struct pinheck_prop {
 	int po_ok;
 	int reset_pending;
 	prop_spi_fn sd;
+	prop_spi_clock_fn sd_clock;
+	prop_spi_peek_fn sd_peek;
 	void *sd_ctx;
 	prop_log_fn log;
 	void *log_ctx;
@@ -88,6 +92,8 @@ int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build);
 void prop_lazy_stop(pinheck_prop * const p);
 void prop_lazy_sync(pinheck_prop * const p);
 void prop_attach_sd(pinheck_prop * const p, prop_spi_fn fn, void *ctx);
+/* the same device for a run of clock edges (optional): the core then hands the SPI clock over in runs */
+void prop_attach_sd_clock(pinheck_prop * const p, prop_spi_clock_fn clock, prop_spi_peek_fn peek);
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx);
 void prop_set_tx(pinheck_prop * const p, prop_tx_fn fn, void *ctx);
 void prop_set_sound(pinheck_prop * const p, prop_ctr_fn ctr, prop_pins_fn pins, void *ctx);

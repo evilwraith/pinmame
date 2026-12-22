@@ -535,6 +535,8 @@ static void pinheck_prop_log(void *ctx, const char *msg)
 
 static int pinheck_blk_read(void *ctx, uint32_t lba, uint8_t *buf) { (void)ctx; return vfat_read(&vol, lba, buf); }
 static int pinheck_spi(void *ctx, int cs, int sclk, int mosi) { (void)ctx; return sd_update(&card, cs, sclk, mosi); }
+static int pinheck_spi_clock(void *ctx, int cs, int mosi, unsigned n) { (void)ctx; return sd_clock(&card, cs, mosi, n); }
+static int pinheck_spi_peek(void *ctx, unsigned n) { (void)ctx; return sd_peek(&card, n); }
 static void pinheck_boot_tx(void *ctx, uint64_t t, int level) { (void)ctx; prop_pic_pins(&prop, t, level ? 1u << 24 : 0); }
 static void pinheck_prop_tx(void *ctx, uint64_t t, int level) { (void)ctx; boot_rx(&boot, t, level); }
 
@@ -596,6 +598,7 @@ static void pinheck_open_card(void)
 	dev.read = pinheck_blk_read;
 	sd_init(&card, &dev);
 	prop_attach_sd(&prop, pinheck_spi, NULL);
+	prop_attach_sd_clock(&prop, pinheck_spi_clock, pinheck_spi_peek);
 }
 
 #ifdef PINHECK_TEST_HOOKS
