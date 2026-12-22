@@ -8,8 +8,9 @@
 
 namespace {
 
-// The boards' tick rate (what GetVersion reports and coil times are counted in)
-constexpr uint32_t TICKS_PER_SECOND = 100;
+// A coil command this short is the game checking the coil's driver at boot, not a fire: a power and no time where
+// a tick is 10 ms, one tick where it is 1 ms (VPMU's model reads them so, MAX_CHECK_PULSE_MS there)
+constexpr uint32_t CHECK_PULSE_MS = 2;
 
 bool led_insert_node(unsigned node) { return node == 1 || node == 8 || node == 9; }
 
@@ -359,6 +360,7 @@ void spike2_publisher::coil_publish(const uint8_t *p, int n)
 	if (!brief) {
 		m_b->lvl[node][idx] = p[4];
 		if (!m_coil_configured[node][idx]) { m_coil_configured[node][idx] = 1; return; }
+		if (m_board_runs && (unsigned(p[5] | p[6] << 8) + unsigned(p[8] | p[9] << 8)) * 1000u / m_tps <= CHECK_PULSE_MS) return;
 	}
 	m_b->coil[node][idx]++;
 	m_b->coil_decoded++;
@@ -385,12 +387,12 @@ void spike2_publisher::coil_drive_note(const uint8_t *p, int n)
 	if (k == NONE || node >= N || idx >= spike2_padled::COILS) return;
 	uint32_t until = 0;
 	if (k == FIRE && (pulse_pwr || hold_pwr)) {
-		until = m_now + pulse_t * 1000u / TICKS_PER_SECOND + hold_t * 1000u / TICKS_PER_SECOND;
+		until = m_now + pulse_t * 1000u / m_tps + hold_t * 1000u / m_tps;
 		if (!until) until = 1; // 0 means off
 	}
 	led_map();
 	m_b->drive_t0 = m_origin_ms;
-	m_b->drive_tps = TICKS_PER_SECOND;
+	m_b->drive_tps = m_tps;
 	if (k == RULE) {
 		m_b->drive_rule_fires++;
 		return;
@@ -412,6 +414,7 @@ void spike2_publisher::coil_rule_note(const uint8_t *p, int n)
 		const unsigned node = unsigned(p[0]) & 0x3f, idx = p[3];
 		if (node >= N || idx >= spike2_padled::COILS) return;
 		led_map();
+		board_rule(node, idx, nullptr, 0);
 		m_b->rule_pwr[node][idx] = 0;
 		m_b->rule_in[node][idx] = 0;
 		m_b->rule_sets++;
@@ -424,6 +427,65 @@ void spike2_publisher::coil_rule_note(const uint8_t *p, int n)
 	m_b->rule_pwr[node][idx] = p[4];
 	m_b->rule_in[node][idx] = p[26];
 	m_b->rule_sets++;
+	board_rule(node, idx, p + 3, n - 5);
+}
+
+// Which rules run their coil for a time of their own, or are fired by more than the one switch the block has room
+// for: the bytes as the boards' firmware reads them (vpmu/spike2_devices.cpp, "coils"): switch bytes at 23, 24, 25,
+// 29 and 30 fire the coil, 0x40 marks one used; the second power (3) runs for the second time (4, 5) unless byte 44
+// or 46 marks a flipper. D&D's cube magnet: byte 29 alone, 900 ms at 255 and 1600 ms at 48. Such a rule's rule_in
+// stays 0: the library would hold the coil exactly as long as the switch at byte 23 is made
+void spike2_publisher::board_rule(unsigned node, unsigned idx, const uint8_t *data, int len)
+{
+	if (!m_board_runs) return;
+	const uint16_t key = uint16_t(node << 8 | idx);
+	for (size_t i = 0; i < m_runs.size(); i++)
+		if (m_runs[i] == key && !m_run[node][idx].on) { m_runs.erase(m_runs.begin() + long(i)); break; }
+	if (!data || len < 47) return;
+	const bool flipper = data[44] || data[46];
+	const bool more = ((data[24] | data[25] | data[29] | data[30]) & 0x40) != 0;
+	run &r = m_run[node][idx];
+	const uint16_t hold = uint16_t(data[5] | data[6] << 8);
+	if (flipper || !(more || (data[4] && hold))) return;
+	r.pulse_pwr = data[1];
+	r.pulse_t = uint16_t(data[2] | data[3] << 8);
+	r.hold_pwr = data[4];
+	r.hold_t = data[4] ? (hold ? hold : uint16_t(0xffff)) : uint16_t(0); // no second time: as long as the switch, ended below
+	m_b->rule_in[node][idx] = 0;
+	for (const uint16_t k : m_runs) if (k == key) return;
+	m_runs.push_back(key);
+}
+
+bool spike2_publisher::board_run(unsigned node, unsigned idx, uint8_t level, uint32_t now_ms)
+{
+	run &r = m_run[node][idx];
+	uint32_t &until = m_b->drive_until[node][idx];
+	if (level && !r.on) {
+		// driven, and not by a command of the game's whose time runs (or has just run out: the two clocks are a tick apart)
+		if (until && int32_t(until + 20 - now_ms) > 0) return false;
+		r.on = true;
+		m_b->drive_t0 = m_origin_ms;
+		m_b->drive_tps = m_tps;
+		m_b->drive_pulse_t[node][idx] = r.pulse_t;
+		m_b->drive_hold_t[node][idx] = r.hold_t;
+		m_b->drive_pulse_pwr[node][idx] = r.pulse_pwr;
+		m_b->drive_hold_pwr[node][idx] = r.hold_pwr;
+		until = now_ms + r.pulse_t * 1000u / m_tps + r.hold_t * 1000u / m_tps;
+		if (!until) until = 1;
+		m_b->lvl[node][idx] = r.pulse_pwr;
+		m_b->coil[node][idx]++;
+		m_b->coil_decoded++;
+		m_b->coil_gen++;
+		m_b->drive_rule_fires++;
+		return true;
+	}
+	if (!level && r.on) {
+		r.on = false;
+		until = 0; // its time, or the rule's stop input, or the game took the rule off
+		m_b->drive_offs++;
+		return true;
+	}
+	return false;
 }
 
 void spike2_publisher::led_fade_entry(unsigned node, unsigned start, unsigned end, uint8_t from, uint8_t to, unsigned rise, unsigned fall)

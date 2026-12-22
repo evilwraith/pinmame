@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 class spike2_publisher
 {
@@ -43,6 +44,19 @@ public:
 	void stepper(unsigned node, unsigned k, int32_t pos);
 	// model=vpmu: mech i of VPMU's device model of count (spike2_padled::vpmu_mech)
 	void vpmu_mech(unsigned i, unsigned count, int32_t pos);
+	// model=vpmu: the boards are VPMU's, which report 1000 ticks a second where PAD's shim and this fork's own
+	// model report 100, and the game counts its coil times in what they report. A coil the board runs by a rule
+	// of its own for the rule's times (a magnet, a post: not a flipper, held as long as its button) is then
+	// published by board_run() as the drive it is, and not as a rule to follow a switch by
+	void set_vpmu_boards() { m_tps = 1000; m_board_runs = true; }
+	// The level of every such coil now (level(node, coil): 0-255, VPMU's model); a run that began or ended is
+	// published. note: a line for the helper's log, "" for none
+	template <typename L, typename S> void board_runs(uint32_t now_ms, L level, S note)
+	{
+		for (const uint16_t key : m_runs)
+			if (board_run(key >> 8, key & 0xff, level(uint8_t(key >> 8), uint8_t(key & 0xff)), now_ms))
+				note(key >> 8, key & 0xff, m_run[key >> 8][key & 0xff].on);
+	}
 	// An LED of the CPU board itself, node 0 in the games' own LED tables: its LED 0 is "BACKBOX GI", the
 	// light behind the translite, set through the bridge (spike2_devices: command 09) and not by a frame.
 	// PAD's shim publishes nothing for it. Kept until the block carries its magic
@@ -58,6 +72,8 @@ private:
 	void coil_publish(const uint8_t *p, int n);
 	void coil_drive_note(const uint8_t *p, int n);
 	void coil_rule_note(const uint8_t *p, int n);
+	void board_rule(unsigned node, unsigned idx, const uint8_t *data, int len);
+	bool board_run(unsigned node, unsigned idx, uint8_t level, uint32_t now_ms);
 
 	void led_hi(unsigned node, int bank, const uint8_t *idx, const uint8_t *val, unsigned cnt);
 	void led_seen(unsigned node, unsigned idx);
@@ -94,5 +110,10 @@ private:
 	int8_t m_node_verdict[N] = {}; // one board does: 0 not voted yet
 	uint16_t m_node_votes[N] = {}, m_node_yes[N] = {};
 	uint8_t m_coil_configured[N][spike2_padled::COILS] = {};
+	uint32_t m_tps = 100;         // the boards' tick rate: what GetVersion reports and coil times are counted in
+	bool m_board_runs = false;    // set_vpmu_boards()
+	struct run { bool on = false; uint8_t pulse_pwr = 0, hold_pwr = 0; uint16_t pulse_t = 0, hold_t = 0; };
+	run m_run[N][spike2_padled::COILS];
+	std::vector<uint16_t> m_runs; // node << 8 | coil of the rules board_runs() looks at
 	uint8_t m_cpu_led[I] = {}, m_cpu_led_set[I] = {};
 };

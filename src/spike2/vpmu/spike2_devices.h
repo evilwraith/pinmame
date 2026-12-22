@@ -164,6 +164,11 @@ public:
 	// The motor_at() index of the toy this coil (or LED channel) drives, -1 for none. A toy on a
 	// board's motor channel has no coil or LED of its own
 	int toy_driven_by(const output_info &o, bool coil) const;
+	// Whether this LED channel drives a motor, not a light: a motor command's channel (0x50), a drive
+	// line a motor channel's set-up names (0x51 / 0x57), a line a toy the library moves runs on, or one of the
+	// LED table's motor class (0x80).
+	// Some titles give such lines the numbers of cabinet lamps (Batman 66's crane: 4-6, its Action Button)
+	bool led_drives_motor(const output_info &led) const;
 	// The mechanism behind an encoder motor channel (Bond 007's jetpack): its stops, in counts from
 	// the edge of its home zone, and its speed at full duty. Unlinked, it has no stops and runs 50
 	// counts a second; it stands just inside the home zone at power-on
@@ -287,6 +292,12 @@ private:
 		bool watch_was = false;
 		int8_t drive = 0;              // -1 toward A, +1 toward B, 0 stopped (running: settling too)
 		uint8_t power = 0;             // the run's power byte (0-255)
+		// The set-up's soft start and stop (bytes 10 and 11): the board fades a run's drive line up from
+		// nothing over `accel` units and down over `decel` as it stops, a unit 20.48 of its ticks (16 ms at
+		// its 1280 Hz; pinnode 1.33.0's LED fade, 0x4934 and 0x4a40). JAWS' fin: 35 and 10, the game's Fin
+		// Motor Acceltime / Deceltime. `run_start_ns`: when the drive this run has started from nothing
+		uint8_t accel = 0, decel = 0;
+		uint64_t run_start_ns = 0;
 		uint64_t countdown_ns = 0;     // the run's countdown, 0: none (the game sends 0 for "no limit")
 		uint64_t run_end_ns = 0;       // when it runs out: UINT64_MAX with none
 		// What the run stops on: an end (0x53 / 0x54), a target (0x55; with none and flags bit 1, the
@@ -371,6 +382,7 @@ private:
 		int16_t out[3] = { -1, -1, -1 }; // a coil: [0]; LED lines: the enable (-1: none), toward B, toward A
 		bool loop = false, open_at_place = false;
 		uint64_t travel_ns = 1000000000ull;
+		uint8_t ref_power = 0;         // a channel's: travel_ns is end to end at this power (0: at any power)
 		double half = 0.03, x = 0.0;
 		std::vector<std::pair<uint8_t, double>> places; // input, place 0-1
 		int8_t lock = -1;
@@ -459,8 +471,9 @@ private:
 		uint64_t phase1_end_ns = 0, phase2_end_ns = 0;
 		bool holding = false;
 		bool reflex = false;
-		// 0x41 switch bytes 2-4: the inputs that fire the coil, any of them; 5: the end-of-stroke switch
-		uint8_t trigger[3] = {}, eos = 0;
+		// 0x41 switch bytes 2-4, and on Spike 2 8-9: the inputs that fire the coil, any of them; 5: the
+		// end-of-stroke switch
+		uint8_t trigger[5] = {}, eos = 0;
 		// 0x41 switch byte 6: the input that ends the coil's run, however it started (Jurassic Park's
 		// raptor motor runs until Motor 1, switch 44, closes)
 		uint8_t stop = 0;
@@ -546,6 +559,7 @@ private:
 		uint64_t start_ns = 0, end_ns = 0;
 		bool motor = false;    // driven by a motor command (0x50): its level is motor_level, which neither
 		uint8_t motor_level = 0; // the LED mask nor the LED updates (every channel, 0 for these) change
+		bool drive_line = false; // a drive line a motor channel's set-up names (0x51 / 0x57): the board's own
 		uint8_t at(uint64_t now_ns) const;
 	};
 	std::vector<led_channel> m_led = std::vector<led_channel>(128 * LED_BANKS * LED_CHANNELS);
