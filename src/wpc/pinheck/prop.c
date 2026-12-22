@@ -13,6 +13,10 @@
 #define PIN_DI   (1u << 2)
 #define PIN_CS   (1u << 3)
 #define PIN_PGM  (1u << 13)
+/* P31, the programming port's receive line: on the board it goes to the PROP_UART header and
+   nowhere else (no pull-up), so it floats unless a terminal is plugged in. Read as an idle line:
+   read low, the firmware's serial driver receives a break for ever and its cog never idles. */
+#define PIN_RX   (1u << 31)
 #define PIN_P24  (1u << 24)
 #define PIN_P25  (1u << 25)
 #define PIN_SCL  (1u << 28)
@@ -83,7 +87,7 @@ static uint32_t pins_in(void *ctx, uint64_t t)
 		if (e->prop > t) break;
 		v = e->pins;
 	}
-	return v | p->ee_bits | (p->sd_do ? PIN_DO : 0) | PIN_CS | PIN_PGM;
+	return v | p->ee_bits | (p->sd_do ? PIN_DO : 0) | PIN_CS | PIN_PGM | PIN_RX;
 }
 
 static uint64_t pins_next(void *ctx, uint64_t t)
@@ -98,6 +102,17 @@ static uint64_t pins_next(void *ctx, uint64_t t)
 }
 
 /* each device only acts on changes of its own pins */
+/* P24's level changed at t */
+static void p24_set(pinheck_prop * const p, const uint64_t t, const int level)
+{
+	if (level == p->p24_level) return;
+	p->p24_level = (uint8_t)level;
+	if (!p->p24_rec) return;
+	if (p->p24_n == PROP_P24H) { p->p24_over = 1; return; }
+	p->p24_t[p->p24_n] = t;
+	p->p24_v[p->p24_n++] = (uint8_t)level;
+}
+
 static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 {
 	pinheck_prop * const p = (pinheck_prop *)ctx;
@@ -111,6 +126,7 @@ static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 	p->po_out = out;
 	p->po_dir = dir;
 	p->po_ok = 1;
+	if (ch & PIN_P24) p24_set(p, t, (dir & PIN_P24) ? (out & PIN_P24) != 0 : 0);
 	if (ch & PIN_P25) {
 		int tx = (dir & PIN_P25) ? (out & PIN_P25) != 0 : 1;
 		if (p->tx && tx != p->tx_level) {
@@ -130,6 +146,8 @@ static void pins_out(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 		int mosi = (dir & PIN_DI) ? (out & PIN_DI) != 0 : 1;
 		p->sd_do = p->sd(p->sd_ctx, cs, sclk, mosi) != 0;
 	}
+	/* while the lazy cog is on its own chip its pins reach pins_lazy from there; "as last sent" is not known here */
+	if (p->chip.lz_away) ch &= ~p->lz_mask;
 	if (p->pins && (ch & p->pins_mask)) p->pins(p->pins_ctx, t, out, dir);
 }
 
@@ -200,6 +218,8 @@ static void restart(pinheck_prop *p, uint64_t t)
 	p->ee_bits = PIN_SCL | PIN_SDA;
 	p->sd_do = 1;
 	p->po_ok = 0;
+	/* no cog drives a pin after the reset */
+	p24_set(p, t, 0);
 	p->reset_pending = 0;
 	retime(p);
 }
@@ -218,6 +238,8 @@ void prop_init(pinheck_prop * const p, const uint8_t *rom32k, uint8_t *eemem)
 	bus.log = logmsg;
 	bus.ctr_state = ctr_state;
 	bus.pure_in = ~(PIN_DO | PIN_SDA); /* SD DO and EEPROM SDA answer inside pins_out */
+	bus.const_in = PIN_RX; /* no edge, and no device, ever moves it */
+	bus.const_val = PIN_RX;
 	bus.lazy = lazy;
 	bus.lazy_pins = lazy_pins;
 	p8x32a_init(&p->chip, &bus);
@@ -237,6 +259,34 @@ void prop_attach_sd(pinheck_prop * const p, prop_spi_fn fn, void *ctx)
 	p->sd_ctx = ctx;
 	p->sd_do = 1;
 	p->po_ok = 0;
+}
+
+/* The SPI clock is a counter's pin and all that moves while a byte is read, 16 edges of it: pins_clock takes a run of
+   them in one call, and pins_peek answers a read of DO without taking them at all. No other device looks at SCLK. */
+static void pins_clock(void *ctx, uint32_t pin, unsigned n, uint32_t out, uint32_t dir)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	(void)pin;
+	p->po_out = (p->po_out & ~PIN_SCLK) | (out & PIN_SCLK);
+	p->sd_do = p->sd_clock(p->sd_ctx, (dir & PIN_CS) ? (out & PIN_CS) != 0 : 1, (dir & PIN_DI) ? (out & PIN_DI) != 0 : 1, n) != 0;
+}
+
+static int pins_peek(void *ctx, unsigned n)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	const int v = p->sd_peek(p->sd_ctx, n);
+	return v < 0 ? -1 : v ? (int)PIN_DO : 0;
+}
+
+void prop_attach_sd_clock(pinheck_prop * const p, prop_spi_clock_fn clock, prop_spi_peek_fn peek)
+{
+	p->sd_clock = clock;
+	p->sd_peek = peek;
+	p->chip.bus.pins_clock = pins_clock;
+	p->chip.bus.pins_peek = pins_peek;
+	p->chip.bus.clock_out = PIN_SCLK;
+	p->chip.bus.clock_in = PIN_DO;
+	p->chip.bus.clock_dev = PIN_DO | PIN_SCLK | PIN_DI | PIN_CS;
 }
 
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx)
@@ -401,6 +451,7 @@ static int cpus_allowed(void)
 	for (; pm; pm &= pm - 1) n++;
 	return n;
 }
+static void fast_cores(const char * const name) { (void)name; } /* (see the other branch) */
 static void worker_loop(void *arg);
 static unsigned __stdcall os_entry(void *arg) { worker_loop(arg); return 0; }
 /* CRT thread start, at the emulation thread's priority */
@@ -440,6 +491,9 @@ static void os_head_moved(prop_os * const o) { SetEvent(o->sev); }
 #else
 #include <pthread.h>
 #include <sched.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 typedef struct prop_os { pthread_t th; pthread_mutex_t m; pthread_cond_t c, sc; int wake; } prop_os;
 static unsigned get_acq(volatile unsigned *v) { return __atomic_load_n(v, __ATOMIC_ACQUIRE); }
@@ -478,8 +532,44 @@ static int cpus_allowed(void)
 	return 2;
 #endif
 }
+/* On a CPU with cores of two speeds (the RK3588 of the AtGames cabinets: four Cortex-A76 and four A55 a third as fast)
+   the kernel moves a thread that is not busy all the time to the slow cores for stretches, and at real speed this
+   machine's three threads (the PIC32's, the Propeller's worker, the scan cog's) are each busy half to three quarters
+   of the time: beside a table that renders, America's Most Haunted's sound ran dry a tenth of the time with a ball
+   in play, and half as often once the three were kept to the fast cores by hand. The calling thread is kept to the
+   fastest cores it is allowed on, when there are at least three of them and slower ones as well; name: for top. */
+static void fast_cores(const char * const name)
+{
+#ifdef __linux__
+	cpu_set_t allowed, fast;
+	int cap[64], n, top = 0, slower = 0, nf = 0;
+	if (name) prctl(PR_SET_NAME, name, 0, 0, 0);
+	if (sched_getaffinity(0, sizeof(allowed), &allowed)) return;
+	for (n = 0; n < 64; n++) {
+		char path[64];
+		FILE *f;
+		cap[n] = 0;
+		if (!CPU_ISSET(n, &allowed)) continue;
+		sprintf(path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", n);
+		f = fopen(path, "r");
+		if (!f) return; /* no capacities: the cores are alike */
+		if (fscanf(f, "%d", &cap[n]) != 1) cap[n] = 0;
+		fclose(f);
+		if (cap[n] > top) top = cap[n];
+	}
+	CPU_ZERO(&fast);
+	for (n = 0; n < 64; n++) {
+		if (!cap[n]) continue;
+		if (cap[n] * 10 >= top * 9) { CPU_SET(n, &fast); nf++; }
+		else slower = 1;
+	}
+	if (slower && nf >= 3) sched_setaffinity(0, sizeof(fast), &fast);
+#else
+	(void)name;
+#endif
+}
 static void worker_loop(void *arg);
-static void *os_entry(void *arg) { worker_loop(arg); return NULL; }
+static void *os_entry(void *arg) { fast_cores("pinheck-prop"); worker_loop(arg); return NULL; }
 static int os_start(prop_os * const o, void *arg)
 {
 	pthread_mutex_init(&o->m, NULL);
@@ -595,18 +685,92 @@ static void head_moved(prop_worker * const w, unsigned h)
 	if (get_sc(&w->waiting) && (int)(h - w->want) >= 0) os_head_moved(&w->os);
 }
 
-static void run_cmd(pinheck_prop * const p, const prop_cmd * const c)
+/* The commands queued from h up to t, as one run of the chip. The PIC32 side posts a catch-up every few hundred of
+   its cycles and a P24 sample for every read of port F (some 167,000 a second in America's Most Haunted, nearly
+   all for the port's other pins); a worker that is behind took them one by one, each a run of a few hundred
+   Propeller cycles with its own start and end. None of them needs the chip to stop: a pin change only joins the
+   edge queue with its own time, a catch-up only names a time to reach, and a sample asks for P24 at a time, which
+   pins_out's changes give once the chip has passed it. So the chip runs to the first command's time, then once to
+   the last one's with P24's changes kept, and each sample is answered from them. The span is bounded (PROP_BATCH)
+   so a poster waiting for the queue's head is not kept and the changes fit. Returns the first command not taken. */
+#define PROP_BATCH 4000 /* PIC32 cycles; at 13 Propeller cycles to 10 (PLL16X on a 6.5 MHz crystal) under PROP_P24H */
+#define PROP_BATCH_SAMPS 512
+static int p24_check = -1; /* test hook PINHECK_P24_CHECK: run the commands one by one and compare each sample */
+
+static unsigned run_batch(pinheck_prop * const p, prop_worker * const w, unsigned h, const unsigned t)
 {
-	p->stamp = c->stamp;
-	if (c->kind == CMD_CATCH_UP) do_catch_up(p, c->pic);
-	else if (c->kind == CMD_SAMPLE) {
-		/* prop_p24's catch-up and read, on this thread */
-		uint32_t dir, out;
-		do_catch_up(p, c->pic);
-		out = p8x32a_pins(&p->chip, p->chip.now, &dir);
-		p->samp_val[c->pins % PROP_SAMPS] = (uint8_t)((dir & PIN_P24) ? (out & PIN_P24) != 0 : 0);
-		put_rel(&p->samp_done, c->pins);
-	} else do_pic_pins(p, c->pic, c->pins);
+	struct { uint64_t pic; uint32_t tok; } smp[PROP_BATCH_SAMPS];
+	uint64_t first = 0, last = 0, at;
+	unsigned ns = 0, k, j;
+	int have = 0, base;
+	const unsigned h0 = h;
+	if (p24_check < 0) { const char * const e = getenv("PINHECK_P24_CHECK"); p24_check = e && *e && *e != '0'; }
+	for (; h != t; h++) {
+		const prop_cmd * const c = &w->q[h % PROP_Q];
+		if (c->kind == CMD_PINS) {
+			/* a full edge queue is emptied by a catch-up of its own: that change starts the next run */
+			if (p->count == PROP_EDGES) { if (h == h0) { p->stamp = c->stamp; do_pic_pins(p, c->pic, c->pins); h++; } break; }
+			if (!p24_check) { p->stamp = c->stamp; do_pic_pins(p, c->pic, c->pins); }
+		} else if (c->kind == CMD_CATCH_UP || c->kind == CMD_SAMPLE) {
+			if (have && c->pic > first + PROP_BATCH) break;
+			if (c->kind == CMD_SAMPLE) {
+				if (ns == PROP_BATCH_SAMPS) break;
+				smp[ns].pic = c->pic;
+				smp[ns++].tok = c->pins;
+			}
+			if (!have) { first = last = c->pic; have = 1; }
+			if (c->pic > last) last = c->pic;
+			p->stamp = c->stamp;
+		} else
+			break;
+	}
+	if (!have && !p24_check) return h;
+	/* (the check takes the pin changes in their places, so its run starts where the chip is) */
+	if (!p24_check) do_catch_up(p, first);
+	base = p->p24_level;
+	p->p24_n = 0;
+	p->p24_over = 0;
+	p->p24_rec = 1;
+	if (p24_check) {
+		/* the old way, command by command, each sample read from the chip and compared with the changes kept */
+		static unsigned long long checked;
+		for (k = h0, j = 0; k != h; k++) {
+			const prop_cmd * const c = &w->q[k % PROP_Q];
+			p->stamp = c->stamp;
+			if (c->kind == CMD_PINS) { do_pic_pins(p, c->pic, c->pins); continue; }
+			do_catch_up(p, c->pic);
+			if (c->kind == CMD_SAMPLE) {
+				uint32_t dir, out = p8x32a_pins(&p->chip, p->chip.now, &dir);
+				const int exact = (dir & PIN_P24) ? (out & PIN_P24) != 0 : 0;
+				int v = base;
+				unsigned q;
+				for (q = 0; q < p->p24_n && p->p24_t[q] <= p->chip.now; q++) v = p->p24_v[q];
+				if (v != exact || p->p24_over) {
+					fprintf(stderr, "prop: P24 sample %u at %llu: %d from the chip, %d from %u changes kept\n", (unsigned)c->pins, (unsigned long long)p->chip.now, exact, v, p->p24_n);
+					abort();
+				}
+				if (!(++checked & 0xFFFFF)) fprintf(stderr, "prop: %llu P24 samples checked\n", checked);
+			}
+		}
+	} else
+		do_catch_up(p, last);
+	p->p24_rec = 0;
+	if (p->p24_over) {
+		if (p->log) p->log(p->log_ctx, "prop: more P24 changes in one run than are kept");
+		abort();
+	}
+	/* each sample as run_cmd reads it: P24 at the time the chip had reached once its command was done */
+	at = 0;
+	for (k = 0, j = 0; k < ns; k++) {
+		const uint64_t tp = to_prop(p, smp[k].pic);
+		int v;
+		if (tp && tp - 1 > at) at = tp - 1;
+		while (j < p->p24_n && p->p24_t[j] <= at) j++;
+		v = j ? p->p24_v[j - 1] : base;
+		p->samp_val[smp[k].tok % PROP_SAMPS] = (uint8_t)v;
+		put_rel(&p->samp_done, smp[k].tok);
+	}
+	return h;
 }
 
 static void worker_loop(void *arg)
@@ -616,15 +780,17 @@ static void worker_loop(void *arg)
 	unsigned h = w->head, t = h, k = 0;
 	uint64_t t0 = 0;
 	for (;;) {
+		int kind;
 		/* tail is read again only once the commands already seen are done: its line stays with the poster */
 		if (h == t && (t = get_acq(&w->tail)) == h) {
 			if (spin(&t0, &k)) { idle_wait(w, h); k = 0; }
 			continue;
 		}
 		k = 0;
-		if (w->q[h % PROP_Q].kind == CMD_QUIT) { put_rel(&w->head, h + 1); break; }
-		run_cmd(p, &w->q[h % PROP_Q]);
-		head_moved(w, ++h);
+		kind = w->q[h % PROP_Q].kind;
+		if (kind == CMD_QUIT) { put_rel(&w->head, h + 1); break; }
+		h = run_batch(p, w, h, t);
+		head_moved(w, h);
 	}
 }
 
@@ -674,6 +840,8 @@ int prop_start_thread(pinheck_prop * const p)
 	if (!w) return -1;
 	p->worker = w;
 	p->owner = self_id();
+	/* (the PIC32's thread, which calls this, as well) */
+	fast_cores(NULL);
 	if (os_start(&w->os, p)) {
 		free(w);
 		p->worker = NULL;
@@ -711,6 +879,207 @@ int prop_sample_get(pinheck_prop * const p, uint32_t token, int wait)
 		get_acq(&p->samp_done);
 	}
 	return p->samp_val[token % PROP_SAMPS];
+}
+#endif
+
+/* ---- the lazy cog on a thread of its own ---- */
+
+#if defined(PINHECK_NO_THREADS) || defined(_WIN32)
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build) { (void)p; (void)jit; (void)jit_build; return -1; }
+void prop_lazy_stop(pinheck_prop * const p) { (void)p; }
+void prop_lazy_sync(pinheck_prop * const p) { (void)p; }
+#else
+/* The display's scan cog reads hub RAM and drives its own pins, nothing else, and the core runs it behind the other
+   cogs through a journal of their hub writes (p8x32a.c, lazy cogs). Here it runs on a second chip, a copy with
+   only that cog, on this thread: the first chip sends every hub write that changes a byte and every time the cog may
+   run to (the bus's away_* calls), in order, through a queue; the second applies them as the first did itself. Its
+   pin changes reach pins_lazy from this thread. It comes back (away_back) whenever the first chip needs its state. */
+#define PROP_LZQ 4096u
+typedef struct prop_lzitem { uint64_t t; uint32_t v; uint16_t a; uint8_t sz, until; } prop_lzitem;
+typedef struct prop_lazy {
+	pinheck_prop *p;
+	p8x32a *chip;
+	void *jit;
+	p8x32a_jit_fn jit_build;
+	uint64_t given;          /* chip.lazies at the last give, 0 before the first */
+	pthread_t th;
+	char pad0[PROP_PAD];
+	volatile unsigned head;  /* the thread's: all before it done */
+	char pad1[PROP_PAD];
+	volatile unsigned tail;  /* the sender's: all before it may be taken */
+	unsigned fill, head_seen; /* the sender's: next free (sent on at an until, or 4096 on) */
+	char pad2[PROP_PAD];
+	volatile unsigned quit, sleeping;
+	pthread_mutex_t m;
+	pthread_cond_t c;
+	prop_lzitem q[PROP_LZQ];
+} prop_lazy;
+
+/* what was sent on may be taken: wake the thread if it sleeps */
+static void lz_post(prop_lazy * const z)
+{
+	put_rel(&z->tail, z->fill);
+	if (xchg(&z->sleeping, 0)) {
+		pthread_mutex_lock(&z->m);
+		pthread_cond_signal(&z->c);
+		pthread_mutex_unlock(&z->m);
+	}
+}
+
+static void *lz_entry(void *arg)
+{
+	prop_lazy * const z = (prop_lazy *)arg;
+	unsigned h = 0, idle = 0;
+	uint64_t t0 = 0;
+	fast_cores("pinheck-scan");
+	for (;;) {
+		const unsigned t = get_acq(&z->tail);
+		if (h == t) {
+			if (get_acq(&z->quit)) break;
+			/* (a sleeper costs its waker a system call: stay up through the gaps between two runs of the chip) */
+			if (!spin(&t0, &idle)) continue;
+			{
+				/* sleep until the next post (a post after the flag is set finds it and signals under the lock) */
+				pthread_mutex_lock(&z->m);
+				xchg(&z->sleeping, 1);
+				if (get_acq(&z->tail) == h && !get_acq(&z->quit)) pthread_cond_wait(&z->c, &z->m);
+				xchg(&z->sleeping, 0);
+				pthread_mutex_unlock(&z->m);
+				idle = 0;
+			}
+			continue;
+		}
+		idle = 0;
+		for (; h != t; h++) {
+			const prop_lzitem * const e = &z->q[h % PROP_LZQ];
+			if (e->until) p8x32a_lazy_until(z->chip, e->t);
+			else p8x32a_lazy_put(z->chip, e->a, e->sz, e->v, e->t);
+		}
+		put_rel(&z->head, h);
+	}
+	return NULL;
+}
+
+static void lz_send(prop_lazy * const z, const uint64_t t, const unsigned a, const unsigned sz, const uint32_t v, const unsigned until)
+{
+	prop_lzitem *e;
+	while (z->fill - z->head_seen >= PROP_LZQ) {
+		lz_post(z);
+		z->head_seen = get_acq(&z->head);
+		if (z->fill - z->head_seen >= PROP_LZQ) CPU_RELAX_ANY();
+	}
+	e = &z->q[z->fill % PROP_LZQ];
+	e->t = t;
+	e->v = v;
+	e->a = (uint16_t)a;
+	e->sz = (uint8_t)sz;
+	e->until = (uint8_t)until;
+	z->fill++;
+	if (until || z->fill - z->tail >= PROP_LZQ / 4) lz_post(z);
+}
+
+/* wait until the thread has done all that was sent on */
+static void lz_wait(prop_lazy * const z)
+{
+	unsigned k = 0;
+	while (get_acq(&z->head) != get_acq(&z->tail)) {
+		if (++k < 20000) CPU_RELAX_ANY();
+		else sched_yield();
+	}
+}
+
+static void away_pins(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
+{
+	pinheck_prop * const p = ((prop_lazy *)ctx)->p;
+	if (p->pins_lazy) p->pins_lazy(p->pins_lazy_ctx, t, out, dir);
+}
+
+static int away_start(void *ctx)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	p8x32a_bus bus;
+	if (!z) return 0;
+	lz_post(z);
+	lz_wait(z);
+	memset(&bus, 0, sizeof(bus));
+	bus.ctx = z;
+	bus.lazy_pins = away_pins;
+	p8x32a_lazy_give(&p->chip, z->chip, &bus, z->jit, z->jit_build, z->given == p->chip.lazies);
+	z->given = p->chip.lazies;
+	return 1;
+}
+
+static void away_write(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h)
+{
+	lz_send((prop_lazy *)((pinheck_prop *)ctx)->lazy, h, a, sz, v, 0);
+}
+
+static void away_until(void *ctx, uint64_t t)
+{
+	lz_send((prop_lazy *)((pinheck_prop *)ctx)->lazy, t, 0, 0, 0, 1);
+}
+
+static void away_back(void *ctx)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	lz_post(z);
+	lz_wait(z);
+	p8x32a_lazy_take(&p->chip, z->chip);
+	/* its pins as last sent, for pins_out */
+	p->lz_out = p->chip.lz_out;
+}
+
+int prop_lazy_start(pinheck_prop * const p, void *jit, p8x32a_jit_fn jit_build)
+{
+	prop_lazy *z;
+	if (p->lazy) return 0;
+	if (cpus_allowed() < 3) return -1;
+	z = (prop_lazy *)calloc(1, sizeof(*z));
+	if (!z) return -1;
+	z->chip = (p8x32a *)malloc(sizeof(*z->chip));
+	if (!z->chip) { free(z); return -1; }
+	z->p = p;
+	z->jit = jit;
+	z->jit_build = jit_build;
+	pthread_mutex_init(&z->m, NULL);
+	pthread_cond_init(&z->c, NULL);
+	if (pthread_create(&z->th, NULL, lz_entry, z)) { free(z->chip); free(z); return -1; }
+	p->lazy = z;
+	p->chip.bus.away_start = away_start;
+	p->chip.bus.away_write = away_write;
+	p->chip.bus.away_until = away_until;
+	p->chip.bus.away_back = away_back;
+	return 0;
+}
+
+/* (the chip must not be running: the cog comes home first) */
+void prop_lazy_stop(pinheck_prop * const p)
+{
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	if (!z) return;
+	if (p->chip.lz_away) {
+		p->chip.lz_away = 0;
+		away_back(p);
+	}
+	p->chip.bus.away_start = NULL;
+	put_rel(&z->quit, 1);
+	pthread_mutex_lock(&z->m);
+	pthread_cond_signal(&z->c);
+	pthread_mutex_unlock(&z->m);
+	pthread_join(z->th, NULL);
+	pthread_cond_destroy(&z->c);
+	pthread_mutex_destroy(&z->m);
+	free(z->chip);
+	free(z);
+	p->lazy = NULL;
+}
+
+void prop_lazy_sync(pinheck_prop * const p)
+{
+	prop_lazy * const z = (prop_lazy *)p->lazy;
+	if (z) lz_wait(z);
 }
 #endif
 
@@ -763,6 +1132,12 @@ int prop_gov_start(pinheck_prop * const p, prop_gov * const g, double w, int fli
 {
 	memset(g, 0, sizeof(*g));
 	if (prop_start_thread(p)) return -1;
+#ifndef PINHECK_NO_THREADS
+	/* With a core for each of the machine's threads and one to spare the worker is always the faster way, and a trial
+	   without it costs two seconds of slow emulation just when the machine is already short: a gap in the sound at every
+	   heavy moment. The trials are for hosts with fewer. */
+	if (!flip && cpus_allowed() >= 4) return 0; /* GOV_OFF */
+#endif
 	g->state = GOV_THREADED;
 	g->next = w + 5.0;
 	g->pause = 10.0;

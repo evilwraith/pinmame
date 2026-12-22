@@ -28,6 +28,10 @@ typedef struct sd_card {
 
 void sd_init(sd_card *s, const sd_blockdev *dev);
 int sd_update(sd_card *s, int cs, int sclk, int mosi);
+/* n clock edges in a row with chip select and MOSI as they are: MISO after the last, as n sd_update calls give it */
+int sd_clock(sd_card *s, int cs, int mosi, unsigned n);
+/* MISO after n further edges without clocking the card; -1 if that takes the end of a byte */
+int sd_peek(const sd_card *s, unsigned n);
 
 #ifdef __cplusplus
 }

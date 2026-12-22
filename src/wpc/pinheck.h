@@ -84,6 +84,7 @@ typedef struct {
      same for upper right and upper left. pinheck.c mirrors them as PinMAME's flipper outputs 45-48 and 33-36; the
      game data declares them with FLIP_SOL. Games without them get 45-48 from the flipper buttons */
   int flipSols[8];
+  float soundGain;        /* the board's amplifier over the Propeller's pins, where the firmware never uses their range; 0: 1 */
 } pinheck_tGameData;
 
 /* Domino's values (128 x 32, POSITION 340, servos 1.0-2.0 ms, display link, 3 s boot hold), also used by the system set */
