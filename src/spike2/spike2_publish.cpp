@@ -461,8 +461,6 @@ bool spike2_publisher::board_run(unsigned node, unsigned idx, uint8_t level, uin
 	run &r = m_run[node][idx];
 	uint32_t &until = m_b->drive_until[node][idx];
 	if (level && !r.on) {
-		// driven, and not by a command of the game's whose time runs (or has just run out: the two clocks are a tick apart)
-		if (until && int32_t(until + 20 - now_ms) > 0) return false;
 		r.on = true;
 		m_b->drive_t0 = m_origin_ms;
 		m_b->drive_tps = m_tps;

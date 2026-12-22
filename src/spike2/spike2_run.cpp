@@ -1890,7 +1890,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       feed.Apply(dev);
       if (g_vpmuModel) // the coils its boards run by a rule of their own: no command of the game's says so
          dev->published().board_runs(uint32_t(MonoNs() / 1000000u),
-            [](uint8_t node, uint8_t coil) { return g_vpmuModel->coil_level(node, coil, MonoNs()); },
+            [](uint8_t node, uint8_t coil, uint32_t ahead) { return g_vpmuModel->coil_level(node, coil, MonoNs() + ahead * 1000000ull); },
             [](unsigned node, unsigned coil, bool on) {
                static int said = 0;
                if (said++ < 60)
