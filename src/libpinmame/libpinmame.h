@@ -615,6 +615,12 @@ PINMAMEAPI void PinmameSetMemMap(uint8_t* platform, size_t platformSize, uint8_t
 // game is started; it can't be changed while a game is running (PINMAME_STATUS_GAME_ALREADY_RUNNING)
 PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize);
 
+// 1 while the first start of a set puts its files together from what its owner downloaded (America's Most Haunted: the
+// ROM files' zip and the SD card's). The machine's start waits for it, so PinmameIsRunning() stays 2 meanwhile: a host
+// that waits there shows p_text, one short line for a person, and *p_fraction, 0 to 1 (-1: not known yet). 0 when
+// nothing is being set up. Callable from any thread, never waits
+PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction);
+
 // Name the P-ROC game (pyprocgame, SkeletonGame) the "procgame" set runs: the directory that holds its config.yaml or
 // config/machine.yaml. It applies to every following PinmameRun() of that set until replaced; set it before the game is
 // started (PINMAME_STATUS_GAME_ALREADY_RUNNING otherwise). PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
@@ -686,9 +692,3 @@ PINMAMEAPI int PinmameGetProcGameFlippersEnabled();
 // line in the order they came, index = the display, value = the command; the text is that display's newest
 PINMAMEAPI int PinmameGetProcGameChangedDisplays(PinmameProcGameChange* const p_changes, const int maxChanges);
 PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char* const p_buffer, const int size);
-
-// 1 while the first start of a set puts its files together from what its owner downloaded (America's Most Haunted: the
-// ROM files' zip and the SD card's). The machine's start waits for it, so PinmameIsRunning() stays 2 meanwhile: a host
-// that waits there shows p_text, one short line for a person, and *p_fraction, 0 to 1 (-1: not known yet). 0 when
-// nothing is being set up. Callable from any thread, never waits
-PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction);

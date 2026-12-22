@@ -4204,6 +4204,22 @@ extern "C" {
 }
 #endif
 
+extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
+
+PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
+{
+	unsigned done = 0, total = 0;
+	const int active = pinheck_setup_progress(&done, &total);
+	if (p_text && size > 0) {
+		p_text[0] = 0;
+		if (active)
+			snprintf(p_text, (size_t)size, "Unpacking the game's clips and sounds (%u of %u MB)", done, total);
+	}
+	if (p_fraction)
+		*p_fraction = active ? (float)done / (float)total : -1.f;
+	return active;
+}
+
 PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir)
 {
 #if HAS_PROCGAME
@@ -4377,20 +4393,4 @@ PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char*
 	(void)display;
 	return PINMAME_STATUS_GAME_NOT_FOUND;
 #endif
-}
-
-extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
-
-PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
-{
-	unsigned done = 0, total = 0;
-	const int active = pinheck_setup_progress(&done, &total);
-	if (p_text && size > 0) {
-		p_text[0] = 0;
-		if (active)
-			snprintf(p_text, (size_t)size, "Unpacking the game's clips and sounds (%u of %u MB)", done, total);
-	}
-	if (p_fraction)
-		*p_fraction = active ? (float)done / (float)total : -1.f;
-	return active;
 }
