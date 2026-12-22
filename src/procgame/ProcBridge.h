@@ -57,7 +57,8 @@ public:
 
    // A game that is not installed may lie beside its folder as its maker delivers it: Spooky's
    // <game>-gamecode.pkg in pinmame/roms, next to pinmame/proc (the game "TNA": tna-gamecode.pkg),
-   // with its owner's key in a file of the same name ending in .key. PackageWaiting says so, cheaply.
+   // with its owner's key in a file of the same name ending in .key. A table that names no game (an empty
+   // gameName) gets the first package's. PackageWaiting says so, cheaply.
    // SetUpGame makes procRoot/<game> from it, once, through the host script (--setup, spooky_pkg.py):
    // it blocks for as long as that takes, a minute or so on a cabinet, and calls progress on this
    // thread a few times a second with a line for a person and how far it is, 0 to 1. False with why in

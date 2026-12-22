@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -226,24 +227,53 @@ bool ProcBridge::LoadSettings(const std::string& gameDir, ProcSettings& out, std
    return true;
 }
 
-static std::string PackagePath(const std::string& procRoot, const std::string& gameName, std::string& romsDir)
+static const char kPackageEnd[] = "-gamecode.pkg";
+
+// The game of the first package (by name) in pinmame/roms, for a table that names none. Its folder gets the
+// package's name in capitals, as Spooky's own machine has it: tna-gamecode.pkg, TNA
+static std::string FirstPackageGame(const std::string& romsDir)
 {
-   if (procRoot.empty() || gameName.empty() || gameName.find('/') != std::string::npos)
+   std::string first;
+   if (DIR* const d = opendir(romsDir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const std::string file = e->d_name;
+         const size_t end = sizeof(kPackageEnd) - 1;
+         if (file.size() > end && file[0] != '.' && file.compare(file.size() - end, end, kPackageEnd) == 0
+            && (first.empty() || file < first))
+            first = file;
+      }
+      closedir(d);
+      if (!first.empty())
+         first.resize(first.size() - (sizeof(kPackageEnd) - 1));
+   }
+   for (char& c : first)
+      c = (char)toupper((unsigned char)c);
+   return first;
+}
+
+// gameName empty: becomes the first package's
+static std::string PackagePath(const std::string& procRoot, std::string& gameName, std::string& romsDir)
+{
+   if (procRoot.empty() || gameName.find('/') != std::string::npos)
       return std::string();
    std::string root = procRoot;
    while (root.size() > 1 && root.back() == '/')
       root.pop_back();
    const size_t slash = root.find_last_of('/');
    romsDir = (slash == std::string::npos ? std::string(".") : root.substr(0, slash)) + "/roms";
+   if (gameName.empty())
+      gameName = FirstPackageGame(romsDir);
+   if (gameName.empty())
+      return std::string();
    std::string name = gameName;
    for (char& c : name)
       c = (char)tolower((unsigned char)c);
-   return romsDir + '/' + name + "-gamecode.pkg";
+   return romsDir + '/' + name + kPackageEnd;
 }
 
-bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& gameName)
+bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& name)
 {
-   std::string roms;
+   std::string roms, gameName = name;
    const std::string pkg = PackagePath(procRoot, gameName, roms);
    return !pkg.empty() && FileExists(pkg) && !DirExists(GameDir(procRoot, gameName));
 }
@@ -251,11 +281,11 @@ bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& 
 // The helper is silent only while the drive takes what was written: far longer than that is a hang
 static constexpr uint32_t kSetUpSilenceMs = 600000;
 
-bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& gameName, const std::function<void(const char* text, float fraction)>& progress, std::string& error)
+bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name, const std::function<void(const char* text, float fraction)>& progress, std::string& error)
 {
-   std::string roms;
+   std::string roms, gameName = name;
    if (PackagePath(procRoot, gameName, roms).empty()) {
-      error = "no game was named";
+      error = "no game was named, and there is no package";
       return false;
    }
    const std::string gameDir = GameDir(procRoot, gameName);

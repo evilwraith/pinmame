@@ -622,7 +622,7 @@ PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
 
 // A P-ROC game that is not installed but is there as its maker's package: p_procDir is the folder the games are in
 // (<table>/pinmame/proc), p_name the game ("TNA"), the package <table>/pinmame/roms/tna-gamecode.pkg with its owner's
-// key beside it (tna-gamecode.key). Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
+// key beside it (tna-gamecode.key); an empty p_name is the first package's, in capitals. Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
 // p_progress on the calling thread a few times a second (one short line for a person, 0 to 1), for a loading screen.
 // PINMAME_STATUS_OK: made, the folder can be named to PinmameSetProcGameDir; PINMAME_STATUS_GAME_NOT_FOUND with an empty
 // p_error: there is nothing to make it from; any other: p_error says why it could not be made, and nothing was
