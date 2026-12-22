@@ -343,7 +343,7 @@ static core_tLCDLayout procgameDisp[] = {
 static void procgame_size_display(unsigned width, unsigned height)
 {
   const core_tLCDLayout sized = { 0, 0, (UINT16)height, (UINT16)width, CORE_VIDEO | CORE_VIDEO_DMD,
-                                  (genf *)procgame_video, NULL, procgameDisp[0].index };
+                                  (genf *)procgame_video, NULL, NULL, procgameDisp[0].index };
   memcpy(&procgameDisp[0], &sized, sizeof(sized));
 }
 
