@@ -201,3 +201,51 @@ int sd_update(sd_card *s, int cs, int sclk, int mosi)
 	s->sclk = sclk;
 	return (s->dout >> (7 - s->obit)) & 1;
 }
+
+/* n edges from the present level: rises, and falls that shift MISO (one only does after a rise under this select) */
+static void edges(const sd_card * const s, const unsigned n, unsigned * const rises, unsigned * const falls)
+{
+	*rises = (n + !s->sclk) / 2;
+	*falls = (n + (s->sclk != 0)) / 2;
+	if (s->sclk && !s->risen && *falls) --*falls;
+}
+
+int sd_peek(const sd_card *s, unsigned n)
+{
+	unsigned r, f;
+	if (s->cs) return n ? -1 : 1;
+	edges(s, n, &r, &f);
+	if (s->inbits + r >= 8 || (unsigned)s->obit + f >= 8) return -1;
+	return (s->dout >> (7 - s->obit - (int)f)) & 1;
+}
+
+int sd_clock(sd_card *s, int cs, int mosi, unsigned n)
+{
+	int r = 1;
+	cs = cs != 0; mosi = mosi != 0;
+	while (n) {
+		unsigned up, dn, k = n;
+		/* up to the end of the byte in one go, that edge by itself */
+		if (!cs && !s->cs) {
+			const unsigned room = 2u * (7u - (s->inbits > s->obit ? s->inbits : (unsigned)s->obit));
+			if (k > room) k = room;
+			if (k > 1) {
+				edges(s, k, &up, &dn);
+				if (s->inbits + up < 8 && (unsigned)s->obit + dn < 8) {
+					s->in = (uint8_t)(s->in << up | (mosi ? (1u << up) - 1u : 0));
+					s->inbits = (uint8_t)(s->inbits + up);
+					s->obit += (int)dn;
+					if (k & 1) s->sclk = !s->sclk;
+					/* low after a rise and its fall: the flag is spent; high: just set */
+					if (up || dn) s->risen = s->sclk ? 1 : 0;
+					n -= k;
+					r = (s->dout >> (7 - s->obit)) & 1;
+					continue;
+				}
+			}
+		}
+		r = sd_update(s, cs, !s->sclk, mosi);
+		n--;
+	}
+	return r;
+}

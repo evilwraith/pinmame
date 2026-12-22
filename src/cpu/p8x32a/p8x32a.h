@@ -35,6 +35,13 @@ typedef struct p8x32a_bus {
 	void (*away_write)(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h);
 	void (*away_until)(void *ctx, uint64_t t);
 	void (*away_back)(void *ctx);
+	/* optional: a run of changes of one pin alone, one of clock_out, a counter's output: pins_clock(pin, n, out, dir) for
+	   n pins_out calls, out and dir as after the last; pins_peek(n): the inputs in clock_in as they would read after n
+	   further changes of that pin, -1 if the device cannot tell without them */
+	void (*pins_clock)(void *ctx, uint32_t pin, unsigned n, uint32_t out, uint32_t dir);
+	int (*pins_peek)(void *ctx, unsigned n);
+	uint32_t clock_out, clock_in, clock_dev; /* clock_dev: every pin that device looks at or drives */
+	uint32_t const_in, const_val; /* inputs whose level from outside never changes, and that level */
 } p8x32a_bus;
 
 typedef struct p8x32a_reg {
@@ -225,6 +232,8 @@ typedef struct p8x32a_dec {
 	uint8_t kind, fl, cond, jh; /* jh: a hub op a block may end with */
 } p8x32a_dec;
 
+#define P8X32A_PA_READS 64 /* pin reads a cog may have made ahead */
+
 typedef struct p8x32a {
 	p8x32a_bus bus;
 	uint8_t hub[65536];
@@ -291,6 +300,17 @@ typedef struct p8x32a {
 	uint16_t sp_nrow;
 	uint16_t sp_idx[4096];      /* row + 1 by hash of its key */
 	uint64_t sp_run, sp_lle, sp_deopt, sp_inexact; /* bytecodes run by handlers; left to the interpreter; given back midway; faults */
+	/* Pin reads ahead (p8x32a.c, "pins ahead"): cogs that read a pin ahead of the others' events, each cog as it was
+	   before the first such read, the time of its last; every pin a DIRA write has ever named since the reset */
+	uint8_t pa_on, pa, pa_redo; /* pa_redo: put back, to go over the reads that stand again */
+	uint32_t dira_ever, pa_m[8]; /* the pins that decide what the cog read */
+	uint64_t pa_t[8];
+	p8x32a_cog pa_cog[8];
+	uint8_t pa_nr[8], pa_ir[8]; /* its reads, by time and value: how many, and the next one a repetition takes */
+	uint64_t pa_rt[8][P8X32A_PA_READS];
+	uint32_t pa_rv[8][P8X32A_PA_READS];
+	unsigned pa_test, pa_n;     /* test: at every pa_test-th turn one is put back for no reason */
+	uint64_t pa_runs, pa_undone, pa_faults;
 	unsigned sp_window;         /* reads ahead: how many clock cycles past its turn's start a cog may read (0: none) */
 	unsigned sp_nah;            /* reads ahead open, all cogs */
 	uint8_t sp_ahl[8192];       /* by long of hub RAM: reads ahead open on it */
@@ -304,6 +324,8 @@ typedef struct p8x32a {
 
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
 void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify); /* the Spin runner: 0 off, 1 observe, 2 run */
+/* on: cogs read pins ahead of the other cogs where the bus says what they are (clock_in, const_in); test: see pa_test */
+void p8x32a_pins_ahead(p8x32a *p, int on, unsigned test);
 /* window > 0: a runner cog reads hub RAM up to that many clock cycles ahead of the other cogs; a write to a long read
    ahead, at a time before the read's, takes the cog back to that read (exact: the read is then made in its turn) */
 void p8x32a_spin_ahead(p8x32a *p, unsigned window);
