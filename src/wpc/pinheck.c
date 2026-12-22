@@ -1214,6 +1214,8 @@ static MACHINE_INIT(pinheck)
 	p8x32a_spin_runner(&prop.chip, 2, 4096);
 	p8x32a_spin_ahead(&prop.chip, PINHECK_SPIN_AHEAD);
 #endif
+	/* pins nobody else drives are read ahead of the other cogs (p8x32a.c, pins ahead); PINHECK_PINS_AHEAD=0: in turn */
+	if (!pinheck_test_off("PINHECK_PINS_AHEAD")) p8x32a_pins_ahead(&prop.chip, 1, 0);
 	prop_set_log(&prop, pinheck_prop_log, NULL);
 	prop_set_tx(&prop, pinheck_prop_tx, NULL);
 	/* a reset re-runs MACHINE_INIT but not the sound start: restart the audio's time base with the Propeller's */

@@ -238,6 +238,8 @@ void prop_init(pinheck_prop * const p, const uint8_t *rom32k, uint8_t *eemem)
 	bus.log = logmsg;
 	bus.ctr_state = ctr_state;
 	bus.pure_in = ~(PIN_DO | PIN_SDA); /* SD DO and EEPROM SDA answer inside pins_out */
+	bus.const_in = PIN_RX; /* no edge, and no device, ever moves it */
+	bus.const_val = PIN_RX;
 	bus.lazy = lazy;
 	bus.lazy_pins = lazy_pins;
 	p8x32a_init(&p->chip, &bus);
@@ -284,6 +286,7 @@ void prop_attach_sd_clock(pinheck_prop * const p, prop_spi_clock_fn clock, prop_
 	p->chip.bus.pins_peek = pins_peek;
 	p->chip.bus.clock_out = PIN_SCLK;
 	p->chip.bus.clock_in = PIN_DO;
+	p->chip.bus.clock_dev = PIN_DO | PIN_SCLK | PIN_DI | PIN_CS;
 }
 
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx)
