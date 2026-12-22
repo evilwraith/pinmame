@@ -44,6 +44,21 @@ extern "C" int procgame_is_game_dir(const char *dir)
    return dir && procgame::ProcBridge::IsGameDir(dir) ? 1 : 0;
 }
 
+extern "C" int procgame_package_waiting(const char *proc_dir, const char *name)
+{
+   return proc_dir && name && procgame::ProcBridge::PackageWaiting(proc_dir, name) ? 1 : 0;
+}
+
+extern "C" int procgame_set_up(const char *proc_dir, const char *name, void (*progress)(const char *text, float fraction, void *context), void *context,
+                               char *error, unsigned error_size)
+{
+   std::string why;
+   const bool ok = procgame::ProcBridge::SetUpGame(proc_dir ? proc_dir : "", name ? name : "",
+      [progress, context](const char *text, float fraction) { if (progress) progress(text, fraction, context); }, why);
+   copy_text(why, error, error_size);
+   return ok ? 1 : 0;
+}
+
 extern "C" void procgame_set_game_dir(const char *dir)
 {
    gameDir = dir ? dir : "";

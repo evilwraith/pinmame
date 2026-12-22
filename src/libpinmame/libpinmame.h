@@ -620,6 +620,15 @@ PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize
 // started (PINMAME_STATUS_GAME_ALREADY_RUNNING otherwise). PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
 PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
 
+// A P-ROC game that is not installed but is there as its maker's package: p_procDir is the folder the games are in
+// (<table>/pinmame/proc), p_name the game ("TNA"), the package <table>/pinmame/roms/tna-gamecode.pkg with its owner's
+// key beside it (tna-gamecode.key). Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
+// p_progress on the calling thread a few times a second (one short line for a person, 0 to 1), for a loading screen.
+// PINMAME_STATUS_OK: made, the folder can be named to PinmameSetProcGameDir; PINMAME_STATUS_GAME_NOT_FOUND with an empty
+// p_error: there is nothing to make it from; any other: p_error says why it could not be made, and nothing was
+typedef void (PINMAMECALLBACK *PinmameOnProcGameSetupCallback)(const char* p_text, float fraction, void* const p_userData);
+PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, const char* const p_name, PinmameOnProcGameSetupCallback p_progress, void* const p_userData, char* const p_error, const int size);
+
 // Why the procgame set's game did not start, once the machine runs (PinmameIsRunning() == 1): an empty string when
 // it started, else the reason ("the game process exited before the game was ready: ImportError: ..."). A machine
 // whose game did not start runs with nothing behind it, so a host should check this and stop it.
