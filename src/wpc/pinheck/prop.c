@@ -1102,6 +1102,12 @@ int prop_gov_start(pinheck_prop * const p, prop_gov * const g, double w, int fli
 {
 	memset(g, 0, sizeof(*g));
 	if (prop_start_thread(p)) return -1;
+#ifndef PINHECK_NO_THREADS
+	/* With a core for each of the machine's threads and one to spare the worker is always the faster way, and a trial
+	   without it costs two seconds of slow emulation just when the machine is already short: a gap in the sound at every
+	   heavy moment. The trials are for hosts with fewer. */
+	if (!flip && cpus_allowed() >= 4) return 0; /* GOV_OFF */
+#endif
 	g->state = GOV_THREADED;
 	g->next = w + 5.0;
 	g->pause = 10.0;
