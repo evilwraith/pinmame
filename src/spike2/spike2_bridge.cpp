@@ -52,6 +52,7 @@ constexpr int kRulePwr = 15556, kRuleIn = 15812;
 constexpr int kStepCfg = 16072, kStepPos = 16088, kSteppers = 4; // version 8: a board's steppers, steps from home
 constexpr int kMagMode = 16344;                                 // version 9: the Mag Sensor board's mode
 constexpr int kVpmuMechs = 16348, kVpmuMech = 16352, kVpmuMechMax = 8; // ours, after PAD's layout: the mechs of VPMU's device model
+constexpr int kCheckPulseMs = 2;   // a coil command this short is the game checking the driver, not a fire
 constexpr int kMinPulseMs = 40;   // a coil pulse shorter than a frame still shows
 constexpr int kSettleMs = 2500;   // the table's balls roll into its trough before the game is handed its switches
 constexpr unsigned kLedMagic = 0x44454C50u; // 'PLED'
@@ -1014,17 +1015,21 @@ void Poll()
       // about 38 s into its boot the machine sends one per coil (810b40 <idx> 2a 00 00 00 00 00 ...). The
       // shim keeps those out of its fire counter but they move drive_until, and read as fires they pulsed
       // every coil the moment a host attached: the trough served a ball into an attract-mode playfield.
-      const unsigned ticks = U16(led, kDrivePulseT + 2 * key) + U16(led, kDriveHoldT + 2 * key);
-      if (count != g.coilSeenCount[key] || (until && until != g.coilSeenUntil[key] && ticks > 0)) {
+      // Where the boards count 1000 ticks a second (VPMU's model) the same command says one tick.
+      int length = 0;
+      if (tps)
+         length = (int)(U16(led, kDrivePulseT + 2 * key) * 1000u / tps + U16(led, kDriveHoldT + 2 * key) * 1000u / tps);
+      if (count != g.coilSeenCount[key] || (until && until != g.coilSeenUntil[key] && length > kCheckPulseMs)) {
          // a fire landed: on for the command's pulse + hold
-         int length = 0;
-         if (tps)
-            length = (int)(U16(led, kDrivePulseT + 2 * key) * 1000u / tps + U16(led, kDriveHoldT + 2 * key) * 1000u / tps);
          g.coilOffAt[key] = now + std::max(length, kMinPulseMs);
          on = 1;
       }
-      else if (until == 0 && g.coilSeenUntil[key] != 0)
-         on = 0; // an OFF landed
+      else if (until == 0 && g.coilSeenUntil[key] != 0) {
+         // an OFF landed: it ends the command's time too, or a board-fired coil the game held and let go of early
+         // stays up after its switch opens, until that time has run out (Jaws' mini flipper)
+         on = 0;
+         g.coilOffAt[key] = now;
+      }
       else if (on && now >= g.coilOffAt[key])
          on = 0;
       g.coilSeenCount[key] = count;

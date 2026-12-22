@@ -1888,6 +1888,14 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
          }
       }
       feed.Apply(dev);
+      if (g_vpmuModel) // the coils its boards run by a rule of their own: no command of the game's says so
+         dev->published().board_runs(uint32_t(MonoNs() / 1000000u),
+            [](uint8_t node, uint8_t coil) { return g_vpmuModel->coil_level(node, coil, MonoNs()); },
+            [](unsigned node, unsigned coil, bool on) {
+               static int said = 0;
+               if (said++ < 60)
+                  Log("node bus model: coil %u of board %u %s", coil, node, on ? "fired by the board's own rule" : "let go");
+            });
       if (g_vpmuModel && MonoNs() >= nextMechNs) {
          nextMechNs = MonoNs() + 20000000ull;
          // VPMU's mechs under VPMU's own numbers (0 on), which a table written for VPMU asks for: GetMech(n)
@@ -2499,6 +2507,7 @@ int main(int argc, char** argv)
          g_busMaster = master;
          if (vpmu.start(TreePath() + "/game", TreePath(), g_fitted, [](const string& s) { Log("VPMU's model: %s", s.c_str()); }, why)) {
             g_vpmuModel = &vpmu;
+            dev.published().set_vpmu_boards();
             // this model's mechanisms stand still: the boards' are VPMU's
             dev.mechanisms().cfg.motors = dev.mechanisms().cfg.steppers = dev.mechanisms().cfg.coil_motors = false;
             Log("node bus: model=vpmu, the boards are VPMU's device model (fitted boards %08x); this model only reads the frames for what it publishes", g_fitted);
