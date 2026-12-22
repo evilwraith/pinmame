@@ -52,8 +52,6 @@ typedef struct mips32_bus {
 	int (*settle)(void *ctx, uint32_t token, int wait, uint32_t *bits);
 } mips32_bus;
 
-/* fast_run's data first, in as few cache lines as it fits (checked in mips32.c): its scalars in line 0, the region
-   table and what mips32_run checks between fast_run calls in lines 1-2, then the register sets, aligned so that each takes exactly two lines */
 /* Translated blocks (mips32jit.cpp). A block runs the instructions from its address on the current register set and
    the state, as fast_run would, and returns the cycles it took << 32 | the address to go on at; cyc is the most it can
    take, fn NULL where nothing translates. mips32_run uses them from a block's start while a whole block fits. */
@@ -62,6 +60,8 @@ typedef struct mips32_jblk { mips32_jfn fn; uint32_t cyc; } mips32_jblk;
 typedef struct mips32_jit_mem { uint32_t ram_size, flash_pa, flash_size; } mips32_jit_mem;
 typedef const mips32_jblk *(*mips32_jit_fn)(void *jit, uint32_t pc, const uint8_t *code, uint32_t nwords, const mips32_jit_mem *m);
 
+/* fast_run's data first, in as few cache lines as it fits (checked in mips32.c): its scalars in line 0, the region
+   table and what mips32_run checks between fast_run calls in lines 1-2, then the register sets, aligned so that each takes exactly two lines */
 struct mips32_state {
 	uint32_t pc, npc, hi, lo;
 	int delay;

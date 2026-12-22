@@ -34,6 +34,7 @@
 #include "pinheck/dmd.h"
 #include "pinheck/hexload.h"
 #include "pinheck.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -541,6 +542,38 @@ static void pinheck_boot_tx(void *ctx, uint64_t t, int level) { (void)ctx; prop_
 static void pinheck_prop_tx(void *ctx, uint64_t t, int level) { (void)ctx; boot_rx(&boot, t, level); }
 
 /* once the bootloader stand-in has released the application, the Propeller can run on its own thread */
+#ifdef PINMAME_JIT_ASMJIT
+/* The PIC32's translator (mips32jit.cpp) and its blocks by address. They hold for the program they were made from:
+   they go when the bootloader programs the flash and when the machine stops, and stay over a reset */
+static void *pic_jit;
+static const mips32_jblk **pic_jtab;
+static unsigned int pic_jit_prog; /* boot.programmed when they were last known good */
+
+static void pic_jit_drop(void)
+{
+	pic32mx * const soc = pic32cpu_soc();
+	if (soc) mips32_jit(&soc->cpu, NULL, NULL, NULL, 0, 0, 1);
+	mips32_jit_free(pic_jit);
+	free((void *)pic_jtab);
+	pic_jit = NULL;
+	pic_jtab = NULL;
+}
+
+/* from pinheck_tick: attach it once the program runs, and again after every reset of the PIC32, which clears it */
+static void pic_jit_attach(pic32mx * const soc)
+{
+	if (soc->cpu.jit_build || !soc->flash || boot.state != BOOT_APP) return;
+	if (!pic_jit) {
+		if (pinheck_test_off("PINHECK_MIPS_JIT")) return; /* test hook PINHECK_MIPS_JIT=0: interpreted */
+		pic_jit = mips32_jit_new();
+		if (!pic_jit) return;
+		pic_jtab = (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab));
+		if (!pic_jtab) { pic_jit_drop(); return; }
+	}
+	mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+}
+#endif
+
 static uint64_t pinheck_hold(void *ctx, uint64_t cycle)
 {
 	(void)ctx;
@@ -548,6 +581,13 @@ static uint64_t pinheck_hold(void *ctx, uint64_t cycle)
 	if (boot.state == BOOT_APP && prop.worker) return 0;
 	prop_sync(&prop);
 	boot_advance(&boot, cycle);
+#ifdef PINMAME_JIT_ASMJIT
+	/* (the PIC32 runs nothing while the bootloader programs it, and comes through here before it runs again) */
+	if (boot.programmed != pic_jit_prog) {
+		pic_jit_prog = boot.programmed;
+		pic_jit_drop();
+	}
+#endif
 	return boot_hold(&boot, cycle);
 }
 
@@ -574,13 +614,104 @@ static void pinheck_check_card(const vfat_source *s)
 	pinheck_warn(msg, 1);
 }
 
+/* A set as its owner gets it: the ROM files (<set>.zip or a folder) and, beside them, the SD card's contents under the
+   name Spooky gives the download. Nearly all in there is deflated, sounds of up to 47 MB, and a deflated file is
+   inflated whole when the machine first reads it. So the first start makes one zip of the two, everything stored, under
+   the set's name, and the two it was made from go once the new one has been read back. If it cannot be made the card is
+   read from its own zip */
+static const struct { const char *set, *card; } pinheck_cards[] = {
+	{ "amh_023", "AMH_SD_V023.zip" },
+	{ "amh_022", "AMH_SD.zip" },
+};
+static volatile unsigned setup_done, setup_total; /* MB; total 0: no set is being made */
+
+int pinheck_setup_progress(unsigned *done, unsigned *total)
+{
+	const unsigned t = setup_total;
+	if (!t) return 0;
+	*done = setup_done;
+	*total = t;
+	return 1;
+}
+
+/* (the line a frontend shows or logs while a set loads: logerror goes nowhere in most builds) */
+static void pinheck_setup_say(const char *format, ...)
+{
+	char msg[1200];
+	va_list arg;
+	va_start(arg, format);
+	vsnprintf(msg, sizeof(msg), format, arg);
+	va_end(arg);
+	logerror("pinheck: %s\n", msg);
+	osd_display_loading_rom_message(msg, NULL);
+}
+
+static void pinheck_setup_step(void *ctx, uint64_t done, uint64_t total)
+{
+	(void)ctx;
+	setup_done = (unsigned)(done >> 20);
+	setup_total = (unsigned)(total >> 20) + 1;
+}
+
+/* 1: name (<set>.zip) is complete now; 0: it is not, and card is the SD card's zip in path *at (NULL: none there) */
+static int pinheck_make_set(const char *name, const char **card, int *at)
+{
+	const int n = osd_get_path_count(FILETYPE_ROM);
+	char partial[40], out[1024], final_path[1024], card_path[1024], error[512];
+	zipsrc set, sd;
+	int i, have = 0, ok = 0;
+
+	*card = NULL;
+	for (i = 0; i < (int)(sizeof(pinheck_cards) / sizeof(pinheck_cards[0])); i++)
+		if (!strcmp(pinheck_cards[i].set, Machine->gamedrv->name)) *card = pinheck_cards[i].card;
+	if (!*card) return 0;
+	for (i = 0; i < n && osd_get_path_info(FILETYPE_ROM, i, *card) != PATH_IS_FILE; i++) {}
+	if (i == n) { *card = NULL; return 0; }
+	*at = i;
+	if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_FILE) {
+		if (zipsrc_open(&set, FILETYPE_ROM, i, name, PINHECK_ZIP_CACHE)) return 0;
+		have = 1;
+		if (zipsrc_has_media(&set)) { zipsrc_close(&set); return 1; } /* made before: the card's zip is not needed */
+	}
+	if (zipsrc_open(&sd, FILETYPE_ROM, i, *card, PINHECK_ZIP_CACHE)) { if (have) zipsrc_close(&set); *card = NULL; return 0; }
+	sprintf(partial, "%s.partial", name);
+	if (!zipsrc_has_media(&sd)) {
+		pinheck_setup_say("%s has no DMD/ or no SFX/ folder: it is not the SD card's contents", *card);
+		*card = NULL;
+	} else if (osd_get_full_path(FILETYPE_ROM, i, partial, out, sizeof(out)) && osd_get_full_path(FILETYPE_ROM, i, name, final_path, sizeof(final_path))
+	           && osd_get_full_path(FILETYPE_ROM, i, *card, card_path, sizeof(card_path))) {
+		pinheck_setup_say("making %s from the set's ROM files and %s, once", name, *card);
+		pinheck_setup_step(NULL, 0, 0);
+		ok = !zipsrc_make_set(have ? &set : NULL, &sd, out, pinheck_setup_step, NULL, error, sizeof(error));
+		setup_total = 0;
+		if (!ok) pinheck_setup_say("%s could not be made from %s: %s; the card is read from its own zip", name, *card, error);
+	}
+	zipsrc_close(&sd);
+	if (have) zipsrc_close(&set);
+	if (!ok) return 0;
+	unzip_cache_clear(); /* the ROM loader's handle on the old one */
+#ifdef _WIN32
+	remove(final_path); /* rename does not replace a file there */
+#endif
+	if (rename(out, final_path)) {
+		pinheck_setup_say("cannot rename %s to %s", out, final_path);
+		return 0;
+	}
+	remove(card_path);
+	pinheck_setup_say("%s made from the set's ROM files and %s", name, *card);
+	return 1;
+}
+
 static void pinheck_open_card(void)
 {
 	char name[32], msg[96];
-	int i, n = osd_get_path_count(FILETYPE_ROM);
+	const char *card_zip;
+	int i, n = osd_get_path_count(FILETYPE_ROM), at = 0;
 	sd_blockdev dev;
 
 	sprintf(name, "%.16s.zip", Machine->gamedrv->name);
+	if (!pinheck_make_set(name, &card_zip, &at) && card_zip && zipsrc_open(&zip, FILETYPE_ROM, at, card_zip, PINHECK_ZIP_CACHE) == 0)
+		locals.have_zip = 1;
 	/* probe first: openzip reports a missing file (a message box in VPinMAME) */
 	for (i = 0; i < n && !locals.have_zip; i++)
 		if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_FILE && zipsrc_open(&zip, FILETYPE_ROM, i, name, PINHECK_ZIP_CACHE) == 0)
@@ -624,18 +755,12 @@ static int64_t pinheck_local_now(void)
 	return (int64_t)t + (int64_t)difftime(t, mktime(&u));
 }
 
-#ifdef PINMAME_JIT_ASMJIT
-static void *pic_jit;  /* the PIC32's translator (mips32jit.cpp) and its blocks by address */
-static const mips32_jblk **pic_jtab;
-#endif
-
 static void pinheck_tick(int param)
 {
 	pic32mx *soc = pic32cpu_soc();
 	(void)param;
 #ifdef PINMAME_JIT_ASMJIT
-	/* the PIC32's translator, again after every reset of the PIC32, which clears it */
-	if (pic_jit && pic_jtab && !soc->cpu.jit_build && soc->flash) mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+	pic_jit_attach(soc);
 #endif
 	if (locals.idle) return;
 	prop_catch_up(&prop, soc->cpu.cycles);
@@ -1185,18 +1310,6 @@ static MACHINE_INIT(pinheck)
 	if (!pinheck_test_off("PINHECK_JIT") && (prop.chip.jit = p8x32a_jit_new()) != NULL)
 		prop.chip.jit_build = p8x32a_jit_build;
 #endif
-#ifdef PINMAME_JIT_ASMJIT
-	/* the PIC32's program translated as well (mips32jit.cpp; test hook PINHECK_MIPS_JIT=0: interpreted). The blocks
-	   are kept over a reset: the program does not change */
-	{
-		pic32mx * const soc = pic32cpu_soc();
-		if (!pic_jit && !pinheck_test_off("PINHECK_MIPS_JIT")) {
-			pic_jit = mips32_jit_new();
-			pic_jtab = pic_jit ? (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab)) : NULL;
-		}
-		(void)soc; /* attached by pinheck_tick: the CPU's reset, which comes after this, clears the PIC32 */
-	}
-#endif
 	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
 	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every
 	   bytecode through the interpreter and its proof, none run by a handler; PINHECK_SPIN_VERIFY=n: one in n;
@@ -1232,6 +1345,9 @@ static MACHINE_INIT(pinheck)
 #endif
 	boot_init(&boot, memory_region(PINHECK_CPUREGION), (uint32_t)memory_region_length(PINHECK_CPUREGION), pinheck_boot_tx, NULL);
 	boot_set_log(&boot, pinheck_prop_log, NULL);
+#ifdef PINMAME_JIT_ASMJIT
+	pic_jit_prog = boot.programmed;
+#endif
 	if (hex_bytes) {
 		char msg[64];
 		sprintf(msg, "hex: %d bytes of program flash", hex_bytes);
@@ -1311,6 +1427,7 @@ static MACHINE_STOP(pinheck)
 	prop.chip.jit_build = NULL;
 	p8x32a_jit_free(lazy_jit);
 	lazy_jit = NULL;
+	pic_jit_drop();
 #endif
 	if (pinheck_test_on("PINHECK_SPIN_REPORT")) p8x32a_spin_report(&prop.chip, stderr);
 	if (!locals.idle && dmd_on) pinheck_dmd_stop();

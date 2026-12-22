@@ -94,6 +94,8 @@ extern PINMAME_VIDEO_UPDATE(pinheck_video);
 extern int pinheck_getsol(int solNo);
 extern int pinheck_servo(int servo);
 extern void pinheck_flash_hex(void);
+/* 1 while the first start puts a set's zip together, with the MB done and all there are (any thread) */
+extern int pinheck_setup_progress(unsigned *done, unsigned *total);
 extern MACHINE_DRIVER_EXTERN(PINHECK);
 extern MACHINE_DRIVER_EXTERN(PINHECKDMD);
 #define gl_mPINHECK PINHECK
