@@ -1321,11 +1321,23 @@ void spike2_devices::node_bus_frame(const uint8_t *frame, uint32_t len, uint64_t
 		m.watch_was = motor_input_active(node, m.id_watch);
 		m.settle1 = n >= 17 ? uint16_t(data[15] | (data[16] << 8)) : 0;
 		m.settle2 = n >= 19 ? uint16_t(data[17] | (data[18] << 8)) : 0;
+		m.accel = n >= 11 ? data[10] : 0;
+		m.decel = n >= 12 ? data[11] : 0;
 		if (cmd == 0x51) {
 			m.drive = 0;
 			m.settling = false;
 			m.result = 0;
 			m.moving_owed = false;
+		}
+		// bytes 7-9 name the channel's drive lines on this board: 7 the enable as 0x80 | line (none without
+		// 0x80), 8 and 9 the lines of its two directions. Batman 66's crane: b3 35 34 - Motor B Enable (9-LP-51),
+		// Control 2A (53), Control 1A (52); its turntable b0 31 32. The board drives them; they are not lights,
+		// whatever Light Reference numbers the game's table gives them (led_drives_motor)
+		if (n >= 10) {
+			led_channel *lines = &m_led[(size_t(node & 127) * LED_BANKS) * LED_CHANNELS];
+			if ((data[7] & 0x80) && (data[7] & 0x7f) < LED_CHANNELS) lines[data[7] & 0x7f].drive_line = true;
+			if (data[8] != data[9])
+				for (int k = 8; k <= 9; k++) if (data[k] < LED_CHANNELS) lines[data[k]].drive_line = true;
 		}
 		if (!m.logged) {
 			if (m.input_a < 0 && m.input_b < 0 && n >= 10) motor_find_optos(node, m, data + 8, 2, now_ns);
@@ -1968,6 +1980,9 @@ void spike2_devices::motor_run(uint8_t node, motor &m, motor::run_kind kind, uin
 	uint64_t now_ns)
 {
 	motor_watch(node, now_ns); // a turning flag gets to now with the run it had
+	// the drive fades up from nothing unless the line was already driving this way (the board fades from
+	// the line's level, 0x5024)
+	if (!(m.drive == drive && drive && !m.settling)) m.run_start_ns = now_ns;
 	m.kind = kind;
 	m.id_until = (until & 0x40) ? until : 0;
 	m.until = m.id_until ? int8_t(m.id_until & 0x3f) : int8_t(-1);
@@ -2107,6 +2122,11 @@ struct toy_rule
 	uint32_t lock_ms;
 	uint8_t drive;               // BY_CHANNEL: the motor channel whose set-up names its switches
 	const char *out[3];          // BY_COIL: the coil; BY_LINES: the LED lines enable (or none), toward B, toward A
+	// BY_CHANNEL, for a toy the game runs at more than one power: travel_ms is end to end at this power, not
+	// counting the soft start (0: travel_ms at any power, no soft start). The board drives the line at
+	// power + 1 of 256 (a pulse-density output, linear; nothing under 7), so a run's speed is taken as
+	// (power + 1) / (ref_power + 1) of the reference's, after the set-up's soft start (toy_run)
+	uint8_t ref_power;
 };
 const toy_rule toy_rules[] = {
 	// node 9 channel 0, A CPU Unload, B Load; the game's position table 0x545a88 puts Flat before Unload
@@ -2123,8 +2143,16 @@ const toy_rule toy_rules[] = {
 	// the game asks for Up / Down open at the place (state 2 in its table 0x5e36d8)
 	{ "Elvira's house ramp", { "HOUSE RAMP MOTOR DOWN", "HOUSE RAMP MOTOR UP" }, true, true, 2000, 0.04, 0.0, nullptr, 0 },
 	{ "Elvira's turret", { "TURRET OPTO 4", "TURRET OPTO 3", "TURRET OPTO 2", "TURRET OPTO 1" }, true, false, 4000, 0.03, 0.0, nullptr, 0 },
+	// JAWS' fin (node 9 channel 0, A Position 1, B Position 7; set-up 00 66 60 ... 23 0a 32: soft start 35, stop
+	// 10). The game runs it at its Fin Motor Speed adjustments (0x4c790 sends the fin's speed as the power):
+	// Slow 20 - the harpoon, to Position 7, the one move a player watches - Normal 83, Fast 105, Encounter
+	// Jackpot 13 / 24, Self Test 15; it allows 3000 + 12000 * (1 - power / 118) ms a move (13.0 s at 20, 6.6 s
+	// at 83) and 20 s for the self-test. The harpoon's sweep takes about 7.5 s on the machine (videos: the fin
+	// near Position 3 as the inlane post drops, which the game does 4 s into its Harpoon Ready show, 0x1cc844),
+	// so 7.22 s end to end at 20 plus half the 0.56 s soft start: Normal 2.1 s, Fast 1.7 s, Self Test 9.8 s,
+	// Encounter Jackpot 11.1 s / 6.4 s - each inside the game's time for it
 	{ "JAWS' shark fin", { "SHARK POSITION 1", "SHARK POSITION 2", "SHARK POSITION 3", "SHARK POSITION 4", "SHARK POSITION 5", "SHARK POSITION 6",
-		"SHARK POSITION 7" }, false, false, 4000, 0.03, 0.5, nullptr, 0 },
+		"SHARK POSITION 7" }, false, false, 7220, 0.03, 0.5, nullptr, 0, BY_CHANNEL, {}, 20 },
 	// node 9 channel 0, A T-Rex Up, B T-Rex Down (set-up 00 44 46, settle 1 175 ms); the game sends the head to
 	// Mid (0x55 00 45 ... 204e: 20 s at most) and reads how each run ended (0x1d1f08)
 	{ "Jurassic Park's T-Rex head", { "T-REX UP", "T-REX MID", "T-REX DOWN" }, false, false, 1500, 0.04, 0.0, nullptr, 0 },
@@ -2254,6 +2282,7 @@ void spike2_devices::toys_find()
 		t.loop = r.loop;
 		t.open_at_place = r.open_at_place;
 		t.travel_ns = uint64_t(r.travel_ms) * 1000000;
+		t.ref_power = r.drive == BY_CHANNEL ? r.ref_power : 0;
 		t.half = r.half;
 		t.x = r.start;
 		for (const toy &old : m_toys) if (old.name == t.name && old.node == t.node) t.x = old.x;
@@ -2346,7 +2375,17 @@ void spike2_devices::toy_run(uint8_t node, motor &m, toy &t, uint64_t now_ns)
 			t.at_ns = m.drive && m.settling && m.settle_end_ns > t.at_ns ? std::min(now_ns, m.settle_end_ns) : now_ns;
 		} else {
 			const uint64_t step = std::min<uint64_t>(TICK_NS, now_ns - t.at_ns);
-			t.x += double(m.drive) * double(step) / double(t.travel_ns);
+			double travel = double(t.travel_ns), drive = double(m.drive);
+			if (t.ref_power) {
+				// the run's power is its drive line's level, power + 1 of 256, which the board fades up over
+				// the set-up's soft start (16 ms a unit) and gives no output under 7 (pinnode 1.33.0: 0x5024,
+				// 0x4934, 0x4a40, run in a bench)
+				travel *= double(t.ref_power + 1) / double(m.power + 1);
+				const uint64_t soft_ns = uint64_t(m.accel) * 16000000ull, into = t.at_ns + step / 2 - std::min(t.at_ns, m.run_start_ns);
+				if (soft_ns && into < soft_ns) drive *= double(into) / double(soft_ns);
+				if (m.power < 7) drive = 0.0;
+			}
+			t.x += drive * double(step) / travel;
 			t.x = t.loop ? t.x - std::floor(t.x) : std::clamp(t.x, 0.0, 1.0);
 			t.rest_ns = UINT64_MAX;
 			t.at_ns += step;
@@ -2930,6 +2969,15 @@ int spike2_devices::toy_driven_by(const output_info &o, bool coil) const
 	return -1;
 }
 
+bool spike2_devices::led_drives_motor(const output_info &led) const
+{
+	if (led.position >= LED_BANKS * LED_CHANNELS) return false;
+	const led_channel &c = m_led[(size_t(led.node & 127) * LED_BANKS) * LED_CHANNELS + led.position];
+	// the LED table's motor class (0x80, spike2.c's SPIKE2_LED_MOTOR) too: the Mandalorian's mini playfield and
+	// Razor Crest lines share 173/174, and only the first is set up. Two drive lines on one number stay as they were
+	return (led.kind & 0x80) || c.motor || c.drive_line || toy_driven_by(led, false) >= 0;
+}
+
 // ---------------------------------------------------------------- coils
 //
 // Spike 1's NODEBUS_Coil and NODEBUS_CoilConfig: times are board ticks (see NODE_TICK_HZ), powers a
@@ -2944,9 +2992,9 @@ int spike2_devices::toy_driven_by(const output_info &o, bool coil) const
 //            nothing before 2026-11-27, with byte 2 alone read. Spike 2's bytes 33 and 34 (the
 //            spike2docs notes' 34 and 35, counting the driver as 1) name inputs the board drives:
 //            "fired" while the coil the rule fired runs, "locked out" while its lockout runs (King
-//            Kong's Punchback Fired Virtual). A switch byte is 0x40 | input, with 0x80 for a 1 on
-//            the wire: when the input reads 1, for a trigger; set to 1, for an input the board
-//            drives. [coil] alone takes the rule off.
+//            Kong's Punchback Fired Virtual); see rule_inputs() for their levels. A switch byte is
+//            0x40 | input, with 0x80 for a 1 on the wire when the input triggers the rule (for an
+//            input the board drives, 0x80 changes nothing). [coil] alone takes the rule off.
 //            The second power runs for the second time after the pulse - a post, a magnet, a
 //            diverter the switch fires and lets go of at once (Metallica Remastered's Loop Up Post,
 //            750 ms on either loop's rollover; Avengers' Tower Magnet, 5.5 s on Tower Opto 1; Rush's
@@ -3035,6 +3083,11 @@ void spike2_devices::coil_reflex(uint8_t node, const uint8_t *data, uint32_t len
 	coil &c = m_coil[node][data[0]];
 	const uint32_t switches = len >= 47 ? 21 : 17; // where the switch bytes start (see above)
 	for (uint32_t k = 0; k < 3; k++) c.trigger[k] = data[switches + 2 + k];
+	// Spike 2's switch bytes 8 and 9 fire the coil too (pinnode 1.33.0 and 1.41.0 in the bench,
+	// 2026-12-18): D&D 1.11 arms its cube magnet so, at a game's start on the Right Loop (42 in byte
+	// 8) - before, that rule never fired
+	c.trigger[3] = switches == 21 ? data[switches + 8] : 0;
+	c.trigger[4] = switches == 21 ? data[switches + 9] : 0;
 	c.eos = data[switches + 5];
 	c.stop = data[switches + 6];
 	c.reflex = std::any_of(std::begin(c.trigger), std::end(c.trigger), [](uint8_t t) { return (t & REFLEX_USED) != 0; });
@@ -3148,15 +3201,27 @@ void spike2_devices::run_reflexes(uint8_t node, uint64_t now_ns)
 	}
 }
 
-// The inputs the rules drive: "fired" while the coil a rule fired runs (its pulse, and its hold),
-// "locked out" until its lockout has run; each at its rule's level
+// The inputs the rules drive, at the levels the board drives them on the wire. Its own code
+// (pinnode-LPC1313 1.33.0, Deadpool's, and 1.41.0, D&D 1.11's: the 0x41 handler and the per-tick
+// driver service run in our bench, the 0x11 report read back, 2026-12-18):
+// - "fired" (byte 33) reads 1 from the rule's arming on, and 0 from a fire by the rule's trigger until
+//   the coil's run ends: its pulse and its second power, timed or held while the trigger is. The CPU
+//   firing the coil itself (0x40, short or whole) or taking the rule off ends it at once; a run the
+//   CPU starts never drives it (from_rule)
+// - "locked out" (byte 34) reads 1 from such a fire until the lockout has run, 0 after it
+// Bit 0x80 of either byte changes nothing; 0x40 marks it used. The games' switch tables say which
+// change they act on: D&D 1.11 on Magnet Virtual CB reading 0, the run's start - its cube magnet's
+// own hold comes 60 ticks later, inside the rule's 1.6 s second power after its 0.9 s pulse - and
+// King Kong, Godzilla, Jurassic Park, Avengers and JAWS on their Fired Virtual inputs reading 1, the
+// run's end. Before 2026-12-18 the level went with bit 0x80, so D&D's hold came a second after the
+// rule had let go, and King Kong's (e6, e7) and Avengers' (e0) acted on the fire
 void spike2_devices::rule_inputs(uint8_t node, uint64_t now_ns)
 {
 	for (const coil &c : m_coil[node & 127]) {
 		const bool runs = c.from_rule && (now_ns < c.phase1_end_ns || c.holding || now_ns < c.phase2_end_ns);
 		const bool locked = c.from_rule && now_ns < c.holdoff_end_ns;
-		if (c.fired_input & REFLEX_USED) set_input_level(node, c.fired_input & REFLEX_POSITION, runs == ((c.fired_input & REFLEX_INVERT) != 0), now_ns);
-		if (c.locked_input & REFLEX_USED) set_input_level(node, c.locked_input & REFLEX_POSITION, locked == ((c.locked_input & REFLEX_INVERT) != 0), now_ns);
+		if (c.fired_input & REFLEX_USED) set_input_level(node, c.fired_input & REFLEX_POSITION, !runs, now_ns);
+		if (c.locked_input & REFLEX_USED) set_input_level(node, c.locked_input & REFLEX_POSITION, locked, now_ns);
 	}
 }
 
