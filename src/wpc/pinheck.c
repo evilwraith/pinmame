@@ -34,6 +34,7 @@
 #include "pinheck/dmd.h"
 #include "pinheck/hexload.h"
 #include "pinheck.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -613,13 +614,104 @@ static void pinheck_check_card(const vfat_source *s)
 	pinheck_warn(msg, 1);
 }
 
+/* A set as its owner gets it: the ROM files (<set>.zip or a folder) and, beside them, the SD card's contents under the
+   name Spooky gives the download. Nearly all in there is deflated, sounds of up to 47 MB, and a deflated file is
+   inflated whole when the machine first reads it. So the first start makes one zip of the two, everything stored, under
+   the set's name, and the two it was made from go once the new one has been read back. If it cannot be made the card is
+   read from its own zip */
+static const struct { const char *set, *card; } pinheck_cards[] = {
+	{ "amh_023", "AMH_SD_V023.zip" },
+	{ "amh_022", "AMH_SD.zip" },
+};
+static volatile unsigned setup_done, setup_total; /* MB; total 0: no set is being made */
+
+int pinheck_setup_progress(unsigned *done, unsigned *total)
+{
+	const unsigned t = setup_total;
+	if (!t) return 0;
+	*done = setup_done;
+	*total = t;
+	return 1;
+}
+
+/* (the line a frontend shows or logs while a set loads: logerror goes nowhere in most builds) */
+static void pinheck_setup_say(const char *format, ...)
+{
+	char msg[1200];
+	va_list arg;
+	va_start(arg, format);
+	vsnprintf(msg, sizeof(msg), format, arg);
+	va_end(arg);
+	logerror("pinheck: %s\n", msg);
+	osd_display_loading_rom_message(msg, NULL);
+}
+
+static void pinheck_setup_step(void *ctx, uint64_t done, uint64_t total)
+{
+	(void)ctx;
+	setup_done = (unsigned)(done >> 20);
+	setup_total = (unsigned)(total >> 20) + 1;
+}
+
+/* 1: name (<set>.zip) is complete now; 0: it is not, and card is the SD card's zip in path *at (NULL: none there) */
+static int pinheck_make_set(const char *name, const char **card, int *at)
+{
+	const int n = osd_get_path_count(FILETYPE_ROM);
+	char partial[40], out[1024], final_path[1024], card_path[1024], error[512];
+	zipsrc set, sd;
+	int i, have = 0, ok = 0;
+
+	*card = NULL;
+	for (i = 0; i < (int)(sizeof(pinheck_cards) / sizeof(pinheck_cards[0])); i++)
+		if (!strcmp(pinheck_cards[i].set, Machine->gamedrv->name)) *card = pinheck_cards[i].card;
+	if (!*card) return 0;
+	for (i = 0; i < n && osd_get_path_info(FILETYPE_ROM, i, *card) != PATH_IS_FILE; i++) {}
+	if (i == n) { *card = NULL; return 0; }
+	*at = i;
+	if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_FILE) {
+		if (zipsrc_open(&set, FILETYPE_ROM, i, name, PINHECK_ZIP_CACHE)) return 0;
+		have = 1;
+		if (zipsrc_has_media(&set)) { zipsrc_close(&set); return 1; } /* made before: the card's zip is not needed */
+	}
+	if (zipsrc_open(&sd, FILETYPE_ROM, i, *card, PINHECK_ZIP_CACHE)) { if (have) zipsrc_close(&set); *card = NULL; return 0; }
+	sprintf(partial, "%s.partial", name);
+	if (!zipsrc_has_media(&sd)) {
+		pinheck_setup_say("%s has no DMD/ or no SFX/ folder: it is not the SD card's contents", *card);
+		*card = NULL;
+	} else if (osd_get_full_path(FILETYPE_ROM, i, partial, out, sizeof(out)) && osd_get_full_path(FILETYPE_ROM, i, name, final_path, sizeof(final_path))
+	           && osd_get_full_path(FILETYPE_ROM, i, *card, card_path, sizeof(card_path))) {
+		pinheck_setup_say("making %s from the set's ROM files and %s, once", name, *card);
+		pinheck_setup_step(NULL, 0, 0);
+		ok = !zipsrc_make_set(have ? &set : NULL, &sd, out, pinheck_setup_step, NULL, error, sizeof(error));
+		setup_total = 0;
+		if (!ok) pinheck_setup_say("%s could not be made from %s: %s; the card is read from its own zip", name, *card, error);
+	}
+	zipsrc_close(&sd);
+	if (have) zipsrc_close(&set);
+	if (!ok) return 0;
+	unzip_cache_clear(); /* the ROM loader's handle on the old one */
+#ifdef _WIN32
+	remove(final_path); /* rename does not replace a file there */
+#endif
+	if (rename(out, final_path)) {
+		pinheck_setup_say("cannot rename %s to %s", out, final_path);
+		return 0;
+	}
+	remove(card_path);
+	pinheck_setup_say("%s made from the set's ROM files and %s", name, *card);
+	return 1;
+}
+
 static void pinheck_open_card(void)
 {
 	char name[32], msg[96];
-	int i, n = osd_get_path_count(FILETYPE_ROM);
+	const char *card_zip;
+	int i, n = osd_get_path_count(FILETYPE_ROM), at = 0;
 	sd_blockdev dev;
 
 	sprintf(name, "%.16s.zip", Machine->gamedrv->name);
+	if (!pinheck_make_set(name, &card_zip, &at) && card_zip && zipsrc_open(&zip, FILETYPE_ROM, at, card_zip, PINHECK_ZIP_CACHE) == 0)
+		locals.have_zip = 1;
 	/* probe first: openzip reports a missing file (a message box in VPinMAME) */
 	for (i = 0; i < n && !locals.have_zip; i++)
 		if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_FILE && zipsrc_open(&zip, FILETYPE_ROM, i, name, PINHECK_ZIP_CACHE) == 0)
