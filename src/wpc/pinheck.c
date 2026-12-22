@@ -22,6 +22,7 @@
 #include "pinheck/prop.h"
 #ifdef PINMAME_JIT_ASMJIT
 #include "cpu/p8x32a/p8x32ajit.h"
+#include "cpu/mips32/mips32jit.h"
 #endif
 #include "pinheck/rtc.h"
 #include "pinheck/bootldr.h"
@@ -534,6 +535,8 @@ static void pinheck_prop_log(void *ctx, const char *msg)
 
 static int pinheck_blk_read(void *ctx, uint32_t lba, uint8_t *buf) { (void)ctx; return vfat_read(&vol, lba, buf); }
 static int pinheck_spi(void *ctx, int cs, int sclk, int mosi) { (void)ctx; return sd_update(&card, cs, sclk, mosi); }
+static int pinheck_spi_clock(void *ctx, int cs, int mosi, unsigned n) { (void)ctx; return sd_clock(&card, cs, mosi, n); }
+static int pinheck_spi_peek(void *ctx, unsigned n) { (void)ctx; return sd_peek(&card, n); }
 static void pinheck_boot_tx(void *ctx, uint64_t t, int level) { (void)ctx; prop_pic_pins(&prop, t, level ? 1u << 24 : 0); }
 static void pinheck_prop_tx(void *ctx, uint64_t t, int level) { (void)ctx; boot_rx(&boot, t, level); }
 
@@ -595,6 +598,7 @@ static void pinheck_open_card(void)
 	dev.read = pinheck_blk_read;
 	sd_init(&card, &dev);
 	prop_attach_sd(&prop, pinheck_spi, NULL);
+	prop_attach_sd_clock(&prop, pinheck_spi_clock, pinheck_spi_peek);
 }
 
 #ifdef PINHECK_TEST_HOOKS
@@ -620,10 +624,19 @@ static int64_t pinheck_local_now(void)
 	return (int64_t)t + (int64_t)difftime(t, mktime(&u));
 }
 
+#ifdef PINMAME_JIT_ASMJIT
+static void *pic_jit;  /* the PIC32's translator (mips32jit.cpp) and its blocks by address */
+static const mips32_jblk **pic_jtab;
+#endif
+
 static void pinheck_tick(int param)
 {
 	pic32mx *soc = pic32cpu_soc();
 	(void)param;
+#ifdef PINMAME_JIT_ASMJIT
+	/* the PIC32's translator, again after every reset of the PIC32, which clears it */
+	if (pic_jit && pic_jtab && !soc->cpu.jit_build && soc->flash) mips32_jit(&soc->cpu, pic_jit, mips32_jit_build, pic_jtab, 0x9D000000u, 0, 1);
+#endif
 	if (locals.idle) return;
 	prop_catch_up(&prop, soc->cpu.cycles);
 #ifdef PINHECK_TEST_HOOKS
@@ -820,6 +833,8 @@ static void pinheck_dmd_lazy_cb(void *ctx, uint64_t t, uint32_t out, uint32_t di
 static void pinheck_dmd_vblank(void)
 {
 	prop_sync(&prop);
+	/* the subframes come from the scan cog's own thread when it has one */
+	prop_lazy_sync(&prop);
 #ifdef PINHECK_TEST_HOOKS
 	if (dmd_log) {
 		uint32_t n = dmd_head - dmd_tail;
@@ -1052,6 +1067,7 @@ static void pinheck_wav_header(FILE *f, uint32_t rate, uint32_t bytes)
 
 static void pinheck_snd_update(int param, INT16 **buffer, int length)
 {
+	const float gain = pinheck_game()->soundGain > 0.f ? pinheck_game()->soundGain : 1.f;
 	float tmp[2 * 512];
 	int done = 0, i;
 	uint64_t now, t0, t1;
@@ -1070,6 +1086,7 @@ static void pinheck_snd_update(int param, INT16 **buffer, int length)
 	while (done < length) {
 		const int n = length - done > 512 ? 512 : length - done;
 		audio_render(&snd, tmp, n, t0 + (t1 - t0) * (uint64_t)(done + n) / (uint64_t)length);
+		for (i = 0; i < 2 * n; i++) tmp[i] *= gain;
 		for (i = 0; i < n; i++) {
 			((float**)buffer)[0][done + i] = tmp[2 * i];
 			((float**)buffer)[1][done + i] = tmp[2 * i + 1];
@@ -1123,14 +1140,21 @@ static void pinheck_sh_stop(void)
 
 static struct CustomSound_interface pinheck_sndInt = { pinheck_sh_start, pinheck_sh_stop, 0 };
 
+#ifdef PINMAME_JIT_ASMJIT
+static void *lazy_jit; /* the translator of the display scan cog's own chip (prop_lazy_start) */
+#endif
+
 static MACHINE_INIT(pinheck)
 {
 	pic32mx_board board = { NULL, pinheck_port_write, pinheck_port_read, PINHECK_UART_TX, pinheck_i2c_pins, pinheck_unmapped, pinheck_exception, pinheck_hold, pinheck_port_settle };
 
 	prop_stop_thread(&prop);
+	prop_lazy_stop(&prop);
 #ifdef PINMAME_JIT_ASMJIT
 	p8x32a_jit_free(prop.chip.jit);
 	prop.chip.jit = NULL;
+	p8x32a_jit_free(lazy_jit);
+	lazy_jit = NULL;
 #endif
 	memset(&locals, 0, sizeof(locals));
 #ifdef PINHECK_TEST_HOOKS
@@ -1161,6 +1185,37 @@ static MACHINE_INIT(pinheck)
 	if (!pinheck_test_off("PINHECK_JIT") && (prop.chip.jit = p8x32a_jit_new()) != NULL)
 		prop.chip.jit_build = p8x32a_jit_build;
 #endif
+#ifdef PINMAME_JIT_ASMJIT
+	/* the PIC32's program translated as well (mips32jit.cpp; test hook PINHECK_MIPS_JIT=0: interpreted). The blocks
+	   are kept over a reset: the program does not change */
+	{
+		pic32mx * const soc = pic32cpu_soc();
+		if (!pic_jit && !pinheck_test_off("PINHECK_MIPS_JIT")) {
+			pic_jit = mips32_jit_new();
+			pic_jtab = pic_jit ? (const mips32_jblk **)calloc(soc->flash_size / 4 + 1, sizeof(*pic_jtab)) : NULL;
+		}
+		(void)soc; /* attached by pinheck_tick: the CPU's reset, which comes after this, clears the PIC32 */
+	}
+#endif
+	/* The Spin runner (cpu/p8x32a/p8x32a_spin.inc): the Spin cogs' bytecodes run by handlers proven against the ROM's
+	   interpreter, one in 4096 of them through the interpreter again. Test hooks PINHECK_SPIN=0: off, 1: every
+	   bytecode through the interpreter and its proof, none run by a handler; PINHECK_SPIN_VERIFY=n: one in n;
+	   PINHECK_SPIN_REPORT: what it knows, to stderr at the end. The runner's cogs read hub RAM up to
+	   PINHECK_SPIN_AHEAD clock cycles ahead of the other cogs (p8x32a_spin_ahead; test hook of that name, 0: none) */
+#define PINHECK_SPIN_AHEAD 1024
+#ifdef PINHECK_TEST_HOOKS
+	{
+		const char * const e = pinheck_env("PINHECK_SPIN"), * const v = pinheck_env("PINHECK_SPIN_VERIFY");
+		const char * const w = pinheck_env("PINHECK_SPIN_AHEAD");
+		p8x32a_spin_runner(&prop.chip, e ? atoi(e) : 2, v ? (unsigned)atoi(v) : 4096);
+		p8x32a_spin_ahead(&prop.chip, w ? (unsigned)atoi(w) : PINHECK_SPIN_AHEAD);
+	}
+#else
+	p8x32a_spin_runner(&prop.chip, 2, 4096);
+	p8x32a_spin_ahead(&prop.chip, PINHECK_SPIN_AHEAD);
+#endif
+	/* pins nobody else drives are read ahead of the other cogs (p8x32a.c, pins ahead); PINHECK_PINS_AHEAD=0: in turn */
+	if (!pinheck_test_off("PINHECK_PINS_AHEAD")) p8x32a_pins_ahead(&prop.chip, 1, 0);
 	prop_set_log(&prop, pinheck_prop_log, NULL);
 	prop_set_tx(&prop, pinheck_prop_tx, NULL);
 	/* a reset re-runs MACHINE_INIT but not the sound start: restart the audio's time base with the Propeller's */
@@ -1197,6 +1252,15 @@ static MACHINE_INIT(pinheck)
 	/* test hooks PINHECK_THREADS=0: no worker thread; PINHECK_THREAD_FLIP: the governor tries both modes */
 	if (!pinheck_test_off("PINHECK_THREADS"))
 		prop_gov_start(&prop, &gov, pinheck_host_s(), pinheck_test_on("PINHECK_THREAD_FLIP"));
+	/* the display's scan cog on a thread of its own (prop.c); test hook PINHECK_LAZY_THREAD=0: with the others */
+	if (!pinheck_test_off("PINHECK_THREADS") && !pinheck_test_off("PINHECK_LAZY_THREAD")) {
+#ifdef PINMAME_JIT_ASMJIT
+		if (prop.chip.jit_build) lazy_jit = p8x32a_jit_new();
+		prop_lazy_start(&prop, lazy_jit, lazy_jit ? p8x32a_jit_build : NULL);
+#else
+		prop_lazy_start(&prop, NULL, NULL);
+#endif
+	}
 }
 
 static MACHINE_RESET(pinheck)
@@ -1240,11 +1304,15 @@ static MACHINE_STOP(pinheck)
 {
 	if (!locals.idle) boot_stop(&boot);
 	prop_stop_thread(&prop);
+	prop_lazy_stop(&prop);
 #ifdef PINMAME_JIT_ASMJIT
 	p8x32a_jit_free(prop.chip.jit);
 	prop.chip.jit = NULL;
 	prop.chip.jit_build = NULL;
+	p8x32a_jit_free(lazy_jit);
+	lazy_jit = NULL;
 #endif
+	if (pinheck_test_on("PINHECK_SPIN_REPORT")) p8x32a_spin_report(&prop.chip, stderr);
 	if (!locals.idle && dmd_on) pinheck_dmd_stop();
 #ifdef PINHECK_TEST_HOOKS
 	if (test.uart1) fclose(test.uart1);

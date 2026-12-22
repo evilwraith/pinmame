@@ -276,7 +276,12 @@ static pinheck_tGameData amhGameData = {
       pinheck_getsol, amh_handleMech, amh_getMech },
     &amhSimData },
   128, 32, 0, 544, 2400, 0, 0, 0x5B0C, 5000, 1,
-  { sRFlipHigh, sRFlipHold, sLFlipHigh, sLFlipHold }
+  { sRFlipHigh, sRFlipHold, sLFlipHigh, sLFlipHold },
+  /* The firmware's SFX and Music settings end at 35 of the sound driver's 100 ("New settings are more limited"), so its
+     loudest is 9 dB under what the pins can give and the amplifier makes it up. Measured with both at 35 over three
+     minutes of play: -29.5 dB RMS, peak -9.2 dB, where Medieval Madness, AC/DC, Iron Man and Twilight Zone are at -19.4 to
+     -22.6 dB; with 100 / 35 -20.4 dB, peak -0.1 dB */
+  100.f / 35.f
 };
 
 static void init_amh(void) {

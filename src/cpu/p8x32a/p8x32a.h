@@ -28,6 +28,20 @@ typedef struct p8x32a_bus {
 	uint32_t pure_in; /* inputs that change only at pins_next edges */
 	void (*lazy)(void *ctx, uint64_t t, uint32_t mask, uint32_t out, uint32_t dir); /* from t the lazy cog owns mask */
 	void (*lazy_pins)(void *ctx, uint64_t t, uint32_t out, uint32_t dir);   /* the lazy cog's pins changed */
+	/* The lazy cog may run on a chip of its own, on another thread (p8x32a_lazy_give and the functions after it):
+	   away_start: 1 if the host took it; away_write: a hub write at h that changed bytes; away_until: it may run
+	   to t; away_back: the host waits for it and gives it back with p8x32a_lazy_take */
+	int (*away_start)(void *ctx);
+	void (*away_write)(void *ctx, unsigned a, unsigned sz, uint32_t v, uint64_t h);
+	void (*away_until)(void *ctx, uint64_t t);
+	void (*away_back)(void *ctx);
+	/* optional: a run of changes of one pin alone, one of clock_out, a counter's output: pins_clock(pin, n, out, dir) for
+	   n pins_out calls, out and dir as after the last; pins_peek(n): the inputs in clock_in as they would read after n
+	   further changes of that pin, -1 if the device cannot tell without them */
+	void (*pins_clock)(void *ctx, uint32_t pin, unsigned n, uint32_t out, uint32_t dir);
+	int (*pins_peek)(void *ctx, unsigned n);
+	uint32_t clock_out, clock_in, clock_dev; /* clock_dev: every pin that device looks at or drives */
+	uint32_t const_in, const_val; /* inputs whose level from outside never changes, and that level */
 } p8x32a_bus;
 
 typedef struct p8x32a_reg {
@@ -133,6 +147,13 @@ typedef struct p8x32a_jst {
 	uint64_t *pnow;        /* p8x32a.now */
 	uint32_t ca, csz;      /* test builds: chkfn checks a hub read */
 	void (*chkfn)(struct p8x32a_jst *st);
+	/* a block's read of INA at hlatch through the mask hd: 1 with the pins in hs if event_run would run it now,
+	   0 if it must wait (the block stops before it) */
+	uint32_t (*inafn)(struct p8x32a_jst *st);
+	/* a block's write to a register $1F4 to $1FF at hlatch: evfn 1 if event_run would run the instruction now, 0
+	   if it must wait (the block stops before it); then spwfn with the register in hd and the value in hs */
+	uint32_t (*evfn)(struct p8x32a_jst *st);
+	uint32_t (*spwfn)(struct p8x32a_jst *st);
 } p8x32a_jst;
 #define P8X32A_JOUT 256 /* the OUTA writes a run of blocks may leave */
 #define P8X32A_JN 64    /* journal entries */
@@ -150,12 +171,68 @@ struct p8x32a_jblk {
 /* translate the run at cog address a; var[k]: bits slot k has changed in; outa: record OUTA writes (lazy cog) */
 typedef p8x32a_jblk *(*p8x32a_jit_fn)(void *jit, p8x32a_jblk *old, unsigned a, uint32_t ix, const uint32_t *ram, const uint32_t *var, int outa);
 
+/* The Spin runner (p8x32a_spin.inc): a cog running the ROM's Spin interpreter is run bytecode by bytecode in C, with
+   the interpreter itself as the referee: it runs a bytecode once on the plain path while its events are logged, the
+   handler is run against that log, and only what the log proved is used. */
+#define P8X32A_SP_LOG 256   /* events of one bytecode that can be logged */
+#define P8X32A_SP_SITES 24  /* event sites of a handler; 0 and the last three are ways to the next fetch */
+#define P8X32A_SP_ROWS 768
+typedef struct p8x32a_spev {
+	uint8_t kind, sz;
+	uint16_t k;             /* instruction slots since the last hub access (or the fetch) */
+	uint32_t a, v;
+} p8x32a_spev;
+
+/* what is known of one bytecode (and sub-opcode): the slots between its events, site to site */
+typedef struct p8x32a_sprow {
+	uint32_t key;           /* opcode | (sub-opcode + 1) << 8 */
+	uint8_t st, why;        /* st: 0 not proven, 1 proven, 2 failed (why, at), 3 no handler */
+	uint16_t at;
+	uint32_t n, used;       /* times proven; times run */
+	uint16_t k[P8X32A_SP_SITES][P8X32A_SP_SITES];
+} p8x32a_sprow;
+
+/* A read the runner made ahead of the other cogs (p8x32a_spin.inc, "reads ahead"): the runner's state as it was with
+   that read issued, to come back to if another cog writes the long before the read's time */
+#define P8X32A_SP_AHEAD 16  /* reads ahead a cog may have open */
+#define P8X32A_SP_AHEV 12   /* events of the bytecode so far that such a read may have behind it */
+typedef struct p8x32a_spck {
+	uint64_t h, lat, base, flat;
+	uint32_t reg[6], reg0[6], v[8];
+	p8x32a_sprow *row;
+	uint32_t ha;
+	uint16_t nev, hk;
+	uint8_t op, step, prev, end, fetching, hsz, hsite, over;
+	p8x32a_spev ev[P8X32A_SP_AHEV];
+} p8x32a_spck;
+
+typedef struct p8x32a_sp {
+	uint8_t rec;            /* the recorder: 1 armed at a pending fetch, 2 logging */
+	uint8_t op, step, prev, dry, over, end, fetching;
+	uint8_t hsz, hwr, hsite;
+	uint16_t nev, rec_kend, di, hk;
+	p8x32a_spev *ev;        /* this bytecode's events so far (the runner's, then the recorder's) */
+	p8x32a_sprow *row;
+	uint32_t reg[6], reg0[6]; /* dcall, pbase, vbase, dbase, pcurr, dcurr ($1EA to $1EF); reg0: at the fetch */
+	uint32_t v[8];          /* a handler's values across its events */
+	uint32_t ha, hv, hq;    /* the event issued: address, value written; hq: value read */
+	uint64_t flat, base, lat, rec_t0; /* the fetch's hub slot; start of the first slot after the last access; the issued access's slot */
+	uint64_t t, lim;
+	unsigned gen;
+	unsigned nah;           /* reads ahead open */
+	uint64_t ah_end;        /* this turn's reads ahead reach no later */
+	p8x32a_spev evs[P8X32A_SP_LOG];
+	p8x32a_spck ah[P8X32A_SP_AHEAD];
+} p8x32a_sp;
+
 /* a decoded instruction word, valid while word matches the instruction being run */
 typedef struct p8x32a_dec {
 	uint32_t word;
 	uint16_t src, dst;
 	uint8_t kind, fl, cond, jh; /* jh: a hub op a block may end with */
 } p8x32a_dec;
+
+#define P8X32A_PA_READS 64 /* pin reads a cog may have made ahead */
 
 typedef struct p8x32a {
 	p8x32a_bus bus;
@@ -179,6 +256,9 @@ typedef struct p8x32a {
 	uint8_t sleepers;
 	uint8_t waiters;            /* cogs in WAITPEQ/WAITPNE (bit n); a bit may outlive its wait */
 	uint8_t lz_on, lz, lz_nh;   /* the lazy cog; its pending pin changes */
+	uint8_t lz_away;            /* it runs on another chip (bus.away_start) */
+	uint32_t lz_wait_away;      /* cycles it stays home after it was called back, doubling when called back soon */
+	uint64_t lz_back, lz_went;  /* when it may go again; when it went */
 	uint32_t lazy_ok;           /* pins a lazy cog may drive; 0 = none */
 	uint32_t lz_pins, lz_out, lz_hout[P8X32A_LZH];
 	p8x32a_reg lz_reg;          /* the lazy cog's OUTA */
@@ -214,9 +294,49 @@ typedef struct p8x32a {
 	uint8_t jcode[8][64];
 	uint64_t jot[P8X32A_JOUT];
 	uint32_t jov[P8X32A_JOUT];
+	uint8_t sp_on;              /* the Spin runner: 0 off, 1 log every bytecode, 2 run what is proven */
+	uint8_t spinrun;            /* bit n: the runner has cog n */
+	unsigned sp_verify, sp_vc;  /* every sp_verify-th bytecode goes through the interpreter again (0: none) */
+	uint16_t sp_nrow;
+	uint16_t sp_idx[4096];      /* row + 1 by hash of its key */
+	uint64_t sp_run, sp_lle, sp_deopt, sp_inexact; /* bytecodes run by handlers; left to the interpreter; given back midway; faults */
+	/* Pin reads ahead (p8x32a.c, "pins ahead"): cogs that read a pin ahead of the others' events, each cog as it was
+	   before the first such read, the time of its last; every pin a DIRA write has ever named since the reset */
+	uint8_t pa_on, pa, pa_redo; /* pa_redo: put back, to go over the reads that stand again */
+	uint32_t dira_ever, pa_m[8]; /* the pins that decide what the cog read */
+	uint64_t pa_t[8];
+	p8x32a_cog pa_cog[8];
+	uint8_t pa_nr[8], pa_ir[8]; /* its reads, by time and value: how many, and the next one a repetition takes */
+	uint64_t pa_rt[8][P8X32A_PA_READS];
+	uint32_t pa_rv[8][P8X32A_PA_READS];
+	unsigned pa_test, pa_n;     /* test: at every pa_test-th turn one is put back for no reason */
+	uint64_t pa_runs, pa_undone, pa_faults;
+	unsigned sp_window;         /* reads ahead: how many clock cycles past its turn's start a cog may read (0: none) */
+	unsigned sp_nah;            /* reads ahead open, all cogs */
+	uint8_t sp_ahl[8192];       /* by long of hub RAM: reads ahead open on it */
+	uint64_t sp_ahead, sp_redo, sp_redo_last; /* reads made ahead; taken back for another cog's write; for a bytecode left to the interpreter */
+	p8x32a_sp sp[8];
+	p8x32a_sprow sp_row[P8X32A_SP_ROWS];
+	struct { p8x32a_sprow *row; uint16_t k; uint8_t prev, site; } sp_note[160]; /* slots a proof found, kept if it holds */
+	uint16_t sp_nnote;
+	void *sp_dump;              /* test: FILE the logs go to */
 } p8x32a;
 
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
+void p8x32a_spin_runner(p8x32a *p, int mode, unsigned verify); /* the Spin runner: 0 off, 1 observe, 2 run */
+/* on: cogs read pins ahead of the other cogs where the bus says what they are (clock_in, const_in); test: see pa_test */
+void p8x32a_pins_ahead(p8x32a *p, int on, unsigned test);
+/* window > 0: a runner cog reads hub RAM up to that many clock cycles ahead of the other cogs; a write to a long read
+   ahead, at a time before the read's, takes the cog back to that read (exact: the read is then made in its turn) */
+void p8x32a_spin_ahead(p8x32a *p, unsigned window);
+void p8x32a_spin_report(const p8x32a *p, void *file);           /* what it knows, as text (FILE *) */
+/* The lazy cog on a chip of its own. give: away becomes a copy of p with only that cog to run, its own bus (lazy_pins)
+   and translator (again: the same cog as at the last give, away keeps the blocks it translated); put / until: what p's away_write / away_until were told, in that order, on away's thread;
+   take: its state comes back to p (away must have done all it was given) */
+void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void *jit, p8x32a_jit_fn jit_build, int again);
+void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h);
+void p8x32a_lazy_until(p8x32a *away, uint64_t t);
+void p8x32a_lazy_take(p8x32a *p, const p8x32a *away);
 void p8x32a_reset(p8x32a *p, uint64_t t);
 void p8x32a_run_until(p8x32a *p, uint64_t t);
 uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir);
