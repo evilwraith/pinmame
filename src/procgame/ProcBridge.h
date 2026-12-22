@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +54,17 @@ public:
    // Is this directory itself a pyprocgame game?
    static bool IsGameDir(const std::string& dir);
    static std::string GameDir(const std::string& procRoot, const std::string& gameName);
+
+   // A game that is not installed may lie beside its folder as its maker delivers it: Spooky's
+   // <game>-gamecode.pkg in pinmame/roms, next to pinmame/proc (the game "TNA": tna-gamecode.pkg),
+   // with its owner's key in a file of the same name ending in .key. A table that names no game (an empty
+   // gameName) gets the first package's. PackageWaiting says so, cheaply.
+   // SetUpGame makes procRoot/<game> from it, once, through the host script (--setup, spooky_pkg.py):
+   // it blocks for as long as that takes, a minute or so on a cabinet, and calls progress on this
+   // thread a few times a second with a line for a person and how far it is, 0 to 1. False with why in
+   // error, and nothing made. For table load, behind a loading screen
+   static bool PackageWaiting(const std::string& procRoot, const std::string& gameName);
+   static bool SetUpGame(const std::string& procRoot, const std::string& gameName, const std::function<void(const char* text, float fraction)>& progress, std::string& error);
 
    // The game's operator settings, as horseyhorsey's VPROC bridge returned them
    // from Controller.GetSettings: config/game_default_settings.yaml, overlaid
