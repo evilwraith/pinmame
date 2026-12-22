@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -224,6 +225,147 @@ bool ProcBridge::LoadSettings(const std::string& gameDir, ProcSettings& out, std
       out[field[0]][field[1]] = v;
    }
    return true;
+}
+
+static const char kPackageEnd[] = "-gamecode.pkg";
+
+// The game of the first package (by name) in pinmame/roms, for a table that names none. Its folder gets the
+// package's name in capitals, as Spooky's own machine has it: tna-gamecode.pkg, TNA
+static std::string FirstPackageGame(const std::string& romsDir)
+{
+   std::string first;
+   if (DIR* const d = opendir(romsDir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const std::string file = e->d_name;
+         const size_t end = sizeof(kPackageEnd) - 1;
+         if (file.size() > end && file[0] != '.' && file.compare(file.size() - end, end, kPackageEnd) == 0
+            && (first.empty() || file < first))
+            first = file;
+      }
+      closedir(d);
+      if (!first.empty())
+         first.resize(first.size() - (sizeof(kPackageEnd) - 1));
+   }
+   for (char& c : first)
+      c = (char)toupper((unsigned char)c);
+   return first;
+}
+
+// gameName empty: becomes the first package's
+static std::string PackagePath(const std::string& procRoot, std::string& gameName, std::string& romsDir)
+{
+   if (procRoot.empty() || gameName.find('/') != std::string::npos)
+      return std::string();
+   std::string root = procRoot;
+   while (root.size() > 1 && root.back() == '/')
+      root.pop_back();
+   const size_t slash = root.find_last_of('/');
+   romsDir = (slash == std::string::npos ? std::string(".") : root.substr(0, slash)) + "/roms";
+   if (gameName.empty())
+      gameName = FirstPackageGame(romsDir);
+   if (gameName.empty())
+      return std::string();
+   std::string name = gameName;
+   for (char& c : name)
+      c = (char)tolower((unsigned char)c);
+   return romsDir + '/' + name + kPackageEnd;
+}
+
+bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& name)
+{
+   std::string roms, gameName = name;
+   const std::string pkg = PackagePath(procRoot, gameName, roms);
+   return !pkg.empty() && FileExists(pkg) && !DirExists(GameDir(procRoot, gameName));
+}
+
+// The helper is silent only while the drive takes what was written: far longer than that is a hang
+static constexpr uint32_t kSetUpSilenceMs = 600000;
+
+bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name, const std::function<void(const char* text, float fraction)>& progress, std::string& error)
+{
+   std::string roms, gameName = name;
+   if (PackagePath(procRoot, gameName, roms).empty()) {
+      error = "no game was named, and there is no package";
+      return false;
+   }
+   const std::string gameDir = GameDir(procRoot, gameName);
+   const std::string python = EnvOr("VPX_PROC_PYTHON3", "python3");
+   const std::string host = FindHost(gameDir);
+   if (host.empty()) {
+      error = "procbridge_host.py not found beside libpinmame or " + gameDir;
+      return false;
+   }
+
+   std::vector<std::string> envStrings = ChildEnvironment();
+   std::vector<char*> envp;
+   envp.reserve(envStrings.size() + 1);
+   for (std::string& s : envStrings)
+      envp.push_back(const_cast<char*>(s.c_str()));
+   envp.push_back(nullptr);
+
+   int fds[2];
+   if (pipe2(fds, O_CLOEXEC) != 0) {
+      error = std::string("pipe failed: ") + strerror(errno);
+      return false;
+   }
+   const pid_t pid = fork();
+   if (pid < 0) {
+      error = std::string("fork failed: ") + strerror(errno);
+      close(fds[0]);
+      close(fds[1]);
+      return false;
+   }
+   if (pid == 0) {
+      // Async-signal-safe calls only, as in SpawnChild.
+      dup2(fds[1], STDOUT_FILENO);
+      const char* argv[] = { python.c_str(), host.c_str(), "--setup", roms.c_str(), gameDir.c_str(), nullptr };
+      execvpe(python.c_str(), (char* const*)argv, envp.data());
+      _exit(127);
+   }
+   close(fds[1]);
+
+   std::string pending, why, text = "Unpacking the game";
+   float fraction = 0.f;
+   uint32_t silent = 0;
+   for (;;) {
+      if (progress)
+         progress(text.c_str(), fraction);
+      struct pollfd pfd = { fds[0], POLLIN, 0 };
+      const int r = poll(&pfd, 1, 100);
+      if (r < 0 && errno == EINTR)
+         continue;
+      if (r == 0) {
+         if ((silent += 100) < kSetUpSilenceMs)
+            continue;
+         kill(pid, SIGKILL);
+         why = "it stopped making progress";
+         break;
+      }
+      char buf[4096];
+      const ssize_t n = read(fds[0], buf, sizeof(buf));
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n <= 0)
+         break;
+      silent = 0;
+      pending.append(buf, (size_t)n);
+      for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
+         const std::string line = pending.substr(0, end);
+         const size_t us = line.find('\x1f'), us2 = us == std::string::npos ? us : line.find('\x1f', us + 1);
+         if (line[0] == 'P' && us2 != std::string::npos) {
+            fraction = (float)strtod(line.c_str() + us + 1, nullptr);
+            text = line.substr(us2 + 1);
+         } else if (line[0] == 'E' && us != std::string::npos)
+            why = line.substr(us + 1);
+      }
+   }
+   close(fds[0]);
+   int status = 0;
+   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+   if (why.empty() && WIFEXITED(status) && WEXITSTATUS(status) == 0 && IsGameDir(gameDir))
+      return true;
+   error = !why.empty() ? why : "the helper that unpacks it failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
+   return false;
 }
 
 ProcBridge::ProcBridge() = default;

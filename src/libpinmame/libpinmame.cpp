@@ -4295,6 +4295,22 @@ extern "C" {
 }
 #endif
 
+extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
+
+PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
+{
+	unsigned done = 0, total = 0;
+	const int active = pinheck_setup_progress(&done, &total);
+	if (p_text && size > 0) {
+		p_text[0] = 0;
+		if (active)
+			snprintf(p_text, (size_t)size, "Unpacking the game's clips and sounds (%u of %u MB)", done, total);
+	}
+	if (p_fraction)
+		*p_fraction = active ? (float)done / (float)total : -1.f;
+	return active;
+}
+
 PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir)
 {
 #if HAS_PROCGAME
@@ -4307,6 +4323,32 @@ PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir)
 	return PINMAME_STATUS_OK;
 #else
 	(void)p_dir;
+	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, const char* const p_name, PinmameOnProcGameSetupCallback p_progress, void* const p_userData, char* const p_error, const int size)
+{
+	if (p_error && size > 0)
+		p_error[0] = 0;
+#if HAS_PROCGAME
+	if (!procgame_package_waiting(p_procDir, p_name))
+		return PINMAME_STATUS_GAME_NOT_FOUND;
+	struct Sink { PinmameOnProcGameSetupCallback fn; void* data; } sink = { p_progress, p_userData };
+	const auto step = [](const char* text, float fraction, void* context) {
+		const Sink* const s = (const Sink*)context;
+		if (s->fn)
+			s->fn(text, fraction, s->data);
+	};
+	char why[512] = { 0 };
+	if (procgame_set_up(p_procDir, p_name, step, &sink, why, sizeof(why)))
+		return PINMAME_STATUS_OK;
+	libpinmame_log_error("PinmameSetUpProcGame(): %s: %s", p_name[0] ? p_name : "(the first package)", why);
+	if (p_error && size > 0)
+		snprintf(p_error, (size_t)size, "%s", why);
+	return PINMAME_STATUS_CONFIG_NOT_SET;
+#else
+	(void)p_procDir; (void)p_name; (void)p_progress; (void)p_userData;
 	return PINMAME_STATUS_GAME_NOT_FOUND;
 #endif
 }
