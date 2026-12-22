@@ -49,13 +49,21 @@ public:
 	// of its own for the rule's times (a magnet, a post: not a flipper, held as long as its button) is then
 	// published by board_run() as the drive it is, and not as a rule to follow a switch by
 	void set_vpmu_boards() { m_tps = 1000; m_board_runs = true; }
-	// The level of every such coil now (level(node, coil): 0-255, VPMU's model); a run that began or ended is
-	// published. note: a line for the helper's log, "" for none
+	// The level of every such coil (level(node, coil, ahead): 0-255 in so many ms from now, VPMU's model); a run that
+	// began or ended is published. A coil the game's own command holds has begun a run once the board drives it past
+	// that command's end (20 ms more: the two clocks are a tick apart) - said then, not at the end, or the table sees
+	// it drop in between: Metallica's Loop Up Post, up for 1032 ms at the plunge and 784 ms from the loop's rollover.
+	// note: a line for the helper's log
 	template <typename L, typename S> void board_runs(uint32_t now_ms, L level, S note)
 	{
-		for (const uint16_t key : m_runs)
-			if (board_run(key >> 8, key & 0xff, level(uint8_t(key >> 8), uint8_t(key & 0xff)), now_ms))
-				note(key >> 8, key & 0xff, m_run[key >> 8][key & 0xff].on);
+		for (const uint16_t key : m_runs) {
+			const unsigned node = key >> 8, idx = key & 0xff;
+			const uint32_t until = m_b->drive_until[node][idx];
+			const int32_t left = until ? int32_t(until + 20 - now_ms) : 0;
+			uint8_t now = level(uint8_t(node), uint8_t(idx), 0u);
+			if (now && !m_run[node][idx].on && left > 0) now = level(uint8_t(node), uint8_t(idx), uint32_t(left));
+			if (board_run(node, idx, now, now_ms)) note(node, idx, m_run[node][idx].on);
+		}
 	}
 	// An LED of the CPU board itself, node 0 in the games' own LED tables: its LED 0 is "BACKBOX GI", the
 	// light behind the translite, set through the bridge (spike2_devices: command 09) and not by a frame.
