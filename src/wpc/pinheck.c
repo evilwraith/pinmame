@@ -1064,6 +1064,7 @@ static void pinheck_wav_header(FILE *f, uint32_t rate, uint32_t bytes)
 
 static void pinheck_snd_update(int param, INT16 **buffer, int length)
 {
+	const float gain = pinheck_game()->soundGain > 0.f ? pinheck_game()->soundGain : 1.f;
 	float tmp[2 * 512];
 	int done = 0, i;
 	uint64_t now, t0, t1;
@@ -1082,6 +1083,7 @@ static void pinheck_snd_update(int param, INT16 **buffer, int length)
 	while (done < length) {
 		const int n = length - done > 512 ? 512 : length - done;
 		audio_render(&snd, tmp, n, t0 + (t1 - t0) * (uint64_t)(done + n) / (uint64_t)length);
+		for (i = 0; i < 2 * n; i++) tmp[i] *= gain;
 		for (i = 0; i < n; i++) {
 			((float**)buffer)[0][done + i] = tmp[2 * i];
 			((float**)buffer)[1][done + i] = tmp[2 * i + 1];
