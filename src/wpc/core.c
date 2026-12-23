@@ -2508,6 +2508,10 @@ int core_getSol(int solNo) {
   // No solenoid 0, but VPM's Solenoids/SolenoidsState arrays start at index 0
   if (solNo < 1)
     return 0;
+  if (core_gameData->gen & GEN_SPOOKY) { // the board's level at this moment (src/wpc/spooky.c)
+    const int level = core_gameData->hw.getSol(solNo);
+    return (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL)) ? level : (level != 0);
+  }
   if (core_gameData->gen & GEN_PROCGAME) // P-ROC game: every solenoid as the game numbers it (src/wpc/procgame.c)
     return coreGlobals.nSolenoids && (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL)) && solNo <= coreGlobals.nSolenoids ? saturatedByte(coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + solNo - 1].value) : core_gameData->hw.getSol(solNo);
   // Binary states are returned as 0/1, like the changed solenoid list. The integrated value is only returned with physical solenoid outputs
@@ -2603,7 +2607,7 @@ static UINT8 core_getFlipSolBits(void) {
 UINT64 core_getAllSol(void) {
   const UINT8 flipBits = core_getFlipSolBits();
   UINT64 sol = coreGlobals.solenoids;
-  if (core_gameData->gen & GEN_PROCGAME) { // P-ROC game: every solenoid as the game numbers it (src/wpc/procgame.c)
+  if (core_gameData->gen & (GEN_PROCGAME | GEN_SPOOKY)) { // every solenoid as the driver numbers it (src/wpc/procgame.c, spooky.c)
     int ii;
     for (sol = 0, ii = 1; ii <= CORE_MAXSOL; ii++)
       if (core_gameData->hw.getSol(ii)) sol |= ((UINT64)1) << (ii - 1);
@@ -2671,6 +2675,11 @@ void core_getAllPhysicSols(float* const state)
 {
   assert(coreGlobals.nSolenoids && (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL | CORE_MODOUT_FORCE_ON)));
   memset(state, 0, CORE_MODOUT_SOL_MAX * sizeof(float)); // To avoid reporting garbage states for unused solenoid slots
+  if (core_gameData->gen & GEN_SPOOKY) { // the board's levels at this moment (src/wpc/spooky.c)
+    for (int i = 0; i < coreGlobals.nSolenoids; i++)
+      state[i] = core_gameData->hw.getSol(i + 1) / 255.0f;
+    return;
+  }
   if (core_gameData->gen & GEN_PROCGAME) { // P-ROC game: every solenoid as the game numbers it (src/wpc/procgame.c)
     for (int i = 0; i < coreGlobals.nSolenoids; i++)
       state[i] = coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + i].value;

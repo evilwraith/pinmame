@@ -70,6 +70,7 @@
 #define GEN_CAPCOM      U64(0x20000000000000)/* Capcom */
 #define GEN_SPIKE1      U64(0x40000000000000)/* Stern SPIKE 1 */
 #define GEN_PROCGAME    U64(0x80000000000000)/* P-ROC game (pyprocgame, SkeletonGame) */
+#define GEN_SPOOKY      U64(0x200000000000000)/* Spooky, Warden board, the game a process of its own (src/spooky) */
 
 #define GEN_ALLWPC      U64(0x00000000000ff) /* All WPC */
 #define GEN_ALLS11      U64(0x000008000ff00) /* All Sys11 */
