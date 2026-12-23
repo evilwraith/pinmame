@@ -190,6 +190,7 @@ enum { // GCC gives values above 32 bits a wider type; MSVC's C compiler truncat
 	PINMAME_HARDWARE_GEN_CAPCOM = 0x20000000000000,     // Capcom
 	PINMAME_HARDWARE_GEN_SPIKE1 = 0x40000000000000,     // Stern SPIKE 1
 	PINMAME_HARDWARE_GEN_PROCGAME = 0x80000000000000,   // P-ROC game (pyprocgame, SkeletonGame)
+	PINMAME_HARDWARE_GEN_SPOOKY = 0x200000000000000,    // Spooky, Warden board (the game a process of its own)
 	PINMAME_HARDWARE_GEN_ALLWPC = 0x00000000000ff,      // All WPC
 	PINMAME_HARDWARE_GEN_ALLS11 = 0x000008000ff00,      // All Sys11
 	PINMAME_HARDWARE_GEN_ALLBY35 = 0x0000047e00000,     // All Bally35 and derivatives
@@ -619,8 +620,14 @@ PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize
 // 1 while the first start of a set puts its files together from what its owner downloaded (America's Most Haunted: the
 // ROM files' zip and the SD card's). The machine's start waits for it, so PinmameIsRunning() stays 2 meanwhile: a host
 // that waits there shows p_text, one short line for a person, and *p_fraction, 0 to 1 (-1: not known yet). 0 when
-// nothing is being set up. Callable from any thread, never waits
+// nothing is being set up. 2 instead of 1 while a machine whose game is a process of its own loads it, which it does at
+// every start (Evil Dead). Callable from any thread, never waits
 PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction);
+
+// Why the running set's game, a process of its own, did not start or has ended since, once the machine runs
+// (PinmameIsRunning() == 1): an empty string while it runs, or when the set has no such game. For the Spooky sets (Evil Dead); a P-ROC game has
+// PinmameGetProcGameError(). The machine runs on without its game, so a host that cares ends it and says why
+PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int size);
 
 // Name the P-ROC game (pyprocgame, SkeletonGame) the "procgame" set runs: the directory that holds its config.yaml or
 // config/machine.yaml. It applies to every following PinmameRun() of that set until replaced; set it before the game is

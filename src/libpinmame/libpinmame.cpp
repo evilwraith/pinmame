@@ -4426,9 +4426,32 @@ extern "C" {
 #endif
 
 extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
+#if HAS_SPOOKY
+#include "../spooky/spooky_public.h"
+extern "C" {
+#include "spooky.h"
+}
+#endif
+
+PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int size)
+{
+	if (p_buffer && size > 0)
+		p_buffer[0] = 0;
+	if (!IsEmulationRunning())
+		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
+#if HAS_SPOOKY
+	if (p_buffer && size > 0 && (core_gameData->gen & GEN_SPOOKY))
+		snprintf(p_buffer, (size_t)size, "%s", spooky_game_error());
+#endif
+	return PINMAME_STATUS_OK;
+}
 
 PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
 {
+#if HAS_SPOOKY
+	if (spooky_game_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
+		return 2;
+#endif
 	unsigned done = 0, total = 0;
 	const int active = pinheck_setup_progress(&done, &total);
 	if (p_text && size > 0) {

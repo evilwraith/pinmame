@@ -966,6 +966,17 @@ if(TARGET pinmame_static)
    pinmame_enable_spike1(pinmame_static)
 endif()
 
+# --- Spooky subsystem (src/spooky)
+# On by default on Linux; -DPINMAME_SPOOKY=OFF leaves neither its sets nor its CPU registered -
+# see cmake/spooky.cmake
+include(${CMAKE_SOURCE_DIR}/cmake/spooky.cmake)
+if(TARGET pinmame_shared)
+   pinmame_enable_spooky(pinmame_shared)
+endif()
+if(TARGET pinmame_static)
+   pinmame_enable_spooky(pinmame_static)
+endif()
+
 # --- P-ROC game subsystem (src/procgame)
 # On by default on Linux and macOS; -DPINMAME_PROCGAME=OFF leaves neither the driver nor its CPU
 # registered - see cmake/procgame.cmake
