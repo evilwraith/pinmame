@@ -48,7 +48,7 @@ constexpr int kSwBytes = 4096, kLedBytes = 16384, kMaxId = 256, kNodes = 16, kLe
 constexpr int kSwGen = 4, kSwScrGen = 276, kSwScrHeld = 280, kSwMrg = 540, kSwScrSrc = 800;
 constexpr int kLedVal = 20, kLedCoil = 1556, kLedSeen = 3232;
 constexpr int kDriveTps = 4780, kDriveUntil = 4784, kDrivePulseT = 5808, kDriveHoldT = 6320;
-constexpr int kRulePwr = 15556, kRuleIn = 15812;
+constexpr int kRulePwr = 15556, kRuleIn = 15812, kServo = 0x80; // rule_in kServo: a servo, rule_pwr its setpoint
 constexpr int kStepCfg = 16072, kStepPos = 16088, kSteppers = 4; // version 8: a board's steppers, steps from home
 constexpr int kMagMode = 16344;                                 // version 9: the Mag Sensor board's mode
 constexpr int kVpmuMechs = 16348, kVpmuMech = 16352, kVpmuMechMax = 8; // ours, after PAD's layout: the mechs of VPMU's device model
@@ -158,7 +158,8 @@ struct Bridge {
    int coilSeenCount[kNodes * kCoils] = {};
    unsigned coilSeenUntil[kNodes * kCoils] = {};
    int64_t coilOffAt[kNodes * kCoils] = {};
-   int solLogBudget = 400, swLogBudget = 2000, fakeLogBudget = 40;
+   std::set<int> servos;                 // numbers of coils that are servos: solState holds their setpoint, 0 to 255
+   int servoLogBudget = 30, solLogBudget = 400, swLogBudget = 2000, fakeLogBudget = 40;
    int magModeSeen = 0;
    bool firstPollLogged = false;
 
@@ -904,8 +905,9 @@ void SolSet(int n, int on)
    g.solPending.insert(n);
    if (on)
       g.solUnreadOn.insert(n);
-   if (n <= g.solMax && g.solLogBudget > 0) {
-      g.solLogBudget--;
+   int& budget = g.servos.count(n) ? g.servoLogBudget : g.solLogBudget; // a servo moves in steps, 50 a second
+   if (n <= g.solMax && budget > 0) {
+      budget--;
       LOGI("sol %d -> %d", n, on);
    }
 }
@@ -1039,6 +1041,14 @@ void Poll()
       // is made and the rule is live; the switch is one this bridge wrote.
       if (ver >= 7) {
          const int power = led[kRulePwr + key], raw = led[kRuleIn + key];
+         if (raw == kServo && g.manual) { // (a PAD map's table knows no levels)
+            for (const int n : g.coilNumbers[key]) {
+               g.servos.insert(n);
+               SolSet(n, power);
+               g.solUnreadOn.erase(n); // no pulse to keep for a read: the last setpoint is the one that counts
+            }
+            continue;
+         }
          if (power && (raw & 0x40)) {
             const auto it = g.swIds.find((key / kCoils) * 64 + (raw & 0x3F));
             if (it != g.swIds.end() && it->second > 0) {
@@ -1083,6 +1093,15 @@ void Poll()
          lit += kv.second ? 1 : 0;
       LOGI("first poll: %d lamps lit, %d rule coils", lit, (int)g.ruleCoils.size());
    }
+}
+
+// A solenoid's state as the host's output mode has it: a coil is on or off, as a level 255, which core.vbs scales
+// to 1; a servo's level is its setpoint (VPMU's rule: King Kong's body and arms, solenoids 24 to 26)
+int SolValue(int n, int state)
+{
+   if (!g.manual || g.levels < 2)
+      return g.servos.count(n) ? state != 0 : state;
+   return g.servos.count(n) ? state : state ? 255 : 0;
 }
 
 // Everything pending, up to max entries. For solenoids: only numbers the table's core script can index
@@ -1572,7 +1591,7 @@ int spike2_get_solenoid(int number)
 {
    const std::lock_guard<std::mutex> lock(g.mx);
    const auto it = g.solState.find(number);
-   return it != g.solState.end() ? it->second : 0;
+   return it == g.solState.end() ? 0 : g.servos.count(number) ? SolValue(number, it->second) : it->second;
 }
 
 int spike2_changed_lamps(int* numbers, int* states, int max)
@@ -1591,9 +1610,8 @@ int spike2_changed_solenoids(int* numbers, int* states, int max)
       return 0;
    Poll();
    const int count = Changed(g.solPending, g.solState, g.solMax, &g.solUnreadOn, numbers, states, max);
-   if (g.manual && g.levels >= 2) // a coil is on or off; as a level that is 255, which core.vbs scales to 1
-      for (int i = 0; i < count; i++)
-         states[i] = states[i] ? 255 : 0;
+   for (int i = 0; i < count; i++)
+      states[i] = SolValue(numbers[i], states[i]);
    return count;
 }
 

@@ -211,6 +211,13 @@ void spike2_publisher::stepper(unsigned node, unsigned k, int32_t pos)
 	m_b->step_cfg[node] |= uint8_t(1u << k);
 }
 
+void spike2_publisher::servo(unsigned node, unsigned idx, uint8_t level)
+{
+	if (!m_mapped || node >= N || idx >= spike2_padled::COILS) return;
+	m_b->rule_pwr[node][idx] = level;
+	m_b->rule_in[node][idx] = spike2_padled::SERVO;
+}
+
 void spike2_publisher::vpmu_mech(unsigned i, unsigned count, int32_t pos)
 {
 	if (!m_mapped || i >= spike2_padled::VPMU_MECHS) return;

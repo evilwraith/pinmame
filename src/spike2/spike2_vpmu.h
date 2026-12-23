@@ -13,6 +13,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <utility>
 
 class spike2_vpmu
 {
@@ -53,6 +54,8 @@ public:
 	// An LED channel's level and a coil's drive, 0-255, as VPMU's model has them now
 	uint8_t led_level(uint8_t node, uint16_t channel, uint64_t now_ns) const;
 	uint8_t coil_level(uint8_t node, uint8_t coil, uint64_t now_ns) const;
+	// The coils that are servos by the game's own names, as (node, coil): their level is a setpoint (VPMU's rule)
+	std::vector<std::pair<uint8_t, uint8_t>> servos() const;
 	// the game's name of an LED channel ("" for one its device table does not list)
 	std::string led_name(uint8_t node, uint16_t channel) const;
 

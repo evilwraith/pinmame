@@ -23,6 +23,7 @@
 #include "spike2_memory.h"
 #include "spike2_tv.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -268,6 +269,13 @@ private:
 	};
 	std::map<uint8_t, identity> m_identity;
 	const identity &node_identity(uint8_t node);
+
+	// A board's config block: 64 bytes in its flash, kept across firmware updates, that its firmware
+	// reads back on 0xf2 [offset] eight at a time (pinnode 1.44.0's 0x2a9c: an offset past 0x38
+	// reads from 0). The game reads it from every LPC13xx board on firmware 1.21.1 or later. A board
+	// starts with its kind's factory block (config_block()), or zeros
+	std::map<uint8_t, std::array<uint8_t, 64>> m_config;
+	const std::array<uint8_t, 64> &config_block(uint8_t node);
 	bool hex_header_version(const std::string &file, uint8_t version[4]);
 	bool image_record_version(const std::string &family, uint32_t chip_family, uint8_t version[4]);
 
