@@ -1224,7 +1224,7 @@ struct BusWatch {
             seen += b.seen[node][i] ? 1 : 0;
          }
          for (unsigned i = 0; i < spike2_padled::COILS; i++)
-            rules += b.rule_pwr[node][i] ? 1 : 0;
+            rules += b.rule_pwr[node][i] && b.rule_in[node][i] != spike2_padled::SERVO ? 1 : 0;
       }
       Log("node bus model published: magic %s, %u LED levels decoded (%u frames of the wide family, %u refused, %u skipped), %u of %u LEDs lit, "
           "%u coil fires, %u coil commands, %u offs, %u coils under a board rule",
@@ -1744,6 +1744,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       }
    }
    uint64_t nextMechNs = 0;
+   std::vector<std::pair<uint8_t, uint8_t>> servos; // (board, coil), once the model has read the game's tables
    pid_t game = 0;
    BusWatch watch;
    watch.Install(dev);
@@ -1906,6 +1907,11 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
             count++;
          for (unsigned i = 0; i < count; i++)
             dev->published().vpmu_mech(i, count, at[i]);
+         // a servo's drive is its setpoint, not a pulse: its level as the board has it
+         if (servos.empty())
+            servos = g_vpmuModel->servos();
+         for (const auto& s : servos)
+            dev->published().servo(s.first, s.second, g_vpmuModel->coil_level(s.first, s.second, MonoNs()));
          // the map's "mech <n> stepper <node> <k>": VPMU's mech n, where the library reads that place
          for (const VpmuMech& v : vpmuMechs) {
             int16_t pos = 0;

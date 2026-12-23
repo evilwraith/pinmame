@@ -105,6 +105,7 @@ void spike2_devices::start(const config &cfg)
 	m_interlock_found = false;
 	std::fill(std::begin(m_nb_received), std::end(m_nb_received), 0u);
 	m_identity.clear();
+	m_config.clear();
 	m_motors.clear();
 	m_steppers.clear();
 	for (auto &node : m_coil) for (auto &c : node) c = coil();
@@ -594,6 +595,35 @@ bool spike2_devices::image_record_version(const std::string &family, uint32_t ch
 		}
 	});
 	return found;
+}
+
+// A board's config block, as it leaves the factory. A Kong SPI Board (520-6976-00, a pinnode: King
+// Kong's Kong figures) holds its figure's calibration: [0] a version, [1..3] "SKK", six servo
+// setpoints, and at [10] a u16: their sum XOR 0x93d3. The playfield Kong's (the LE's "Kong SPI Board"):
+// version 1, the body's CW and CCW limits, the right arm's lower and upper, the left arm's lower and
+// upper. The optional topper's ("Topper Kong SPI Board"): version 2, the body's center point, the
+// right arm's lower and upper, the left arm's lower and upper, 0. Each setpoint is the game's own
+// default for it (0.97.0-1.03.0, LE and Pro). Without a valid one the game shows "Kong Mech -
+// Playfield (Topper) Device - Calibration needed" and keeps that figure still. A save is a firmware
+// update through the boot loader with the new block inside the image, which is not modelled: the
+// block stays the factory's
+const std::array<uint8_t, 64> &spike2_devices::config_block(uint8_t node)
+{
+	auto it = m_config.find(node);
+	if (it != m_config.end()) return it->second;
+	std::array<uint8_t, 64> c{};
+	const board *b = board_at(node);
+	if (b && b->kind_id == 520697600 && b->firmware == "pinnode") {
+		static const uint8_t playfield[6] = { 124, 225, 155, 181, 180, 111 }, topper[6] = { 96, 75, 134, 95, 58, 0 };
+		const bool top = upper(b->name).find("TOPPER") != std::string::npos;
+		const uint8_t *v = top ? topper : playfield;
+		c[0] = top ? 2 : 1; c[1] = 'S'; c[2] = 'K'; c[3] = 'K';
+		uint16_t sum = 0;
+		for (int i = 0; i < 6; i++) { c[4 + i] = v[i]; sum = uint16_t(sum + v[i]); }
+		sum ^= 0x93d3;
+		c[10] = uint8_t(sum); c[11] = uint8_t(sum >> 8);
+	}
+	return m_config.emplace(node, c).first->second;
 }
 
 // ---------------------------------------------------------------- files
@@ -1486,6 +1516,11 @@ void spike2_devices::node_bus_frame(const uint8_t *frame, uint32_t len, uint64_t
 				if (data_len) node_bus_reply(r.data(), data_len);
 				return;
 			}
+		}
+		if (n == 1 && data_len == 8) { // the config block, eight bytes from an offset
+			const std::array<uint8_t, 64> &c = config_block(node);
+			node_bus_reply(c.data() + (data[0] > 0x38 ? 0 : data[0]), 8);
+			return;
 		}
 		break;
 	case 0x10: case 0x11: { // the inputs (input p: byte p/8, bit p%8; a 1 is open), raw (0x10) or
