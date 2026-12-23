@@ -69,6 +69,7 @@ typedef struct {
   int flipCoils[2][2]; /* the lower left and the lower right flipper's outputs */
   int firstServo;      /* the output of its first servo, mech 0 */
   int startLight;      /* the start button's light in the board's two cabinet-light bits; the launch button's is the other */
+  const char *version;  /* the game's own version, which names the maker's download: <version>.ed */
   const char *rest;    /* the switches active at rest: the balls in the trough, targets that stand */
 } spooky_tGameData;
 
@@ -296,19 +297,32 @@ static struct CustomSound_interface spooky_sndInt = { spooky_sh_start, spooky_sh
 /*-------------------------------------------------
 /  start and stop
 /-------------------------------------------------*/
-static int spooky_find_set(char *folder, size_t size)
+/* the set's folder, and unless it is whole what to make it from: the maker's download (<version>.ed) or a zip of the set */
+static int spooky_find_set(char *folder, char *package, size_t size)
 {
+  const char *const name = Machine->gamedrv->name;
   const int n = osd_get_path_count(FILETYPE_ROM);
-  int i;
+  char file[128];
+  int i, k;
+  package[0] = 0;
   for (i = 0; i < n; i++)
-    if (osd_get_path_info(FILETYPE_ROM, i, Machine->gamedrv->name) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, Machine->gamedrv->name, folder, size))
+    if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, name, folder, size) && spooky_game_set_whole(folder))
+      return 1;
+  for (i = 0; i < n; i++)
+    for (k = 0; k < 2; k++) {
+      snprintf(file, sizeof(file), k ? "%s.zip" : "%s.ed", k ? name : spooky_game()->version);
+      if (osd_get_path_info(FILETYPE_ROM, i, file) == PATH_IS_FILE && osd_get_full_path(FILETYPE_ROM, i, file, package, size) && osd_get_full_path(FILETYPE_ROM, i, name, folder, size))
+        return 1;
+    }
+  for (i = 0; i < n; i++) /* game/ put there by hand: only what is read out of it is not there yet */
+    if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, name, folder, size))
       return 1;
   return 0;
 }
 
 static MACHINE_INIT(spooky)
 {
-  static char set[1024], state[1024];
+  static char set[1024], package[1024], state[1024];
   spooky_start_info info;
   const char *p;
   int i;
@@ -324,12 +338,14 @@ static MACHINE_INIT(spooky)
 
   spooky_failed = 0;
   spooky_error[0] = 0;
-  if (!spooky_find_set(set, sizeof(set)))
-    snprintf(spooky_error, sizeof(spooky_error), "the folder %s is not on the ROM path", Machine->gamedrv->name);
+  if (!spooky_find_set(set, package, sizeof(set)))
+    snprintf(spooky_error, sizeof(spooky_error), "neither %s.ed nor %s.zip nor the folder %s is on the ROM path", spooky_game()->version, Machine->gamedrv->name, Machine->gamedrv->name);
   else if (!osd_get_full_path(FILETYPE_NVRAM, 0, Machine->gamedrv->name, state, sizeof(state)))
     snprintf(spooky_error, sizeof(spooky_error), "no NVRAM folder");
   else {
     info.set = set;
+    info.package = package;
+    info.version = spooky_game()->version;
     info.state = state;
     info.rest = spooky_game()->rest;
     info.timeout_ms = 60000;
@@ -395,7 +411,7 @@ static spooky_tGameData evildeadGameData = {
   { GEN_SPOOKY, spooky_lcd,
     { FLIP_SW(FLIP_L | FLIP_UL | FLIP_UR) | ((FLIP_L) << 24), 0, SPOOKY_LAMPCOLS(129), SPOOKY_NCUSTSOLS, 0, 0, 0, 0, spooky_getSol, NULL, spooky_getMech } },
   { 86, 80, 52, 21, 83, 82, 17, 20 }, { { 1, 2 }, { 9, 12 } }, 32, 0,
-  "66,13,12,11,10,9,68,45,46,47,48,49,50" };
+  "2026.10.30", "66,13,12,11,10,9,68,45,46,47,48,49,50" };
 static void init_evildead(void) { core_gameData = &evildeadGameData.core; }
 
 ROM_START(evildead_261030)
