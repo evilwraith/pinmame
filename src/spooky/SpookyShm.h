@@ -44,7 +44,7 @@ typedef struct {
   uint32_t pulses[SPOOKY_SHM_OUTPUTS];             /*   360  how often each went on */
   int16_t servo[SPOOKY_SHM_OUTPUTS];               /*   616  degrees, or a continuous servo's value; -1: not set */
   float stepper_mm;                                /*   744 */
-  volatile uint8_t cabinet_lights, flippers_on, slings_on, pad0; /* 748 */
+  volatile uint8_t cabinet_lights, flippers_on, slings_on, sign; /* 748; the sign's number + 1, 0 while it is off */
   uint8_t led[SPOOKY_SHM_LEDS][3];                 /*   752  red, green, blue */
 
   /* the switches: PinMAME writes sw_head and the ring, the game sw_tail. number * 2 + active */
