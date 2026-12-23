@@ -33,6 +33,7 @@ static_assert(offsetof(SpookyShm, text) == 32 && offsetof(SpookyShm, out_count) 
    "the offsets the game's process uses (Bridge.cs)");
 
 extern char** environ;
+extern "C" int libpinmame_time_to_quit(void);
 
 namespace {
 
@@ -159,7 +160,7 @@ bool Spawn(const spooky_start_info& info, std::string& error)
    }
    mkdir(info.state, 0755);
 
-   const std::string args[] = { dotnet, dll, "--bridge", s_shmPath, "--set", info.set, "--state", info.state, "--rest", info.rest };
+   const std::string args[] = { dotnet, dll, "--bridge", s_shmPath, "--set", info.set, "--state", info.state, "--rest", info.rest, "--version", info.version, "--package", info.package };
    std::vector<char*> argv;
    for (const std::string& a : args)
       argv.push_back(const_cast<char*>(a.c_str()));
@@ -265,6 +266,11 @@ bool Start(const spooky_start_info& info, std::string& error)
          Stop();
          return false;
       }
+      if (libpinmame_time_to_quit()) { // the first start of a set takes minutes: a table may be closed meanwhile
+         error = "stopped while the game loaded";
+         Stop();
+         return false;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
    }
    if (Load(shm->stage) == SPOOKY_STAGE_FAILED) {
@@ -293,6 +299,12 @@ int spooky_game_start(const spooky_start_info* info, char* error, unsigned error
 
 void spooky_game_stop(void) { Stop(); }
 
+int spooky_game_set_whole(const char* set)
+{
+   const std::string at(set);
+   return IsFile(at + "/game/code/version.txt") && IsFile(at + "/standin/scene.json") && IsFile(at + "/standin/look/sh/index.json");
+}
+
 int spooky_game_running(char* reason, unsigned reason_size)
 {
    if (reason && reason_size)
@@ -312,7 +324,9 @@ int spooky_game_loading(char* text, unsigned text_size, float* fraction)
       snprintf(text, text_size, "%.*s", on ? (int)strnlen(shm->text, sizeof(shm->text)) : 0, on ? shm->text : "");
    if (fraction)
       *fraction = on ? shm->fraction : -1.f;
-   return on;
+   if (!on)
+      return 0;
+   return Load(shm->stage) == SPOOKY_STAGE_STARTING && shm->text[0] ? 1 : 2;
 }
 
 void spooky_game_switch(int number, int active)

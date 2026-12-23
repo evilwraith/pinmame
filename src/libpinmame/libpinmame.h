@@ -618,7 +618,7 @@ PINMAMEAPI void PinmameSetMemMap(uint8_t* platform, size_t platformSize, uint8_t
 PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize);
 
 // 1 while the first start of a set puts its files together from what its owner downloaded (America's Most Haunted: the
-// ROM files' zip and the SD card's). The machine's start waits for it, so PinmameIsRunning() stays 2 meanwhile: a host
+// ROM files' zip and the SD card's; Evil Dead: the game's own download). The machine's start waits for it, so PinmameIsRunning() stays 2 meanwhile: a host
 // that waits there shows p_text, one short line for a person, and *p_fraction, 0 to 1 (-1: not known yet). 0 when
 // nothing is being set up. 2 instead of 1 while a machine whose game is a process of its own loads it, which it does at
 // every start (Evil Dead). Callable from any thread, never waits

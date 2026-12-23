@@ -4449,8 +4449,8 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int si
 PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
 {
 #if HAS_SPOOKY
-	if (spooky_game_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
-		return 2;
+	if (const int doing = spooky_game_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
+		return doing;
 #endif
 	unsigned done = 0, total = 0;
 	const int active = pinheck_setup_progress(&done, &total);

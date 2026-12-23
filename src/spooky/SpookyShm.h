@@ -25,6 +25,7 @@
 #define SPOOKY_SHM_HEIGHT  720
 #define SPOOKY_SHM_PICTURES 3
 
+/* STARTING with a text: the set is being made, once */
 enum { SPOOKY_STAGE_STARTING = 0, SPOOKY_STAGE_LOADING = 1, SPOOKY_STAGE_READY = 2, SPOOKY_STAGE_FAILED = 3 };
 
 typedef struct {
