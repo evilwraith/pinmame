@@ -9,7 +9,8 @@
    SPOOKY_HOST in the environment), and shares a block of memory with PinMAME (SpookyShm.h).
 
    A set is a folder on the ROM path: game/ as the cabinet has it, and standin/ with what was read out of
-   Unity's files for the stand-in (scene.json, look/). No file of the maker's is in PinMAME or beside it. */
+   Unity's files for the stand-in (scene.json, look/). The first start makes both from the maker's download beside
+   them. No file of the maker's is in PinMAME or beside it. */
 
 #pragma once
 
@@ -18,7 +19,9 @@ extern "C" {
 #endif
 
 typedef struct {
-  const char *set;     /* the set's folder */
+  const char *set;     /* the set's folder. It need not be there when package is: the first start makes it */
+  const char *package; /* what the maker offers for download, or a zip of the set, to make it from; "" when there is none */
+  const char *version; /* the game's version, which the package must be */
   const char *state;   /* the folder for what the game writes */
   const char *rest;    /* switches active at rest, "66,13,..." : the board has them so before the game asks */
   unsigned timeout_ms; /* how long the game may stand still while it loads */
@@ -27,9 +30,12 @@ typedef struct {
 /* Starts the game and waits until it has loaded; 0 with the reason in error when it does not */
 int spooky_game_start(const spooky_start_info *info, char *error, unsigned error_size);
 void spooky_game_stop(void);
+/* Whether a set's folder has all it needs: 0 asks for the package */
+int spooky_game_set_whole(const char *set);
 /* 1 while the game runs; when it has ended by itself, why, in reason */
 int spooky_game_running(char *reason, unsigned reason_size);
-/* 1 while spooky_game_start waits: what the game is doing, and how much of it is done (-1: unknown). Any thread */
+/* While spooky_game_start waits: 1 the set is being made (the first start), 2 the game loads; what it is doing, and how
+   much of it is done (-1: unknown). Any thread */
 int spooky_game_loading(char *text, unsigned text_size, float *fraction);
 
 /* A switch, from any thread: it is with the game's board when this returns */
