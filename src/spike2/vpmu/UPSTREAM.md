@@ -2,7 +2,7 @@
 
 `spike2_devices.{h,cpp}`, `spike2_crypto.{h,cpp}` and `spike2_tv.h` are copies, byte for byte, of the files
 of the same names in `src/spike2` of VPMUnleashed/vpmu (BSD-3-Clause, see each file's first line), taken at
-commit d6391d6 (VPMU 1.3.0; 1.2.16, e67c733, until 2026-12-22; 1.2.8, 3df5caa, until 2026-12-19; 1.2.6, b61a758, until 2026-12-14). They model the SPIKE 2 CPU board's device files and the node boards from the
+commit c725e28 (VPMU 1.4.0; 1.3.0, d6391d6, until 2026-12-23; 1.2.16, e67c733, until 2026-12-22; 1.2.8, 3df5caa, until 2026-12-19; 1.2.6, b61a758, until 2026-12-14). They model the SPIKE 2 CPU board's device files and the node boards from the
 boards' firmware. **Do not edit them here**: a later VPMU release is a file copy, and a fix belongs upstream.
 
 `spike2_memory.h` is NOT VPMU's. VPMU emulates the game's CPU and has its memory in hand; this fork runs the

@@ -337,6 +337,17 @@ uint8_t spike2_vpmu::coil_level(uint8_t node, uint8_t coil, uint64_t now_ns) con
 	return m->dev.coil_level(node, coil, now_ns);
 }
 
+std::vector<std::pair<uint8_t, uint8_t>> spike2_vpmu::servos() const
+{
+	std::vector<std::pair<uint8_t, uint8_t>> out;
+	for (const auto &c : m->dev.coils()) {
+		std::string name = c.name;
+		for (char &ch : name) if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+		if (name.find("SERVO") != std::string::npos) out.emplace_back(c.node, uint8_t(c.position));
+	}
+	return out;
+}
+
 std::string spike2_vpmu::led_name(uint8_t node, uint16_t channel) const
 {
 	for (const auto &l : m->dev.leds())

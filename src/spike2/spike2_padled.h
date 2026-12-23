@@ -43,6 +43,7 @@ struct spike2_padled
 	uint8_t paint[256][8];
 	uint8_t rule_pwr[NODES][COILS];       // a coil the board fires itself: its power (0 = no rule) ...
 	uint8_t rule_in[NODES][COILS];        // ... and 0x40 | the input that fires it
+	static constexpr uint8_t SERVO = 0x80; // ours, in rule_in: no rule, a servo; rule_pwr is its level now, the setpoint
 	uint32_t rule_sets;
 	uint8_t step_cfg[NODES];              // bit k: stepper k has been homed or moved
 	int32_t step_pos[NODES][4];

@@ -44,6 +44,8 @@ public:
 	void stepper(unsigned node, unsigned k, int32_t pos);
 	// model=vpmu: mech i of VPMU's device model of count (spike2_padled::vpmu_mech)
 	void vpmu_mech(unsigned i, unsigned count, int32_t pos);
+	// model=vpmu: a coil the game names a servo, whose drive is its setpoint: its level now (spike2_padled::SERVO)
+	void servo(unsigned node, unsigned idx, uint8_t level);
 	// model=vpmu: the boards are VPMU's, which report 1000 ticks a second where PAD's shim and this fork's own
 	// model report 100, and the game counts its coil times in what they report. A coil the board runs by a rule
 	// of its own for the rule's times (a magnet, a post: not a flipper, held as long as its button) is then
