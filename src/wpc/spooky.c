@@ -86,6 +86,7 @@ static struct {
   int mech[SPOOKY_MECHS];
   unsigned audioRate;
   short last[2];
+  int drawn; /* the screen's renderer has run since the start (core_video_unchanged) */
 } locals;
 
 static int spooky_stream = -1;
@@ -246,15 +247,18 @@ static INTERRUPT_GEN(spooky_vblank)
 static int spooky_getMech(int mechNo) { return mechNo >= 0 && mechNo < SPOOKY_MECHS ? locals.mech[mechNo] : 0; }
 
 /*-------------------------------------------------
-/  the screen: the game's LCD, 32-bit. Black until the first picture; one not new leaves it as it is
+/  the screen: the game's LCD, 32-bit. Black until the first picture; one not new leaves it as it is, and the core is told so
 /-------------------------------------------------*/
 static PINMAME_VIDEO_UPDATE(spooky_video)
 {
+  int newer = 0;
   (void)cliprect;
   if (locals.running && bitmap->depth == 32 && bitmap->width >= layout->left + SPOOKY_WIDTH && bitmap->height >= layout->top + SPOOKY_HEIGHT) {
     const int pitch = (int)(((UINT8 *)bitmap->line[1] - (UINT8 *)bitmap->line[0]) / 4);
-    spooky_game_picture((unsigned *)bitmap->line[layout->top] + layout->left, pitch, SPOOKY_WIDTH, SPOOKY_HEIGHT);
+    newer = spooky_game_picture((unsigned *)bitmap->line[layout->top] + layout->left, pitch, SPOOKY_WIDTH, SPOOKY_HEIGHT);
   }
+  if (locals.drawn && !newer) core_video_unchanged(); /* hosts skip it; the first call after a start always counts */
+  locals.drawn = 1;
 }
 
 /* the machine's LCD stands where a DMD would: CORE_VIDEO_DMD has a host show it there */
