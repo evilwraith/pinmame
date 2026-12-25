@@ -45,7 +45,7 @@ struct machine
 };
 
 std::unique_ptr<machine> g_machine;
-std::mutex g_machine_lock; // the machine coming and going (start, stop) against spike1_pinmame_read_memory() on another thread
+std::mutex g_machine_lock; // the machine coming and going (start, stop; g_native too) against spike1_pinmame_read_memory() on another thread
 #if SPIKE1_DEBUG
 bool g_log_all = false;
 #else
@@ -123,8 +123,9 @@ bool start_native(const char *game, const char *program, const spike1_file *file
 		log_line("native: " + why + "; the game program runs on the emulated CPU");
 		return false;
 	}
-	g_native = std::move(native);
 	g_native_started = false;
+	const std::lock_guard<std::mutex> lock(g_machine_lock);
+	g_native = std::move(native);
 	return true;
 }
 
@@ -138,8 +139,8 @@ int spike1_pinmame_start(const char *game, const char *program, const spike1_fil
 	{
 		const std::lock_guard<std::mutex> lock(g_machine_lock);
 		g_machine.reset();
+		g_native.reset();
 	}
-	g_native.reset();
 #if SPIKE1_DEBUG
 	g_log_all = std::getenv("SPIKE1_LOG") != nullptr; // SPIKE1_LOG=1: the subsystem's whole log on stderr
 #endif
@@ -191,7 +192,10 @@ int spike1_pinmame_start(const char *game, const char *program, const spike1_fil
 
 void spike1_pinmame_stop(void)
 {
-	g_native.reset();
+	{
+		const std::lock_guard<std::mutex> lock(g_machine_lock);
+		g_native.reset();
+	}
 	if (g_machine && p2k_active_config == &g_machine->config) p2k_active_config = nullptr;
 	if (g_machine && device_t::s_machine == &g_machine->running) device_t::s_machine = nullptr;
 	const std::lock_guard<std::mutex> lock(g_machine_lock);
@@ -230,7 +234,17 @@ int spike1_pinmame_run(int cycles)
 unsigned spike1_pinmame_read_memory(unsigned address, unsigned char *buffer, unsigned size)
 {
 	const std::lock_guard<std::mutex> lock(g_machine_lock);
-	return buffer && size && g_machine && g_machine->memory.read_shared(address, buffer, size) ? size : 0;
+	if (!buffer || !size) return 0;
+	if (g_native) return g_native->read_memory(address, buffer, size) ? size : 0;
+	return g_machine && g_machine->memory.read_shared(address, buffer, size) ? size : 0;
+}
+
+unsigned spike1_pinmame_write_memory(unsigned address, const unsigned char *data, unsigned size)
+{
+	const std::lock_guard<std::mutex> lock(g_machine_lock);
+	if (!data || !size) return 0;
+	if (g_native) return g_native->write_memory(address, data, size) ? size : 0;
+	return g_machine && g_machine->memory.write_shared(address, data, size) ? size : 0;
 }
 
 unsigned spike1_pinmame_nvram(unsigned char *dst, unsigned capacity)
