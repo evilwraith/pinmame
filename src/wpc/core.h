@@ -632,6 +632,10 @@ extern void (*core_swChangedHook)(int swMatrixNo);
    own memory). Called from any thread; returns the bytes copied from address on, 0 when the range
    cannot be read. NULL: CPU 0's memory */
 extern int (*core_readMemoryHook)(UINT32 address, UINT8 *buffer, int size);
+/* The other way, for a host that changes the game's memory (PinmameWriteMainCPUMemory): called on the
+   emulation thread between two of its frames; returns the bytes written, 0 when the range cannot be.
+   A driver that sets core_readMemoryHook and not this one has memory a host can only read */
+extern int (*core_writeMemoryHook)(UINT32 address, const UINT8 *data, int size);
 extern int core_getSw(int swNo);
 /*-- atomically set the mask bits of switch matrix column col to bits; returns the previous column. The host writes the
      matrix from its own thread, so emulation code must not read-modify-write a column otherwise --*/
