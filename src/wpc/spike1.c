@@ -798,6 +798,11 @@ static int spike1_readMemory(UINT32 address, UINT8 *buffer, int size)
   return size > 0 ? (int)spike1_pinmame_read_memory(address, buffer, (unsigned)size) : 0;
 }
 
+static int spike1_writeMemory(UINT32 address, const UINT8 *data, int size)
+{
+  return size > 0 ? (int)spike1_pinmame_write_memory(address, data, (unsigned)size) : 0;
+}
+
 static MACHINE_INIT(spike1)
 {
   spike1_file files[SPIKE1_MAXFILES];
@@ -846,6 +851,7 @@ static MACHINE_INIT(spike1)
   }
   locals.running = 1;
   core_readMemoryHook = spike1_readMemory;
+  core_writeMemoryHook = spike1_writeMemory;
   if (inMemory) {
     logerror("SPIKE 1: %s is held in memory, not mapped from disk: a set's zip maps only what it stores uncompressed\n", inMemory);
     usrintf_showmessage_secs(10, "SPIKE 1: %s is held in memory, not mapped from disk (a compressed zip?)", inMemory);
@@ -887,6 +893,7 @@ static MACHINE_STOP(spike1)
   locals.running = 0;
   core_swChangedHook = NULL;
   spike1_pinmame_stop();
+  core_writeMemoryHook = NULL;
   core_readMemoryHook = NULL; /* after the stop: a read meanwhile finds no machine and gets nothing */
 }
 

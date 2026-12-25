@@ -95,6 +95,12 @@ int spike1_pinmame_run(int cycles);
    game is changing as it is read can come out half changed, as on any PinMAME machine */
 unsigned spike1_pinmame_read_memory(unsigned address, unsigned char *buffer, unsigned size);
 
+/* The same area written, for a host that changes a setting: the game keeps its settings as records in
+   its memory (a value and its check byte) and saves them with the rest at power down. size bytes from
+   data, from the thread that runs the machine (spike1_pinmame_run()). The bytes written, 0 when the
+   range is outside that area or no machine runs */
+unsigned spike1_pinmame_write_memory(unsigned address, const unsigned char *data, unsigned size);
+
 /* Everything the machine keeps across power cycles, as one block: the size it needs, copied into dst when it fits in capacity */
 unsigned spike1_pinmame_nvram(unsigned char *dst, unsigned capacity);
 /* Switches the machine off as the mains would. A game keeps settings, audits and the like in

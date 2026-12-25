@@ -1091,6 +1091,18 @@ bool spike1_native::power_down(uint64_t max_ns)
 	return synced;
 }
 
+bool spike1_native::read_memory(uint32_t addr, void *dst, uint32_t len)
+{
+	std::lock_guard<std::mutex> guard(m_lock);
+	return m_child && !m_exited && m_mem.remote_pid() && m_mem.read(addr, dst, len);
+}
+
+bool spike1_native::write_memory(uint32_t addr, const void *src, uint32_t len)
+{
+	std::lock_guard<std::mutex> guard(m_lock);
+	return m_child && !m_exited && m_mem.remote_pid() && m_mem.write(addr, src, len);
+}
+
 std::vector<uint8_t> spike1_native::nvram() const
 {
 	// /data as spike1_vfs's written layer, then the EEPROMs, in spike1_linux::nvram()'s block

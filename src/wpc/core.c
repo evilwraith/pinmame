@@ -2285,6 +2285,7 @@ int core_getSwCol(int colEn) {
 /-----------------------*/
 void (*core_swChangedHook)(int swMatrixNo) = NULL;
 int (*core_readMemoryHook)(UINT32 address, UINT8 *buffer, int size) = NULL;
+int (*core_writeMemoryHook)(UINT32 address, const UINT8 *data, int size) = NULL;
 
 void core_setSw(int swNo, int value) {
   UINT8 was;
