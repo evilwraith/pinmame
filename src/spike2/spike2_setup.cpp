@@ -838,6 +838,21 @@ struct SetRom { const char* name; uint32_t size, crc; };
 struct SetRow { const char* set; const char* folder; const char* title; const SetRom* roms; unsigned count; };
 #include "spike2_sets.inc"
 
+// The coils' numbers by name, of the titles that have an older program without them (spike2_coilnames.inc)
+struct CoilName { const char* name; unsigned number; };
+struct CoilNames { const char* set; const CoilName* coils; unsigned count; };
+#include "spike2_coilnames.inc"
+
+// by the card's folder: the version that has the numbers and the older one are the same title
+const CoilNames* FindCoilNames(const string& folder)
+{
+   for (const CoilNames& c : kCoilNames)
+      for (const SetRow& s : kSets)
+         if (!strcmp(s.set, c.set) && folder == s.folder)
+            return &c;
+   return nullptr;
+}
+
 struct FileSum { uint64_t size; uint32_t crc; };
 
 // The set a game folder is: every game-folder ROM of the set there, with its size and CRC-32
@@ -1123,6 +1138,7 @@ struct DevTab {
    vector<string> boardNames;
    std::map<unsigned, Numbers> numbers;
    unsigned coilKind = 0, swKind = 0, ledKind = 0;
+   bool coilNumbers = true;     // false: an older program, without a table of the coils' numbers
    bool Read(const string& game, string& error);
 };
 
@@ -1284,14 +1300,20 @@ bool DevTab::Read(const string& game, string& error)
       if (!numbers[kind].ok)
          numbers.erase(kind);
    }
-   if (numbers.size() < 3) {
+   // An older version's program (Stranger Things LE 1.12, Batman 66 1.13, Iron Maiden 1.16, Jurassic Park LE 1.15)
+   // has the tables of the switches and the LEDs and none of the coils. Their kind is 2 in every SDK seen
+   if (numbers.size() == 2 && kinds.count(2) && !numbers.count(2)) {
+      coilNumbers = false;
+      coilKind = 2;
+   }
+   else if (numbers.size() < 3) {
       error = "the game program's devices and boards were found, a number table for each of three kinds was not";
       return false;
    }
    // which kind is which: the coils are the fewest, the switches have a flipper button among them
    uint32_t fewest = 0xffffffffu;
    for (const auto& kv : numbers)
-      if (kv.second.d.c < fewest) {
+      if (coilNumbers && kv.second.d.c < fewest) {
          fewest = kv.second.d.c;
          coilKind = kv.first;
       }
@@ -1331,6 +1353,34 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
          each(k, U16(r - 2), devs[U16(r)]);
       }
    };
+   // the coils, in the order of the program's table of their numbers; without one, by the numbers the title's newer
+   // version has for the same names (any case), the others after them without a number
+   vector<std::pair<unsigned, Device>> coils;
+   if (tab.coilNumbers)
+      rows(coilKind, [&](uint32_t, unsigned number, const Device& dv) { coils.emplace_back(number, dv); });
+   else {
+      const CoilNames* const known = FindCoilNames(folder);
+      if (!known) {
+         error = "the game program has no table of the coils' numbers, and no newer version of the title is known to take them from";
+         return false;
+      }
+      unsigned byName = 0;
+      vector<bool> taken(known->count, false);
+      for (size_t k = 1; k < devs.size(); k++) {
+         if (devs[k].kind != coilKind)
+            continue;
+         unsigned number = 0;
+         for (unsigned n = 0; n < known->count && !number; n++)
+            if (!taken[n] && Upper(known->coils[n].name) == Upper(devs[k].name)) {
+               taken[n] = true;
+               number = known->coils[n].number;
+               byName++;
+            }
+         coils.emplace_back(number, devs[k]);
+      }
+      std::stable_sort(coils.begin(), coils.end(), [](const auto& a, const auto& b) { return a.first - 1 < b.first - 1; }); // 0 goes last
+      Say("the game program has no table of the coils' numbers: %u of its %u coils have %s's, by their names", byName, (unsigned)coils.size(), known->set);
+   }
    const auto topper = [&](unsigned slot) { return Upper(boardNames[slot]).compare(0, 6, "TOPPER") == 0; };
    char line[400];
    out = "# " + set + " (" + folder + "): the factory manual's numbers, from the game's own tables (spike2-run setup)\n";
@@ -1373,7 +1423,9 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
    unsigned extra = 51, solMax = 68;
    bool haveL = false, haveR = false;
    Sol left {}, right {};
-   rows(coilKind, [&](uint32_t, unsigned number, const Device& dv) {
+   for (const auto& coil : coils) {
+      unsigned number = coil.first;
+      const Device& dv = coil.second;
       if (number < 1 || number > 32)
          number = extra++;
       sols.push_back({ number, nodes[dv.slot], dv.place });
@@ -1385,7 +1437,7 @@ bool ManualMap(const string& game, const string& hexdir, const string& set, cons
          haveR = true;
          right = { 46, nodes[dv.slot], dv.place };
       }
-   });
+   }
    if (haveL)
       sols.push_back(left);
    if (haveR)
@@ -1654,6 +1706,10 @@ bool spike2_read_devtab(const std::string& game, std::vector<spike2_devtab_entry
    DevTab tab;
    if (!tab.Read(game, why))
       return false;
+   if (!tab.coilNumbers) {
+      why = "the game program has no table of the coils' numbers";
+      return false;
+   }
    const struct { unsigned kind; char tag; } kinds[] = { { tab.swKind, 's' }, { tab.coilKind, 'c' }, { tab.ledKind, 'l' } };
    for (const auto& k : kinds) {
       const Numbers& n = tab.numbers[k.kind];
@@ -1691,6 +1747,16 @@ int spike2_setup_main(int argc, char** argv)
       }
       for (const spike2_devtab_entry& en : list)
          printf("%s %u %u %u %u %s\n", en.kind == 's' ? "switch" : en.kind == 'c' ? "coil" : "led", (unsigned)en.number, (unsigned)en.node, (unsigned)en.place, (unsigned)en.id, en.name.c_str());
+      return 0;
+   }
+   // spike2-run padmap <game program> <folder of the boards' .hex files> <set> <card folder>: the map a set-up would write
+   if (argc >= 6 && !strcmp(argv[1], "padmap")) {
+      string map, why;
+      if (!ManualMap(argv[2], argv[3], argv[4], argv[5], map, why)) {
+         printf("%s\n", why.c_str());
+         return 1;
+      }
+      fputs(map.c_str(), stdout);
       return 0;
    }
    if (argc < 3) {
