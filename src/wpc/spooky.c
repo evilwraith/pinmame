@@ -76,6 +76,7 @@ typedef struct {
   const char *version; /* the game's own version, which names the maker's download: <version><ending> */
   const char *ending;
   const char *gain;    /* dB its sound is lifted by to stand beside the others; "" for none */
+  const char *alias;   /* the set's name in VPMU, where it is another (libpinmame knows the game by it too); NULL */
 } spooky_tGameData;
 
 static const spooky_tGameData *spooky_game(void) { return (const spooky_tGameData *)core_gameData; }
@@ -303,26 +304,30 @@ static struct CustomSound_interface spooky_sndInt = { spooky_sh_start, spooky_sh
 /*-------------------------------------------------
 /  start and stop
 /-------------------------------------------------*/
-/* the set's folder, and unless it is whole what to make it from: the maker's download (<version>.ed, ...) or a zip of the set */
+/* the set's folder, and unless it is whole what to make it from: the maker's download (<version>.ed, ...) or a zip of
+   the set. Folder and zip may have the set's name in VPMU, as a table made for it comes with; one made here has ours */
 static int spooky_find_set(char *folder, char *package, size_t size)
 {
-  const char *const name = Machine->gamedrv->name;
-  const int n = osd_get_path_count(FILETYPE_ROM);
+  const char *const names[2] = { Machine->gamedrv->name, spooky_game()->alias };
+  const char *const name = names[0];
+  const int n = osd_get_path_count(FILETYPE_ROM), ways = names[1] ? 2 : 1;
   char file[128];
   int i, k;
   package[0] = 0;
+  for (k = 0; k < ways; k++)
+    for (i = 0; i < n; i++)
+      if (osd_get_path_info(FILETYPE_ROM, i, names[k]) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, names[k], folder, size) && spooky_game_set_whole(folder))
+        return 1;
   for (i = 0; i < n; i++)
-    if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, name, folder, size) && spooky_game_set_whole(folder))
-      return 1;
-  for (i = 0; i < n; i++)
-    for (k = 0; k < 2; k++) {
-      snprintf(file, sizeof(file), "%s%s", k ? name : spooky_game()->version, k ? ".zip" : spooky_game()->ending);
+    for (k = 0; k <= ways; k++) {
+      snprintf(file, sizeof(file), "%s%s", k ? names[k - 1] : spooky_game()->version, k ? ".zip" : spooky_game()->ending);
       if (osd_get_path_info(FILETYPE_ROM, i, file) == PATH_IS_FILE && osd_get_full_path(FILETYPE_ROM, i, file, package, size) && osd_get_full_path(FILETYPE_ROM, i, name, folder, size))
         return 1;
     }
-  for (i = 0; i < n; i++) /* game/ put there by hand: only what is read out of it is not there yet */
-    if (osd_get_path_info(FILETYPE_ROM, i, name) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, name, folder, size))
-      return 1;
+  for (k = 0; k < ways; k++) /* game/ put there by hand: only what is read out of it is not there yet */
+    for (i = 0; i < n; i++)
+      if (osd_get_path_info(FILETYPE_ROM, i, names[k]) == PATH_IS_DIRECTORY && osd_get_full_path(FILETYPE_ROM, i, names[k], folder, size))
+        return 1;
   return 0;
 }
 
@@ -418,7 +423,7 @@ static spooky_tGameData evildeadGameData = {
   { GEN_SPOOKY, spooky_lcd,
     { FLIP_SW(FLIP_L | FLIP_UL | FLIP_UR) | ((FLIP_L) << 24), 0, SPOOKY_LAMPCOLS(129), SPOOKY_NCUSTSOLS, 0, 0, 0, 0, spooky_getSol, NULL, spooky_getMech } },
   { 86, 80, 52, 21, 83, 82, 17, 20 }, { { 1, 2 }, { 9, 12 } }, 32, 0,
-  "66,13,12,11,10,9,68,45,46,47,48,49,50", 129, "2026.10.30", ".ed", "" };
+  "66,13,12,11,10,9,68,45,46,47,48,49,50", 129, "2026.10.30", ".ed", "", NULL };
 static void init_evildead(void) { core_gameData = &evildeadGameData.core; }
 
 ROM_START(evildead_261030)
@@ -445,7 +450,7 @@ static spooky_tGameData beetlejGameData = {
   { GEN_SPOOKY, spooky_lcd,
     { FLIP_SW(FLIP_L | FLIP_UL | FLIP_UR) | ((FLIP_L) << 24), 0, SPOOKY_LAMPCOLS(118), SPOOKY_NCUSTSOLS, 0, 0, 0, 0, spooky_getSol, NULL, spooky_getMech } },
   { 86, 80, 21, 13, 83, 82, -1, 35 }, { { 1, 2 }, { 55, 53 } }, 32, 0,
-  "7,6,5,4,3,1,10", 118, "v2026.11.19.11", ".beetlejuice", "5.6" };
+  "7,6,5,4,3,1,10", 118, "v2026.11.19.11", ".beetlejuice", "5.6", "beetlejuice_261119" };
 static void init_beetlej(void) { core_gameData = &beetlejGameData.core; }
 
 ROM_START(beetlej_261119)

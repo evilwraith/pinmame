@@ -92,50 +92,48 @@ int RomInSet (const struct GameDriver *gamedrv, const char* hash)
 }
 
 
-/* returns nonzero if romset is missing */
+/* returns nonzero if romset is missing: none of the files that are the set's own, not its
+   parent's, is there. The answer AuditRomSet()'s records give, without the checksums they hold:
+   those read every file of a set that is not zipped, which for a Stern SPIKE 1 set is more than
+   a gigabyte, and libpinmame asks this each time a host looks a game up */
 int RomsetMissing (int game)
 {
 	const struct GameDriver *gamedrv = drivers[game];
 
 	if (gamedrv->clone_of)
 	{
-		tAuditRecord	*aud;
-		int				count;
-		int 			i;
+		const struct RomModule *region, *rom;
 
-#if 1
-        int cloneRomsFound = 0;
-        int uniqueRomsFound = 0;
+		/* nothing to load: never missing */
+		if (!gamedrv->rom) return 0;
 
-		if ((count = AuditRomSet (game, &aud)) == 0)
+		if (!mame_faccess (gamedrv->name, FILETYPE_ROM) && !mame_faccess (gamedrv->clone_of->name, FILETYPE_ROM))
 			return 1;
 
-		if (count == -1) return 0;
-
-        /* count number of roms found that are unique to clone */
-        for (i = 0; i < count; i++)
-			if (!RomInSet (gamedrv->clone_of, aud[i].exphash))
+		for (region = rom_first_region(gamedrv); region; region = rom_next_region(region))
+			for (rom = rom_first_file(region); rom; rom = rom_next_file(rom))
 			{
-				uniqueRomsFound++;
-				if (aud[i].status != AUD_ROM_NOT_FOUND)
-					cloneRomsFound++;
+				const char *hash = ROM_GETHASHDATA(rom);
+				const struct GameDriver *drv;
+
+				if (RomInSet (gamedrv->clone_of, hash))
+					continue;
+
+				/* these count as found when they are not there (AUD_DISK_NOT_FOUND,
+				   AUD_NOT_AVAILABLE, AUD_OPTIONAL_ROM_NOT_FOUND) */
+				if (ROMREGION_ISDISKDATA(region))
+					return 0;
+				if (!ROMREGION_ISROMDATA(region))
+					continue;
+				if (hash_data_has_info(hash, HASH_INFO_NO_DUMP) || ROM_ISOPTIONAL(rom))
+					return 0;
+
+				for (drv = gamedrv; drv; drv = drv->clone_of)
+					if (mame_from_exists (drv->name, ROM_GETNAME(rom), hash))
+						return 0;
 			}
-#else
-		int cloneRomsFound = 0;
 
-		if ((count = AuditRomSet (game, &aud)) == 0)
-			return 1;
-
-		if (count == -1) return 0;
-
-		/* count number of roms found that are unique to clone */
-		for (i = 0; i < count; i++)
-			if (aud[i].status != AUD_ROM_NOT_FOUND)
-				if (!RomInSet (gamedrv->clone_of, aud[i].exphash))
-					cloneRomsFound++;
-#endif
-
-		return !cloneRomsFound;
+		return 1;
 	}
 	else
 		return !mame_faccess (gamedrv->name, FILETYPE_ROM);

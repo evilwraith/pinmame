@@ -42,6 +42,7 @@
 #define FILEFLAG_VERIFY_ONLY	0x10
 #define FILEFLAG_NOZIP			0x20
 #define FILEFLAG_MAP			0x40
+#define FILEFLAG_EXISTS			0x80
 
 /* A file to map that cannot be mapped is loaded instead, up to this size. In a 32-bit build a
    large one is not: loaded, it takes the address space the host needs (a SPIKE 1 asset image is
@@ -466,6 +467,26 @@ int mame_fchecksum(const char *gamename, const char *filename, unsigned int *len
 	*length = file->length;
 	mame_fclose(file);
 	return 0;
+}
+
+
+
+/***************************************************************************
+	mame_from_exists - is this file of a ROM set there?
+
+	Looks in the places mame_fchecksum() looks in, a ZIP's entry by its
+	checksum too, and reads no file: a loose one is opened and closed.
+***************************************************************************/
+
+int mame_from_exists(const char *gamename, const char *filename, const char *exphash)
+{
+	mame_file *file = generic_fopen(FILETYPE_ROM, gamename, filename, exphash, FILEFLAG_OPENREAD | FILEFLAG_HASH | FILEFLAG_VERIFY_ONLY | FILEFLAG_EXISTS);
+
+	if (!file)
+		return 0;
+
+	mame_fclose(file);
+	return 1;
 }
 
 
@@ -953,8 +974,17 @@ static mame_file *generic_fopen(int pathtype, const char *gamename, const char *
 				}
 			}
 
+			/* only asked whether it is there */
+			if (flags & FILEFLAG_EXISTS)
+			{
+				file.type = PLAIN_FILE;
+				file.file = osd_fopen(pathtype, pathindex, name, "rb");
+				if (file.file != NULL)
+					break;
+			}
+
 			/* if we need checksums, load it into RAM and compute it along the way */
-			if (flags & FILEFLAG_HASH)
+			else if (flags & FILEFLAG_HASH)
 			{
 				if (loadable && checksum_file(pathtype, pathindex, name, &file.data, &file.length, file.hash) == 0)
 				{
