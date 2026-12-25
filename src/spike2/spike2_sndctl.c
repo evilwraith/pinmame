@@ -10,8 +10,9 @@
  *
  * Build, with the card image's own headers and libraries (-DPIC: without it alsa-lib does not find the
  * plug-in's version symbol):
- *   arm-linux-gnueabihf-gcc -O2 -DPIC -shared -fPIC -nostdlib -I<alsa headers> -o libasound_module_ctl_spike2.so \
- *       spike2_sndctl.c -L<os>/usr/lib -l:libasound.so.2 -L<os>/lib -l:libc.so.6
+ *   arm-linux-gnueabihf-gcc -O2 -marm -DPIC -shared -fPIC -nostdlib -I<alsa headers> -o libasound_module_ctl_spike2.so \
+ *       spike2_sndctl.c spike2_align.c -L<os>/usr/lib -l:libasound.so.2 -L<os>/lib -l:libc.so.6
+ * (spike2_align.c has nothing to do with sound: it is in here because every game loads this file.)
  */
 #include <stdio.h>
 #include <string.h>
