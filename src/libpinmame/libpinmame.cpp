@@ -479,20 +479,26 @@ static const char* CheckGameAlias(const char* const romName)
  * GetGameNumFromString
  ******************************************************/
 
+/* Sets that VPMU has under another name than this library: a table made for it asks for that one. Looked up only for a
+   name that is no driver's, so a driver of that name would win */
+static const char* const _secondNames[][2] = {
+	{ "beetlejuice_261119", "beetlej_261119" },
+};
+
 static int GetGameNumFromString(const char* const name)
 {
-	int gameNum = 0;
-	const char* gameName = CheckGameAlias(name);
-
-	while (drivers[gameNum]) {
-		if (!strcasecmp(drivers[gameNum]->name, gameName))
-			break;
-		gameNum++;
-	}
-
-	if (!drivers[gameNum])
+	const auto find = [](const char* const gameName) {
+		for (int gameNum = 0; drivers[gameNum]; gameNum++)
+			if (!strcasecmp(drivers[gameNum]->name, gameName))
+				return gameNum;
 		return -1;
+	};
 
+	const char* const gameName = CheckGameAlias(name);
+	int gameNum = find(gameName);
+	for (const auto& second : _secondNames)
+		if (gameNum < 0 && !strcasecmp(second[0], gameName))
+			gameNum = find(second[1]);
 	return gameNum;
 }
 
