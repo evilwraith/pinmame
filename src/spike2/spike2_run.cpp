@@ -2275,7 +2275,7 @@ int spike2_setup_main(int argc, char** argv); // spike2_setup.cpp
 int main(int argc, char** argv)
 {
    // "setup <roms dir> [keep]": a card image in a table's roms folder becomes its set (spike2_setup.cpp)
-   if (argc >= 3 && (!strcmp(argv[1], "setup") || !strcmp(argv[1], "devtab")))
+   if (argc >= 3 && (!strcmp(argv[1], "setup") || !strcmp(argv[1], "devtab") || !strcmp(argv[1], "padmap")))
       return spike2_setup_main(argc, argv);
    if (argc < 4) {
       fprintf(stderr, "usage: spike2-run <title> <dir> <stage dir> [nopcm]\n");
