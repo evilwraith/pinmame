@@ -690,7 +690,7 @@ static bool UpdatePinmameDisplayBitmap(PinmameDisplay* pDisplay, struct mame_bit
 		return changed;
 	}
 
-	/* The same for a 32 bpp direct screen, unrotated (a P-ROC game's display, up to 640x360, every
+	/* The same for a 32 bpp direct screen, unrotated (a P-ROC game's display, up to 1280x720, every
 	   frame): rows walked directly, 0x00RRGGBB per pixel as src/wpc/procgame.c writes it */
 	if (direct && (depth == 32) && (rotation == 0)) {
 		unsigned int changed = 0;
