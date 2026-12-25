@@ -99,6 +99,7 @@ UINT32 mame_fwrite_swap(mame_file *file, const void *buffer, size_t length);
 int mame_fseek(mame_file *file, INT64 offset, int whence);
 void mame_fclose(mame_file *file);
 int mame_fchecksum(const char *gamename, const char *filename, unsigned int *length, char* hash);
+int mame_from_exists(const char *gamename, const char *filename, const char *exphash);
 UINT64 mame_fsize(mame_file *file);
 const char *mame_fhash(mame_file *file);
 const UINT8 *mame_fdata(mame_file *file);
