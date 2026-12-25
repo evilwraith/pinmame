@@ -611,6 +611,10 @@ extern void (*core_swChangedHook)(int swMatrixNo);
    own memory). Called from any thread; returns the bytes copied from address on, 0 when the range
    cannot be read. NULL: CPU 0's memory */
 extern int (*core_readMemoryHook)(UINT32 address, UINT8 *buffer, int size);
+/* The other way, for a host that changes the game's memory (PinmameWriteMainCPUMemory): called on the
+   emulation thread between two of its frames; returns the bytes written, 0 when the range cannot be.
+   A driver that sets core_readMemoryHook and not this one has memory a host can only read */
+extern int (*core_writeMemoryHook)(UINT32 address, const UINT8 *data, int size);
 extern int core_getSw(int swNo);
 extern void core_updInvSw(int swNo, int inv);
 /*-- switch set by the host (VPinMAME, libpinmame), logged by -record and replayed by -playback --*/

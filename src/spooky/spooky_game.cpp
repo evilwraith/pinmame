@@ -51,7 +51,7 @@ struct Outputs {
    uint32_t leds = 0, pulses[SPOOKY_SHM_OUTPUTS] = {};
    int16_t servo[SPOOKY_SHM_OUTPUTS];
    float stepper = 0.f;
-   uint8_t cabinet = 0xff, led[SPOOKY_SHM_LEDS][3] = {};
+   uint8_t cabinet = 0xff, sign = 0, led[SPOOKY_SHM_LEDS][3] = {};
    Outputs() { for (int16_t& s : servo) s = -1; }
 } s_out;
 uint32_t s_pictureShown = 0;
@@ -158,9 +158,16 @@ bool Spawn(const spooky_start_info& info, std::string& error)
          return false;
       }
    }
+   const std::string state(info.state);
+   for (size_t slash = state.find('/', 1); slash != std::string::npos; slash = state.find('/', slash + 1))
+      mkdir(state.substr(0, slash).c_str(), 0755); // a table's first machine: no nvram folder yet
    mkdir(info.state, 0755);
 
-   const std::string args[] = { dotnet, dll, "--bridge", s_shmPath, "--set", info.set, "--state", info.state, "--rest", info.rest, "--version", info.version, "--package", info.package };
+   std::vector<std::string> args = { dotnet, dll, "--bridge", s_shmPath, "--set", info.set, "--state", info.state, "--rest", info.rest, "--version", info.version, "--package", info.package };
+   if (info.gain[0]) {
+      args.push_back("--gain");
+      args.push_back(info.gain);
+   }
    std::vector<char*> argv;
    for (const std::string& a : args)
       argv.push_back(const_cast<char*>(a.c_str()));
@@ -302,7 +309,7 @@ void spooky_game_stop(void) { Stop(); }
 int spooky_game_set_whole(const char* set)
 {
    const std::string at(set);
-   return IsFile(at + "/game/code/version.txt") && IsFile(at + "/standin/scene.json") && IsFile(at + "/standin/look/sh/index.json");
+   return (IsFile(at + "/game/code/version.txt") || IsFile(at + "/game/code/uptest/version.txt")) && IsFile(at + "/standin/scene.json") && IsFile(at + "/standin/look/sh/index.json");
 }
 
 int spooky_game_running(char* reason, unsigned reason_size)
@@ -378,6 +385,7 @@ void spooky_game_frame(void)
    memcpy(next.led, shm->led, sizeof(next.led));
    next.stepper = shm->stepper_mm;
    next.cabinet = shm->cabinet_lights;
+   next.sign = shm->sign;
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
    if (Load(shm->out_count) == count)
       s_out = next;
@@ -388,6 +396,7 @@ const unsigned char* spooky_game_led(unsigned index) { return s_out.led[index % 
 int spooky_game_cabinet_lights(void) { return s_out.cabinet; }
 int spooky_game_servo(int output) { return output >= 0 && output < SPOOKY_SHM_OUTPUTS ? s_out.servo[output] : -1; }
 float spooky_game_stepper(void) { return s_out.stepper; }
+int spooky_game_sign(void) { return s_out.sign - 1; }
 unsigned spooky_game_pulses(int output) { return output >= 0 && output < SPOOKY_SHM_OUTPUTS ? s_out.pulses[output] : 0; }
 
 int spooky_game_picture(unsigned* dst, int pitch, int width, int height)

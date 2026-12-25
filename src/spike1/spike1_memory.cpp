@@ -239,6 +239,15 @@ bool spike1_memory::read_shared(uint32_t addr, void *dst, uint32_t len)
 	return true;
 }
 
+bool spike1_memory::write_shared(uint32_t addr, const void *src, uint32_t len)
+{
+	const std::lock_guard<std::mutex> lock(m_low_lock);
+	const uint32_t off = addr - m_low.base;
+	if (!m_low.mem || off >= m_low.size || len > m_low.size - off) return false;
+	std::memcpy(m_low.mem + off, src, len);
+	return true;
+}
+
 bool spike1_memory::write(uint32_t addr, const void *src, uint32_t len)
 {
 	if (!len) return true;

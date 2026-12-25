@@ -95,6 +95,11 @@ public:
 	bool power_down(uint64_t max_ns);
 	// The NVRAM block, in spike1_linux::nvram()'s format: /data's files, then the EEPROMs
 	std::vector<uint8_t> nvram() const;
+	// The running program's own memory, for a host's variables and settings. They take lock()
+	// themselves; false when the program does not run or the range is not mapped (for a write: not
+	// writable) in it
+	bool read_memory(uint32_t addr, void *dst, uint32_t len);
+	bool write_memory(uint32_t addr, const void *src, uint32_t len);
 	// A symbolic link in the program's root filesystem (/usr/local/spike/display.hex)
 	bool add_link(const std::string &path, const std::string &target);
 

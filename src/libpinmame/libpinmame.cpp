@@ -2437,6 +2437,7 @@ struct PendingWrite
 	const PinMAMEWriteMemoryOp* ops;
 	uint32_t count;
 	bool done;
+	bool applied;
 };
 
 std::mutex g_writeMutex;
@@ -2450,14 +2451,31 @@ std::vector<PendingWrite*> g_writeQueue;
    gates CMOS on a protection register, early Bally stores only the high nibble,
    Gottlieb System 80 mirrors each byte to 32 addresses. Applying a whole batch here
    means the machine cannot run between the ops of one request. The CPU context is
-   installed once for the batch rather than per byte. */
+   installed once for the batch rather than per byte. A driver whose CPU 0 does not hold
+   the game's memory (SPIKE 1) takes the writes itself, op by op; its game can run
+   between two ops, not within one. */
 
 static void ApplyWrites(const std::vector<PendingWrite*>& batch)
 {
+	if (core_writeMemoryHook != nullptr)
+	{
+		for (PendingWrite* w : batch)
+		{
+			w->applied = true;
+			for (uint32_t op = 0; op < w->count && w->applied; op++)
+			{
+				const int size = (int)w->ops[op].size;
+				w->applied = size == 0 || core_writeMemoryHook(w->ops[op].address, w->ops[op].data, size) == size;
+			}
+		}
+		return;
+	}
+
 	cpuintrf_push_context(0);
 
-	for (const PendingWrite* w : batch)
+	for (PendingWrite* w : batch)
 	{
+		w->applied = true;
 		for (uint32_t op = 0; op < w->count; op++)
 		{
 			for (uint32_t i = 0; i < w->ops[op].size; i++)
@@ -2500,13 +2518,13 @@ extern "C" void libpinmame_drain_pending_writes(void)
 
 static bool SubmitWrite(const PinMAMEWriteMemoryOp* const ops, const uint32_t count)
 {
-	PendingWrite w { ops, count, false };
+	PendingWrite w { ops, count, false, false };
 
 	/* Already on the emulation thread: apply directly rather than waiting for our own drain. */
 	if (std::this_thread::get_id() == _gameThreadId.load())
 	{
 		ApplyWrites({ &w });
-		return true;
+		return w.applied;
 	}
 
 	std::unique_lock<std::mutex> lock(g_writeMutex);
@@ -2518,7 +2536,7 @@ static bool SubmitWrite(const PinMAMEWriteMemoryOp* const ops, const uint32_t co
 
 	/* Bounded, so a stalled or paused emulator cannot hang the caller. */
 	if (g_writeCv.wait_for(lock, std::chrono::milliseconds(250), [&w] { return w.done; }))
-		return true;
+		return w.applied;
 
 	/* Still queued: withdraw it, and nothing is applied. */
 	if (std::erase(g_writeQueue, &w) != 0)
@@ -2528,7 +2546,7 @@ static bool SubmitWrite(const PinMAMEWriteMemoryOp* const ops, const uint32_t co
 	   emulation thread: wait for it to finish, so neither is released while in use, and
 	   report it applied, because it is. The drain is running, so this wait is short. */
 	g_writeCv.wait(lock, [&w] { return w.done; });
-	return true;
+	return w.applied;
 }
 
 /* Like every other API call, only in run state 1 and under the shared lock: the game thread cannot leave state 1
@@ -2542,7 +2560,13 @@ static bool WriteMemory(const PinMAMEWriteMemoryOp* const ops, const uint32_t co
 		return false;
 	}
 
-	const uint64_t addressSpace = (uint64_t)cpunum_address_mask(0) + 1;
+	// Memory a host can read through the driver only, with no way to write it
+	if (core_readMemoryHook != nullptr && core_writeMemoryHook == nullptr)
+	{
+		return false;
+	}
+
+	const uint64_t addressSpace = core_writeMemoryHook != nullptr ? 0x100000000ull : (uint64_t)cpunum_address_mask(0) + 1;
 	for (uint32_t op = 0; op < count; op++)
 	{
 		if (ops[op].size && (ops[op].data == nullptr || (uint64_t)ops[op].address + ops[op].size > addressSpace))

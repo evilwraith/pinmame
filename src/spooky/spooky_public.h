@@ -24,6 +24,7 @@ typedef struct {
   const char *version; /* the game's version, which the package must be */
   const char *state;   /* the folder for what the game writes */
   const char *rest;    /* switches active at rest, "66,13,..." : the board has them so before the game asks */
+  const char *gain;    /* dB the game's sound is lifted by, "" for none */
   unsigned timeout_ms; /* how long the game may stand still while it loads */
 } spooky_start_info;
 
@@ -52,6 +53,7 @@ const unsigned char *spooky_game_led(unsigned index); /* red, green, blue */
 int spooky_game_cabinet_lights(void);
 int spooky_game_servo(int output);
 float spooky_game_stepper(void);
+int spooky_game_sign(void); /* the now-serving sign's number, -1 while it is off or where there is none */
 unsigned spooky_game_pulses(int output);
 
 /* The newest picture into dst, pitch pixels a row, 1 when it is new since the last call */

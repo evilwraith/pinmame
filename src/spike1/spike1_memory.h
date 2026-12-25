@@ -72,6 +72,8 @@ public:
 	// image, heap and mmap area, where the program's variables live): the one block that stays put
 	// while the program runs, and reset() replaces it under the same lock. False outside it
 	bool read_shared(uint32_t addr, void *dst, uint32_t len);
+	// The same area written, under the same lock
+	bool write_shared(uint32_t addr, const void *src, uint32_t len);
 
 	// brk heap, growing up from the end of the program image
 	void set_brk_base(uint32_t base) { m_brk_base = m_brk = (base + GUEST_PAGE_SIZE - 1) & ~(GUEST_PAGE_SIZE - 1); }
