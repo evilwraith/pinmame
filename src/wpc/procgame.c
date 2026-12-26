@@ -70,6 +70,7 @@ static struct {
   UINT32 swSeen[PROCGAME_MAXSW];   /* the count of changes to it as of the last look */
   UINT8 swAgain[PROCGAME_MAXSW];   /* the last look found a change half made: the next one takes what it finds */
   UINT8 coil[PROCGAME_COILS];      /* each solenoid as the last I/O exchange took it */
+  int drawn;                       /* the screen's renderer has run since the start (core_video_unchanged) */
 } locals;
 
 static int procgame_stream = -1; /* the sound stream's first channel, the left; the right follows */
@@ -258,7 +259,13 @@ static PINMAME_VIDEO_UPDATE(procgame_video)
   unsigned x, y;
   (void)cliprect;
   if (!locals.running) return;
-  procgame_display_frame(rgb); /* new or not, rgb holds the newest */
+  /* new or not, rgb holds the newest. The game publishes a picture only when it drew one; between two of them the core is
+     told that the screen shows the same, so a host neither copies nor compares it (the first call always counts) */
+  if (!procgame_display_frame(rgb) && locals.drawn) {
+    core_video_unchanged();
+    if (CORE_VIDEO_KEEP_UNCHANGED) return;
+  }
+  locals.drawn = 1;
   for (y = 0; y < h; y++) {
     UINT32 *const dst = (UINT32 *)bitmap->line[layout->top + y] + layout->left;
     const UINT8 *src = rgb + (size_t)y * locals.width * 3;
