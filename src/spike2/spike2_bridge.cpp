@@ -88,7 +88,7 @@ void Log(bool error, const char* format, ...)
 struct LampGroup {
    std::vector<std::pair<int, int>> leds;
    string order;
-   bool rgb = false;
+   bool rgb = false, mix = false; // mix: a GI's coloured strings, one letter each (R, G, B, or W for a white one)
 };
 struct Fake { // a motor the table has no object for: its coil, its two end stops, its travel time
    int node = 0, idx = 0, openId = 0, closedId = 0, travelMs = 400;
@@ -226,7 +226,56 @@ string OnlyMap(const string& dir, int* count)
    return titles == 1 ? found : string();
 }
 
-void LoadMap(const string& name)
+string NativeHelper();
+
+// A table patched by PAD's kit calls its game by PAD's title name (james_bond_le) and numbers the machine as
+// PAD's map does, where the setup made a set and a map with the factory's numbers (VPMU's table format). Such
+// a table runs the set of that title with PAD's own map: <dir>/<name>.padmap when somebody put one there, else
+// the one that comes with this library, spike2/padmaps/<name>.padmap beside the helper.
+struct PadTable {
+   string map;  // PAD's map, "" for none
+   string game; // the Stern title it is for
+   string set;  // the set in the folder that is this title, "" for none or several
+};
+
+bool PadLookup(const string& dir, const string& name, PadTable& out)
+{
+   out = PadTable();
+   const string helper = NativeHelper(); // the set layout is the native helper's only
+   if (name.empty() || name.find('/') != string::npos || helper.empty() || SetLayout(dir, name))
+      return false;
+   for (const string& path : { dir + '/' + name + ".padmap", helper.substr(0, helper.find_last_of('/')) + "/spike2/padmaps/" + name + ".padmap" })
+      if (access(path.c_str(), R_OK) == 0) {
+         out.map = path;
+         break;
+      }
+   out.game = out.map.empty() ? name : MapGame(out.map, name);
+   int sets = 0, same = 0;
+   if (DIR* const d = opendir(dir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const string file = e->d_name;
+         if (file.size() <= 7 || file.compare(file.size() - 7, 7, ".padmap") != 0)
+            continue;
+         const string set = file.substr(0, file.size() - 7);
+         if (!SetLayout(dir, set))
+            continue;
+         sets++;
+         if (MapGame(dir + '/' + file, set) == out.game) {
+            out.set = set;
+            same++;
+         }
+      }
+      closedir(d);
+   }
+   if (same != 1)
+      out.set.clear();
+   // the name is a PAD table's when there is a map for it or a set of that title: not any name a table may ask for
+   return sets > 0 && (!out.map.empty() || same > 0);
+}
+
+// Loads <path>, the map of what the table calls <name>. setMap: the map the setup made for the set that runs
+// under PAD's map, which has what only the running card says: its switch ids by board and input.
+void LoadMap(const string& name, const string& path, const string& setMap = string())
 {
    g.mapName = name;
    g.title = name;
@@ -243,7 +292,6 @@ void LoadMap(const string& name)
    g.muted.clear();
    g.fakes.clear();
    g.mechs.clear();
-   const string path = g.setup.dir + '/' + name + ".padmap";
    std::ifstream f(path);
    if (!f.good())
       LOGE("no map at %s: only the 1000+ numbers will work", path.c_str());
@@ -298,7 +346,12 @@ void LoadMap(const string& name)
             continue;
          while (in >> node >> idx)
             grp.leds.emplace_back(node, idx);
-         grp.rgb = (grp.order != "-" && grp.leds.size() == 3);
+         if (grp.order != "-" && grp.order.size() == grp.leds.size() && grp.leds.size() >= 2) {
+            string sorted = grp.order;
+            std::sort(sorted.begin(), sorted.end());
+            grp.mix = sorted != "BGR" && sorted.find_first_not_of("BGRW") == string::npos;
+         }
+         grp.rgb = (!grp.mix && grp.order != "-" && grp.leds.size() == 3);
          g.lampGroups[n] = grp;
       }
       else if (word == "rawlamp") {
@@ -345,6 +398,22 @@ void LoadMap(const string& name)
          Fake fk;
          if (in >> fk.node >> fk.idx >> fk.openId >> fk.closedId >> fk.travelMs && fk.openId > 0 && fk.openId < kMaxId && fk.closedId > 0 && fk.closedId < kMaxId)
             g.fakes.push_back(fk);
+      }
+   }
+   if (!setMap.empty()) {
+      g.swIds.clear();
+      g.fakes.clear(); // stand-ins for motors PAD's shim does not run: the device model runs them and closes their end stops
+      std::ifstream own(setMap);
+      while (std::getline(own, line)) {
+         std::istringstream in(line);
+         string word, what;
+         int node, bit, id;
+         if (!(in >> word))
+            continue;
+         if (word == "swid" && (in >> node >> bit >> id))
+            g.swIds[node * 64 + bit] = id;
+         else if (word == "cab" && (in >> what >> id) && !g.cabinet.count(what))
+            g.cabinet[what] = id; // some of PAD's maps name no cabinet switch; both kinds of map write 1000 + the id
       }
    }
    // every number a coil is reported under: its 1000+ number first, then the map's
@@ -979,6 +1048,24 @@ void Poll()
       }
       if (top < 1)
          LampSet(n, 0);
+      else if (grp.mix) {
+         // A GI of red, white and blue strings: the colour they make together, a white string lighting all
+         // three. All of them, or the white one alone, is plain on: the table keeps its own warm white
+         // (as PAD's rgb_lamp_value)
+         int rgb[3] = { 0, 0, 0 };
+         bool all = true, whiteOnly = true;
+         for (size_t i = 0; i < grp.leds.size(); i++) {
+            const int node = grp.leds[i].first, idx = grp.leds[i].second;
+            const int v = (node >= 0 && node < kNodes && idx >= 0 && idx < kLedIdx) ? led[kLedVal + node * kLedIdx + idx] : 0;
+            const char c = grp.order[i];
+            all = all && v > 0;
+            whiteOnly = whiteOnly && (v > 0) == (c == 'W');
+            for (int k = 0; k < 3; k++)
+               if (c == 'W' || c == "RGB"[k])
+                  rgb[k] += v;
+         }
+         LampSet(n, all || whiteOnly ? 1 : RgbValue(rgb[0], rgb[1], rgb[2]));
+      }
       else if (grp.rgb) {
          // the LEDs are listed in grp.order ("RGB" when the map's rgb is plain true)
          int rgb[3] = { lv[0], lv[1], lv[2] };
@@ -1279,9 +1366,11 @@ int spike2_find_game(const char* table_dir, const char* map_name, char* dir_out,
    // the set layout: a map with its OS stage and its game folder beside it
    const string roms = table + "/pinmame/roms";
    bool set = false;
+   PadTable pad;
    if (!map.empty())
       set = (access((roms + '/' + map + ".padmap").c_str(), R_OK) == 0 && SetLayout(roms, map))
-         || (CardWaits(roms) && !NativeHelper().empty()); // its card waits to be set up
+         || (CardWaits(roms) && !NativeHelper().empty()) // its card waits to be set up
+         || PadLookup(roms, map, pad);                   // PAD's name for a title: spike2_start() says so when the set is another
    else if (DIR* const d = opendir(roms.c_str())) {
       while (const struct dirent* const e = readdir(d)) {
          const string name = e->d_name;
@@ -1381,10 +1470,32 @@ int spike2_start(char* error, unsigned error_size)
          return 0;
       }
    }
-   LoadMap(map);
    struct stat st;
-   const string set = SetLayout(dir, map) ? map : string();
-   if (stat(TreeDir(dir, map, g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+   string set = SetLayout(dir, map) ? map : string();
+   string mapPath = dir + '/' + map + ".padmap", setMap;
+   PadTable pad;
+   if (set.empty() && (stat(TreeDir(dir, map, MapGame(mapPath, map)).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) && PadLookup(dir, map, pad)) {
+      if (pad.map.empty() || pad.set.empty()) {
+         if (error) {
+            const string other = OnlyMap(dir, nullptr);
+            if (!pad.set.empty())
+               snprintf(error, error_size, "the table is a PAD table for the title %s, and there is no PAD map for it (it would go into the table's pinmame/roms as %s.padmap)", map.c_str(), map.c_str());
+            else if (!other.empty())
+               snprintf(error, error_size, "the table is made for the title %s; the game card in its pinmame/roms is %s (set %s)", pad.game.c_str(),
+                  MapGame(dir + '/' + other + ".padmap", other).c_str(), other.c_str());
+            else
+               snprintf(error, error_size, "the table is made for the title %s; its pinmame/roms does not hold exactly one set of it", pad.game.c_str());
+         }
+         StopPrestarted("the table is made for another title");
+         return 0;
+      }
+      set = pad.set;
+      mapPath = pad.map;
+      setMap = dir + '/' + set + ".padmap";
+      LOGI("%s is PAD's name for %s: the set %s runs under PAD's map", map.c_str(), pad.game.c_str(), set.c_str());
+   }
+   LoadMap(map, mapPath, setMap);
+   if (stat(TreeDir(dir, set.empty() ? map : set, g.title).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
       if (error) {
          const string other = OnlyMap(dir, nullptr);
          if (!other.empty() && other != map)
