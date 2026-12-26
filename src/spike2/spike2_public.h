@@ -67,7 +67,10 @@ void spike2_set_log(void (*info)(const char *text), void (*error)(const char *te
    all (asked before a table is loaded, so it reads no archive: a few stat calls and a directory listing);
    a map's name: that map is there. Two layouts are known, and the set layout wins when a folder has both:
      <table>/pinmame/roms/   <set>.padmap with <set>.os.tar and the card's game folder <set>/ beside it
-     <table>/spike2/         stage-os.tar, <map>.padmap and <title>/  (the layout before sets) */
+     <table>/spike2/         stage-os.tar, <map>.padmap and <title>/  (the layout before sets)
+   A table patched by PAD's kit names the title instead of a set (james_bond_le): it runs the folder's set of
+   that title with PAD's own map, <dir>/<name>.padmap or the library's spike2/padmaps/<name>.padmap. Such a
+   name is answered with 1 also when the folder's set is another title: spike2_start() then says which. */
 int spike2_find_game(const char *table_dir, const char *map, char *dir, unsigned dir_size);
 
 /* Names the game; NULL: none. 0 while the machine runs (it keeps the game it has) */
