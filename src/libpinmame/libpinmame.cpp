@@ -3613,6 +3613,10 @@ static void ReleaseMsgApi()
 
 static void OnGameStart(void*)
 {
+   // Queued by the game's thread, run later by the main one: a machine the host stopped in between (a SPIKE 2
+   // game that did not start) has no emulation state left to describe
+   if (_isRunning != 1)
+      return;
    if (msgLocals.msgApi)
    {
       SetupMsgApi();
