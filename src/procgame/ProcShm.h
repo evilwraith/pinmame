@@ -24,10 +24,11 @@
 
 // SkeletonGame (PyProcGameHD) draws a full-colour display at whatever size the
 // game's config.yaml asks for -- 271x148 to 590x150 across the P-ROC games
-// that ship one -- rather than pyprocgame's 128x32 nibbles. Sized for the
-// largest with room to spare; a game that asks for more is refused at setup.
-#define PROC_HD_MAX_WIDTH   640
-#define PROC_HD_MAX_HEIGHT  360
+// that ship one, 1280x720 for Spooky's Rick and Morty -- rather than
+// pyprocgame's 128x32 nibbles. The picture is the block's last member: shm.py
+// also serves a host built when this was 640x360, at a fraction of the size.
+#define PROC_HD_MAX_WIDTH   1280
+#define PROC_HD_MAX_HEIGHT  720
 #define PROC_HD_MAX_BYTES   (PROC_HD_MAX_WIDTH * PROC_HD_MAX_HEIGHT * 3)
 
 // VP numbering, as register_vpcom.py produced it.

@@ -23,9 +23,9 @@ extern "C" {
 #define PROCGAME_COILS    64 /* solenoid numbers 0-63 */
 #define PROCGAME_GI        5
 /* The largest display a game may have: a SkeletonGame game draws at the size its config.yaml asks
-   for (Gremlins 271x148, Evil Dead 520x290), a pyprocgame game 128x32 */
-#define PROCGAME_MAX_WIDTH  640
-#define PROCGAME_MAX_HEIGHT 360
+   for (Gremlins 271x148, Evil Dead 520x290, Rick and Morty 1280x720), a pyprocgame game 128x32 */
+#define PROCGAME_MAX_WIDTH  1280
+#define PROCGAME_MAX_HEIGHT 720
 
 /* 1 if dir holds a game: a config.yaml, or a config/machine.yaml */
 int procgame_is_game_dir(const char *dir);
