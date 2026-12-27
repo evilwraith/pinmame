@@ -4235,6 +4235,9 @@ extern "C" {
 #endif
 
 extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
+#if HAS_CGC
+#include "../cgc/cgc_native_public.h"
+#endif
 #if HAS_SPOOKY
 #include "../spooky/spooky_public.h"
 extern "C" {
@@ -4251,6 +4254,10 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int si
 #if HAS_SPOOKY
 	if (p_buffer && size > 0 && (core_gameData->gen & GEN_SPOOKY))
 		snprintf(p_buffer, (size_t)size, "%s", spooky_game_error());
+#endif
+#if HAS_CGC
+	if (p_buffer && size > 0 && (core_gameData->gen & GEN_CGC))
+		snprintf(p_buffer, (size_t)size, "%s", cgc_native_error());
 #endif
 	return PINMAME_STATUS_OK;
 }
