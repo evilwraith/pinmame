@@ -2883,8 +2883,8 @@ static void core_getAllPhysicSolsLive(float* const state)
 }
 
 /*-- The above live on the emulation thread, published on the host threads (see core_outputs). Live on any thread for a
-     Spooky PC game: its levels are its own process's, and a published one would be up to a video frame old --*/
-#define SOLS_LIVE (core_on_emulation_thread || (core_gameData->gen & GEN_SPOOKY))
+     Spooky PC game or a Chicago Gaming one: its levels are its own process's, and a published one would be up to a video frame old --*/
+#define SOLS_LIVE (core_on_emulation_thread || (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)))
 
 int core_getSol(int solNo) {
   if (SOLS_LIVE)
