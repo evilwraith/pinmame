@@ -30,9 +30,9 @@ extern "C" {
 /* 1 if dir holds a game: a config.yaml, or a config/machine.yaml */
 int procgame_is_game_dir(const char *dir);
 
-/* The game named name is not in proc_dir but lies beside it as its maker's package
+/* The game named name is not in proc_dir but may lie beside it as its maker's package or in a zip
    (ProcBridge::PackageWaiting): 1 if so. procgame_set_up makes its folder from that, blocking, with
-   progress called on this thread; 1 when it is there, 0 with the reason in error */
+   progress called on this thread; 1 when it is there, 0 with the reason in error, empty when none of it is this game */
 int procgame_package_waiting(const char *proc_dir, const char *name);
 int procgame_set_up(const char *proc_dir, const char *name, void (*progress)(const char *text, float fraction, void *context), void *context,
                     char *error, unsigned error_size);

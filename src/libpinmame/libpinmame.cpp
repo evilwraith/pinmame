@@ -4305,6 +4305,8 @@ PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, cons
 	char why[512] = { 0 };
 	if (procgame_set_up(p_procDir, p_name, step, &sink, why, sizeof(why)))
 		return PINMAME_STATUS_OK;
+	if (!why[0])
+		return PINMAME_STATUS_GAME_NOT_FOUND;
 	libpinmame_log_error("PinmameSetUpProcGame(): %s: %s", p_name[0] ? p_name : "(the first package)", why);
 	if (p_error && size > 0)
 		snprintf(p_error, (size_t)size, "%s", why);
