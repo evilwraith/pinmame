@@ -3661,6 +3661,10 @@ DRIVER(smancp,101)      //Spike 1:  2016    Spider-Man CP (1.01)
 DRIVER(evildead, 261030) //Spooky:   2025    Evil Dead (2026.10.30), from the folder of that name on the ROM path
 DRIVER(beetlej,  261119) //Spooky:   2025    Beetlejuice (2026.11.19.11), from the folder of that name on the ROM path
 #endif
+#if HAS_CGC
+DRIVER(pulpf,102)       //CGC:      2020    Pulp Fiction (1.02), from the folder of that name on the ROM path
+DRIVER(pulpf,104)       //CGC:      2026    Pulp Fiction (1.04)
+#endif
 #if HAS_PROCGAME
 DRIVERNV(procgame)      //P-ROC:    2013-   any P-ROC game (pyprocgame, SkeletonGame), from the folder the host names
 #endif
