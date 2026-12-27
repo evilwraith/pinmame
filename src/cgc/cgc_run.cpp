@@ -1,27 +1,23 @@
 // license:BSD-3-Clause
 
-/* cgc-run - the helper process of PinMAME's Chicago Gaming sets on AArch64: it runs Pulp Fiction's own
-   program as the native 32-bit process it is, with VPMU's board model answering its devices.
+/* cgc-run - the helper process of PinMAME's Chicago Gaming sets on AArch64: it runs a machine's own program as
+   the native 32-bit process it is, with VPMU's board models answering its devices.
 
-       cgc-run pulpf <set folder> [block=<file>] [log=<file>] [fram=<file>] [seconds=<n>] [level=<n>]
-               [models=all] [press=<s>:<switch index>:<ms>[:<gap ms>:<times>]]...
+       cgc-run pulpf|wpc <set folder> [block=<file>] [dumb=<file>] [log=<file>] [fram=<file>] [seconds=<n>]
+               [level=<n>] [press=<s>:<switch>:<ms>[:<gap ms>:<times>]]... [dump=<folder>] [the game's own options]
 
-   The set folder holds root/..., the files at their paths on the machine (VPMU's make_pf_romset.py); it is
-   only read. The program runs in user, mount and network namespaces of its own, on a tmpfs that is gone
-   with it: the small files are copied there, the sound banks are bound from the set. Its copy of `pin` gets
-   two changes, because two things it does cannot be seen from outside:
-   - it hands the PRU a transfer by setting a bit in shared memory and spins until the PRU clears it. The
-     spin becomes one system call (a number ARM Linux does not use), which this process answers when the
-     board model has done the transfer.
-   - it reads the cabinet's 2x8 switch matrix by driving GPIO pins and reading others. The function becomes
-     a read of the sixteen switches as this process keeps them in the GPIO page.
-   Everything else goes through the devices it opens: their descriptors are placed at 1000 and up, and a
-   seccomp filter hands the calls on those to this process (as spike2-run does for SPIKE 2).
+   The set folder holds root/..., the files at their paths on the machine (VPMU's ROM builder); it is only
+   read. The program runs in user, mount and network namespaces of its own, on a tmpfs that is gone with it:
+   the small files are copied there, the large ones and the folders of sounds are bound from the set.
+   The program is changed where it does what cannot be seen from outside: it then makes a system call that ARM
+   Linux does not have, which this process answers (cgc_run_pf.cpp Pulp Fiction, cgc_run_wpc.cpp the WPC
+   remakes). Everything else goes through the devices it opens: their descriptors are placed at 1000 and up, and
+   a seccomp filter hands the calls on those to this process (as spike2-run does for SPIKE 2).
 
-   block= is the memory shared with libpinmame (cgc_native.h). Without it the helper runs by itself. */
+   block= is the memory shared with libpinmame (cgc_native.h), dumb= the program's pictures. Without them the
+   helper runs by itself. */
 
-#include "cgc_devices.h"
-#include "cgc_native.h"
+#include "cgc_run.h"
 #include "cgc_align_so.h"
 
 #include <algorithm>
@@ -51,6 +47,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -62,11 +59,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr int DEV_FD = 1000, DEV_FDS = 16;         // under FD_SETSIZE
-constexpr uint32_t NR_TRANSFER = 223;              // no ARM system call
-constexpr uint32_t PRUSS_SIZE = 0x80000, MAILBOX = 0x2000;
-constexpr uint32_t GPIO0 = 0x44e07000, CABINET = 0xf00;
 constexpr uint64_t PHYS_SIZE = 1ull << 32;         // /dev/mem: every register the program maps is plain memory
-constexpr uint64_t DUMB_SIZE = 64ull << 24;        // the DRM buffers, each at its handle << 24
 constexpr size_t COPY_LIMIT = 2u << 20;            // larger files of the set are bound, not copied
 
 volatile sig_atomic_t g_stop = 0;
@@ -143,7 +136,8 @@ string keep_small(int out_fd, pid_t game)
 	return sizes;
 }
 
-void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+} // anonymous namespace
+
 void say(const char *format, ...)
 {
 	char b[1024];
@@ -154,7 +148,22 @@ void say(const char *format, ...)
 	g_log.line(b);
 }
 
-// ---------------------------------------------------------------- the program and its two changes
+int memory_file(const char *name, uint64_t size)
+{
+	const int fd = int(syscall(SYS_memfd_create, name, MFD_CLOEXEC));
+	if (fd < 0 || ftruncate(fd, off_t(size)) != 0) { std::perror(name); std::exit(1); }
+	return fd;
+}
+
+static int g_physical = -1;
+uint8_t *physical(uint32_t page)
+{
+	void *const at = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, g_physical, off_t(page));
+	if (at == MAP_FAILED) { std::perror("mmap"); std::exit(1); }
+	return static_cast<uint8_t *>(at);
+}
+
+namespace {
 
 bool read_file(const string &path, std::vector<uint8_t> &out)
 {
@@ -169,54 +178,14 @@ bool read_file(const string &path, std::vector<uint8_t> &out)
 	return ok;
 }
 
-// The one place a pattern is at, or npos
-size_t find_once(const std::vector<uint8_t> &data, const std::vector<uint8_t> &what)
-{
-	const auto a = std::search(data.begin(), data.end(), what.begin(), what.end());
-	if (a == data.end() || std::search(a + 1, data.end(), what.begin(), what.end()) != data.end()) return string::npos;
-	return size_t(a - data.begin());
-}
-
-bool patch(std::vector<uint8_t> &pin, const pf_program &p, string &error)
-{
-	// str r2,[r4]; b; subs r3,#1; beq; ldr r1,[r4]; lsls r1,r1,#1; bpl: go, then wait for bit 30
-	const size_t wait = find_once(pin, { 0x22,0x60, 0x01,0xe0, 0x01,0x3b, 0x02,0xd0, 0x21,0x68, 0x49,0x00, 0xfa,0xd5 });
-	// movw/movt r3,#100000; mov r1,r0; b; subs; beq; ldr r4,[r1]; lsls; bpl: a packet's answer is collected (two routines
-	// have it), which another routine has sent off
-	const std::vector<uint8_t> collect = { 0x48,0xf2,0xa0,0x63, 0xc0,0xf2,0x01,0x03, 0x01,0x46, 0x01,0xe0, 0x01,0x3b, 0x02,0xd0, 0x0c,0x68, 0x62,0x00, 0xfa,0xd5 };
-	size_t collects = 0;
-	// mov r1,r0; mov ip,r7; movs r7,#223; svc 0; mov r7,ip; six nops
-	const uint8_t take[] = { 0x01,0x46, 0xbc,0x46, uint8_t(NR_TRANSFER),0x27, 0x00,0xdf, 0x67,0x46, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf };
-	static_assert(sizeof(take) == 22);
-	for (auto i = pin.begin(); (i = std::search(i, pin.end(), collect.begin(), collect.end())) != pin.end(); collects++) i = std::copy(std::begin(take), std::end(take), i);
-	// the matrix read's first instructions after its literal load
-	const size_t matrix = find_once(pin, { 0x2d,0xe9,0xf0,0x0f, 0xa2,0xb0, 0x19,0x7c });
-	// str r6,[r0]; movw/movt r3,#100000; b; subs; beq; ldr; lsls; bpl: the firmware version, asked once at power-up
-	const size_t version = find_once(pin, { 0x06,0x60, 0x48,0xf2,0xa0,0x63, 0xc0,0xf2,0x01,0x03, 0x01,0xe0, 0x01,0x3b, 0x02,0xd0, 0x02,0x68, 0x52,0x00, 0xfa,0xd5 });
-	if (wait == string::npos || version == string::npos || collects != 2 || matrix == string::npos || matrix < 2) { error = "the program's board transfer or cabinet switch code is not where it is looked for"; return false; }
-	// str r2,[r4]; mov ip,r7; movs r7,#223; svc 0; mov r7,ip; nop; nop
-	const uint8_t call[] = { 0x22,0x60, 0xbc,0x46, uint8_t(NR_TRANSFER),0x27, 0x00,0xdf, 0x67,0x46, 0x00,0xbf, 0x00,0xbf };
-	std::copy(std::begin(call), std::end(call), pin.begin() + long(wait));
-	// the same, with r0 kept: str r6,[r0]; push {r0}; ...; pop {r0}
-	const uint8_t ask[] = { 0x06,0x60, 0x01,0xb4, 0xbc,0x46, uint8_t(NR_TRANSFER),0x27, 0x00,0xdf, 0x67,0x46, 0x01,0xbc, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf };
-	std::copy(std::begin(ask), std::end(ask), pin.begin() + long(version));
-	// movw/movt ip,#gpio_banks; ldr.w ip,[ip]; ldrh.w ip,[ip,#CABINET]; strh.w ip,[r0]; bx lr
-	const auto mov = [](bool top, uint32_t v) {
-		const uint16_t a = uint16_t((top ? 0xf2c0 : 0xf240) | ((v >> 11 & 1) << 10) | (v >> 12 & 15)), b = uint16_t(((v >> 8 & 7) << 12) | (12 << 8) | (v & 255));
-		return std::pair<uint16_t, uint16_t>(a, b);
-	};
-	const auto lo = mov(false, p.gpio_banks & 0xffff), hi = mov(true, p.gpio_banks >> 16);
-	const uint16_t stub[] = { lo.first, lo.second, hi.first, hi.second, 0xf8dc, 0xc000, 0xf8bc, uint16_t(0xc000 | CABINET), 0xf8a0, 0xc000, 0x4770 };
-	std::memcpy(pin.data() + matrix - 2, stub, sizeof(stub));
-	return true;
-}
-
 // ---------------------------------------------------------------- the child: the stage, then the program
 
 struct plan
 {
 	string set, stage, level;
-	std::vector<uint8_t> pin;     // the changed program
+	const cgc_game *game = nullptr;
+	std::vector<uint8_t> program; // changed for this run
+	std::vector<uint32_t> calls;
 	int sock = -1, in = -1, out = -1;
 };
 
@@ -242,37 +211,48 @@ struct plan
 	if (mount("none", "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) fail("make / private");
 	if (mount("cgc", p.stage.c_str(), "tmpfs", MS_NOSUID, "size=64m,mode=0755") != 0) fail("tmpfs");
 	std::error_code ec;
-	const string root = p.set + "/root";
+	const string root = p.set + "/root", program = p.game->program(), home = program.substr(0, program.rfind('/'));
+	const auto bind = [&](const string &from, const string &to) { if (mount(from.c_str(), to.c_str(), nullptr, MS_BIND, nullptr) != 0) fail("bind " + from); };
 	for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
 		const string from = it->path().string(), to = p.stage + from.substr(root.size());
-		if (it->is_directory()) { fs::create_directories(to, ec); continue; }
+		if (it->is_directory()) {
+			fs::create_directories(to, ec);
+			if (p.game->data_folders() && it->path().parent_path() == root + home) { // a folder of data: as it is, and read only
+				bind(from, to);
+				struct statvfs v;
+				unsigned long keep = 0;
+				if (statvfs(to.c_str(), &v) == 0)
+					keep = (v.f_flag & ST_NOSUID ? (unsigned long)MS_NOSUID : 0ul) | (v.f_flag & ST_NODEV ? (unsigned long)MS_NODEV : 0ul) | (v.f_flag & ST_NOEXEC ? (unsigned long)MS_NOEXEC : 0ul)
+						| (v.f_flag & ST_NOATIME ? (unsigned long)MS_NOATIME : 0ul) | (v.f_flag & ST_NODIRATIME ? (unsigned long)MS_NODIRATIME : 0ul) | (v.f_flag & ST_RELATIME ? (unsigned long)MS_RELATIME : 0ul);
+				if (mount(nullptr, to.c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | keep, nullptr) != 0) fail("make read only " + from);
+				it.disable_recursion_pending();
+			}
+			continue;
+		}
 		fs::create_directories(fs::path(to).parent_path(), ec);
-		if (from.substr(root.size()) == "/home/ubuntu/pin/pin") { put(to, p.pin.data(), p.pin.size(), 0755); continue; }
+		if (from.substr(root.size()) == program) { put(to, p.program.data(), p.program.size(), 0755); continue; }
 		if (it->file_size() <= COPY_LIMIT) {
 			std::vector<uint8_t> data;
 			if (!read_file(from, data)) fail(from);
 			put(to, data.data(), data.size(), 0755);
 		} else {
 			text(to, "");
-			if (mount(from.c_str(), to.c_str(), nullptr, MS_BIND, nullptr) != 0) fail("bind " + from);
+			bind(from, to);
 		}
 	}
 	if (ec) { errno = ec.value(); fail(root); }
 	put(p.stage + "/libcgcalign.so", cgc_align_so, sizeof(cgc_align_so), 0755);
-	for (const char *d : { "/dev", "/proc", "/tmp", "/var", "/sys/class/uio/uio0/maps/map0", "/sys/class/uio/uio0/maps/map1" })
-		fs::create_directories(p.stage + d, ec);
-	const string maps = p.stage + "/sys/class/uio/uio0/maps/";
-	text(maps + "map0/addr", "0x4a300000\n");
-	text(maps + "map0/size", "0x80000\n");
-	text(maps + "map1/addr", "0x9c940000\n");
-	text(maps + "map1/size", "0x40000\n");
-	text(p.stage + "/sys/class/uio/uio0/name", "pruss_evt0\n");
+	for (const char *d : { "/dev", "/proc", "/tmp", "/var" }) fs::create_directories(p.stage + d, ec);
+	p.game->stage([&](const string &path, const string &what) {
+		fs::create_directories(fs::path(p.stage + path).parent_path(), ec);
+		text(p.stage + path, what);
+	});
 	for (const char *d : { "/dev/null", "/dev/zero", "/dev/urandom" }) {
 		text(p.stage + d, "");
-		if (mount(d, (p.stage + d).c_str(), nullptr, MS_BIND, nullptr) != 0) fail(d);
+		bind(d, p.stage + d);
 	}
 	if (mount("/proc", (p.stage + "/proc").c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) fail("bind /proc");
-	if (chroot(p.stage.c_str()) != 0 || chdir("/home/ubuntu/pin") != 0) fail("chroot");
+	if (chroot(p.stage.c_str()) != 0 || chdir(home.c_str()) != 0) fail("chroot");
 	const rlimit files = { 4096, 4096 };
 	setrlimit(RLIMIT_NOFILE, &files);
 
@@ -285,7 +265,7 @@ struct plan
 	jump(BPF_JEQ, AUDIT_ARCH_ARM, 1, 0);
 	stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 	stmt(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr));
-	on(NR_TRANSFER, SECCOMP_RET_USER_NOTIF);
+	for (const uint32_t nr : p.calls) on(nr, SECCOMP_RET_USER_NOTIF);
 	on(5, SECCOMP_RET_USER_NOTIF);            // open
 	on(322, SECCOMP_RET_USER_NOTIF);          // openat
 	// a user may set neither a real-time policy nor the clock; the machine's program is root and may
@@ -320,34 +300,15 @@ struct plan
 	dup2(p.in, 0);
 	dup2(p.out, 1);
 	for (int fd = 3; fd < 64; fd++) close(fd);
-	char *const env[] = { const_cast<char *>("HOME=/home/ubuntu"), const_cast<char *>("PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"),
-		const_cast<char *>("TERM=linux"), const_cast<char *>("SHELL=/bin/sh"), const_cast<char *>("USER=root"), const_cast<char *>("SDL_AUDIODRIVER=dsp"),
-		const_cast<char *>("LD_PRELOAD=/libcgcalign.so"), nullptr };
-	char *const argv[] = { const_cast<char *>("/home/ubuntu/pin/pin"), p.level.empty() ? nullptr : const_cast<char *>(p.level.c_str()), nullptr };
-	execve(argv[0], argv, env);
-	fail("exec pin");
+	std::vector<string> env = p.game->environment();
+	for (const char *e : { "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", "TERM=linux", "SHELL=/bin/sh", "USER=root", "LD_PRELOAD=/libcgcalign.so" }) env.push_back(e);
+	std::vector<char *> envp;
+	for (string &e : env) envp.push_back(e.data());
+	envp.push_back(nullptr);
+	char *const argv[] = { const_cast<char *>(program.c_str()), p.level.empty() ? nullptr : const_cast<char *>(p.level.c_str()), nullptr };
+	execve(argv[0], argv, envp.data());
+	fail("exec " + program);
 	_exit(111);
-}
-
-int memory_file(const char *name, uint64_t size)
-{
-	const int fd = int(syscall(SYS_memfd_create, name, MFD_CLOEXEC));
-	if (fd < 0 || ftruncate(fd, off_t(size)) != 0) { std::perror(name); std::exit(1); }
-	return fd;
-}
-
-// Where the program has the PRU's memory: the mapping of ours that `inside` is in
-uint32_t mapping_of(pid_t pid, uint32_t inside)
-{
-	FILE *f = std::fopen(("/proc/" + std::to_string(pid) + "/maps").c_str(), "r");
-	char line[512];
-	uint32_t found = 0;
-	while (f && !found && std::fgets(line, sizeof(line), f)) {
-		unsigned long from = 0, to = 0, offset = 0;
-		if (std::sscanf(line, "%lx-%lx %*s %lx", &from, &to, &offset) == 3 && inside >= from && inside < to && std::strstr(line, "memfd:pruss")) found = uint32_t(from - offset);
-	}
-	if (f) std::fclose(f);
-	return found;
 }
 
 struct press { uint64_t at; int index; bool closed; };
@@ -357,24 +318,29 @@ struct press { uint64_t at; int index; bool closed; };
 int main(int argc, char **argv)
 {
 	g_t0 = mono();
-	if (argc < 3 || string(argv[1]) != "pulpf") { std::fprintf(stderr, "usage: cgc-run pulpf <set folder> [block=] [log=] [fram=] [seconds=] [level=] [models=all] [press=s:index:ms[:gap:times]]\n"); return 2; }
+	const string kind = argc >= 3 ? argv[1] : "";
+	std::vector<string> options;
+	for (int i = 3; i < argc; i++) options.push_back(argv[i]);
+	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : nullptr;
+	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
 	plan p;
 	p.set = argv[2];
-	string block_path, log_path, fram_path, dump_path;
+	p.game = machine.get();
+	p.calls = machine->calls();
+	string block_path, dumb_path, log_path, fram_path, dump_path;
 	double seconds = 0;
-	bool all_models = false;
 	std::vector<press> presses;
 	for (int i = 3; i < argc; i++) {
 		const string a = argv[i];
 		const size_t eq = a.find('=');
 		const string key = a.substr(0, eq), value = eq == string::npos ? "" : a.substr(eq + 1);
 		if (key == "block") block_path = value;
+		else if (key == "dumb") dumb_path = value;
 		else if (key == "log") log_path = value;
 		else if (key == "fram") fram_path = value;
 		else if (key == "seconds") seconds = std::atof(value.c_str());
 		else if (key == "dump") dump_path = value;
 		else if (key == "level") p.level = value;
-		else if (key == "models") all_models = value == "all";
 		else if (key == "press") {
 			double at = 0, ms = 100, gap = 0; int index = -1, times = 1;
 			if (std::sscanf(value.c_str(), "%lf:%d:%lf:%lf:%d", &at, &index, &ms, &gap, &times) < 2) continue;
@@ -401,25 +367,18 @@ int main(int argc, char **argv)
 
 	// the program, changed for this run
 	string error;
-	const pf_program *program = nullptr;
-	if (!read_file(p.set + "/root/home/ubuntu/pin/pin", p.pin)) error = "the set has no root/home/ubuntu/pin/pin";
-	else {
-		b.program_crc = pf_crc32(p.pin.data(), p.pin.size());
-		program = pf_program_for(b.program_crc);
-		if (!program) error = "the game program is not a Pulp Fiction release this knows";
-		else patch(p.pin, *program, error);
-	}
+	const string program = machine->program();
+	if (!read_file(p.set + "/root" + program, p.program)) error = "the set has no root" + program;
+	else machine->change(p.program, error);
+	const uint32_t fram_size = machine->fram_size();
 	std::vector<uint8_t> fram;
-	if (!fram_path.empty() && read_file(fram_path, fram) && fram.size() == b.FRAM) { std::memcpy(b.fram, fram.data(), b.FRAM); b.fram_valid = 1; }
+	if (!fram_path.empty() && read_file(fram_path, fram) && fram.size() == fram_size) { std::memcpy(b.fram, fram.data(), fram_size); b.fram_valid = 1; }
 
-	const int pruss_fd = memory_file("pruss", PRUSS_SIZE), gpio_fd = memory_file("mem", PHYS_SIZE), dumb_fd = memory_file("dumb", DUMB_SIZE), out_fd = memory_file("out", 0);
+	const int mem_fd = g_physical = memory_file("mem", PHYS_SIZE), out_fd = memory_file("out", 0);
+	const int dumb_fd = dumb_path.empty() ? memory_file("dumb", b.DUMB_SIZE) : open(dumb_path.c_str(), O_RDWR | O_CLOEXEC);
+	if (dumb_fd < 0) { std::perror(dumb_path.c_str()); return 1; }
 	fcntl(out_fd, F_SETFL, O_APPEND);         // so that it can be cut (keep_small)
-	uint8_t *const pruss = static_cast<uint8_t *>(mmap(nullptr, PRUSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, pruss_fd, 0));
-	uint8_t *const gpio = static_cast<uint8_t *>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gpio_fd, GPIO0));
 	const int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-	if (pruss == MAP_FAILED || gpio == MAP_FAILED) { std::perror("mmap"); return 1; }
-	const uint32_t pruss_v2 = 0x4e82a900;     // the interrupt controller's revision: an AM335x's PRUSS
-	std::memcpy(pruss + 0x20000, &pruss_v2, 4);
 
 	int sock[2], in[2];
 	char stage[] = "/tmp/cgc-run.XXXXXX";
@@ -440,7 +399,7 @@ int main(int argc, char **argv)
 	signal(SIGTERM, [](int) { g_stop = 1; });
 	signal(SIGINT, [](int) { g_stop = 1; });
 	g_log.open(log_path);
-	say("cgc-run: Pulp Fiction %s from %s, process %d", program ? program->version : "?", p.set.c_str(), int(game));
+	say("cgc-run: %s from %s, process %d", machine->title(), p.set.c_str(), int(game));
 
 	int listener = -1;
 	if (error.empty() && game > 0) {
@@ -462,6 +421,11 @@ int main(int argc, char **argv)
 	cgc_memory memory;
 	memory.attach(game);
 	cgc_devices devices(memory);
+	size_t press_at = 0;
+	cgc_run run = { b, memory, devices, game, [&](uint64_t now) {
+		for (; press_at < presses.size() && presses[press_at].at <= now && machine->press(presses[press_at].index, presses[press_at].closed); press_at++)
+			say("press: switch %d (%s) %s", presses[press_at].index, machine->switch_name(presses[press_at].index).c_str(), presses[press_at].closed ? "closed" : "open");
+	} };
 	if (error.empty()) {
 		say("start: the stage is made (%.0f ms)", double(mono() - g_t0) / 1e6);
 		cgc_devices::config cfg;
@@ -472,47 +436,13 @@ int main(int argc, char **argv)
 		clock_gettime(CLOCK_REALTIME, &wall);
 		cfg.wall_base_ns = uint64_t(wall.tv_sec) * 1000000000ull + uint64_t(wall.tv_nsec);
 		devices.start(cfg);
-		devices.pf_set_program(*program);
-		devices.pf_set_models(true, all_models, all_models);
-		if (b.fram_valid) std::memcpy(devices.pf_fram().data(), b.fram, b.FRAM);
-		for (const int i : { 0, 5, 6, 7, 8, 9, 10, 28, 32, 33, 34, 35, 67 }) devices.pf_set_switch_index(i, true); // empty, the door shut (VPMU's pf_rest)
-		if (all_models) devices.pf_set_trough(4);
 		b.game_pid = game;
+		machine->start(run);
 	}
-	const auto cabinet = [&] {                 // as the matrix function leaves them: 0 is closed
-		uint16_t v = 0xffff;
-		for (int i = 0; i < 16; i++) if (devices.pf_switch_index_closed(64 + i)) v = uint16_t(v & ~(1u << i));
-		std::memcpy(gpio + CABINET, &v, 2);
-	};
-	uint64_t came_on[39 * 8] = {};
-	uint8_t raw[39] = {};
-	const auto publish = [&](uint64_t at) {
-		uint8_t image[39];
-		for (int n = 0; n < 39; n++) {
-			const uint8_t is = devices.pf_outputs()[n];
-			image[n] = is;
-			for (int k = 0; k < 8; k++) {
-				uint64_t &on = came_on[8 * n + k];
-				if (is & ~raw[n] & (1 << k)) on = at + 1;
-				else if (!(is & (1 << k)) && on && at < on + b.HOLD) image[n] |= uint8_t(1 << k);
-			}
-			raw[n] = is;
-		}
-		b.out_seq.fetch_add(1, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
-		std::memcpy(b.image, image, 39);
-		std::memcpy(b.bbox, devices.pf_bbox(), 3);
-		for (int n = 0; n < 5; n++) std::memcpy(b.pwm + 16 * n, devices.pf_pwm(n), 16);
-		for (uint32_t n = 0; n < b.LEVELS; n++) b.levels[n] = devices.pf_lamp_level(int(n));
-		for (int d = 1; d <= 5; d++) std::memcpy(b.digits[d], devices.pf_digits(d), 28);
-		for (int n = 0; n < 80; n++) b.closed[n] = devices.pf_switch_index_closed(n) ? 1 : 0;
-		b.briefcase = devices.pf_briefcase_position();
-		b.out_seq.fetch_add(1, std::memory_order_release);
-	};
 	const auto publish_fram = [&] {
-		if (std::memcmp(b.fram, devices.pf_fram().data(), b.FRAM) == 0 && b.fram_valid) return;
+		if (b.fram_valid && std::memcmp(b.fram, machine->fram(), fram_size) == 0) return;
 		b.fram_seq.fetch_add(1);
-		std::memcpy(b.fram, devices.pf_fram().data(), b.FRAM);
+		std::memcpy(b.fram, machine->fram(), fram_size);
 		b.fram_valid = 1;
 		b.fram_seq.fetch_add(1);
 	};
@@ -530,7 +460,7 @@ int main(int argc, char **argv)
 			b.audio_head.store(head, std::memory_order_release);
 		}
 	};
-	if (error.empty()) { cabinet(); publish(0); publish_fram(); }
+	if (error.empty()) publish_fram();
 
 	seccomp_notif_sizes sizes = {};
 	syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes);
@@ -539,10 +469,8 @@ int main(int argc, char **argv)
 	int next_fd = 0;
 	struct waiting { uint64_t due, id; bool again; int32_t result; uint32_t fd, buf, len; };
 	std::vector<waiting> waits;
-	size_t press_at = 0;
-	const uint8_t *mailbox = pruss + MAILBOX;
-	uint64_t next_slow = 0, next_stats = 0, busy = 0, worst = 0, last_transfer = 0, longest_gap = 0;
-	uint64_t transfers = 0, calls = 0, slow_answers = 0;
+	uint64_t next_slow = 0, next_stats = 0, busy = 0, worst = 0, last_packet = 0, longest_gap = 0;
+	uint64_t packets = 0, calls = 0, slow_answers = 0;
 	const auto answer = [&](uint64_t id, int64_t value) {
 		std::fill(resp_buf.begin(), resp_buf.end(), 0);
 		seccomp_notif_resp &r = *reinterpret_cast<seccomp_notif_resp *>(resp_buf.data());
@@ -586,9 +514,9 @@ int main(int argc, char **argv)
 		}
 		if (now >= next_stats) {
 			const string kept = keep_small(out_fd, game);
-			if (next_stats) say("stats: %llu transfers, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between transfers %.1f ms; sound %.1f s so far; the program printed %s",
-				(unsigned long long)transfers, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / 48000, kept.c_str());
-			transfers = calls = busy = worst = longest_gap = slow_answers = 0;
+			if (next_stats) say("stats: %llu packets, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between packets %.1f ms; sound %.1f s so far; the program printed %s",
+				(unsigned long long)packets, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / 48000, kept.c_str());
+			packets = calls = busy = worst = longest_gap = slow_answers = 0;
 			next_stats = now + 10000000000ull;
 		}
 		now = mono() - g_t0;
@@ -602,50 +530,26 @@ int main(int argc, char **argv)
 		const seccomp_notif &n = *reinterpret_cast<const seccomp_notif *>(req_buf.data());
 		const uint32_t nr = uint32_t(n.data.nr), a0 = uint32_t(n.data.args[0]), a1 = uint32_t(n.data.args[1]), a2 = uint32_t(n.data.args[2]);
 		now = mono() - g_t0;
-		if (nr == NR_TRANSFER) {
-			uint32_t base = 0, word = 0;
-			if (!memory.shared() && memory.read32(program->pru_base, base) && base) {
-				const uint32_t map = mapping_of(game, base);
-				say("start: the program's first transfer; the PRU's memory is at 0x%08x, the mailbox 0x%x into it", map, base + MAILBOX - map);
-				if (!map) { why = "the PRU's memory is not where the program has it"; break; }
-				memory.share(map, pruss, PRUSS_SIZE);
-				mailbox = pruss + (base + MAILBOX - map);
-				b.status.store(b.RUNNING, std::memory_order_release);
-			}
-			std::memcpy(&word, mailbox, 4);
-			const bool packet = (word & 0xffff) == 41;
-			if (packet) {
-				// the host's switch changes, at most one a switch for a packet: the program sees both edges of a tap
-				bool changed[80] = {}, cab = false;
-				const auto set = [&](int index, bool closed) {
-					if (index < 0 || index >= 80) return true;
-					if (changed[index]) return false;
-					changed[index] = devices.pf_switch_index_closed(index) != closed;
-					devices.pf_set_switch_index(index, closed);
-					cab |= index >= 64;
-					return true;
-				};
-				uint32_t tail = b.sw_tail.load(std::memory_order_relaxed);
-				while (tail != b.sw_head.load(std::memory_order_acquire) && set(b.sw_ring[tail % b.SWITCH_RING] & 0xff, (b.sw_ring[tail % b.SWITCH_RING] >> 8) != 0)) tail++;
-				b.sw_tail.store(tail, std::memory_order_release);
-				for (; press_at < presses.size() && presses[press_at].at <= now && set(presses[press_at].index, presses[press_at].closed); press_at++)
-					say("press: switch %d (%s) %s", presses[press_at].index, devices.pf_switch_name(presses[press_at].index).c_str(), presses[press_at].closed ? "closed" : "open");
-				if (cab) cabinet();
-			}
-			devices.pf_poll(now);
+		if (std::find(p.calls.begin(), p.calls.end(), nr) != p.calls.end()) {
+			int64_t result = 0;
+			bool packet = false;
+			if (!machine->call(nr, a0, a1, a2, now, result, packet, why)) break;
 			memory.flush();
-			answer(n.id, 0);
-			if (packet) { publish(now); b.packets.fetch_add(1, std::memory_order_relaxed); }
-			transfers++;
-			if (last_transfer) longest_gap = std::max(longest_gap, now - last_transfer);
-			last_transfer = now;
+			answer(n.id, result);
+			machine->after_call();
+			if (packet) {
+				b.packets.fetch_add(1, std::memory_order_relaxed);
+				packets++;
+				if (last_packet) longest_gap = std::max(longest_gap, now - last_packet);
+				last_packet = now;
+			} else calls++;
 		} else if (nr == 5 || nr == 322) {
 			string path;
 			if (!memory.read_string(nr == 5 ? a0 : a1, path) || path.rfind("/dev/", 0) != 0 || path == "/dev/null" || path == "/dev/zero" || path == "/dev/urandom") { pass(n.id); continue; }
 			const cgc_devices::kind k = devices.kind_for_path(path);
-			int fd = -1;
-			if (path == "/dev/mem") fd = gpio_fd;
-			else if (k == cgc_devices::kind::uio) fd = pruss_fd;
+			int fd = machine->device(path, k);
+			if (fd >= 0) {}
+			else if (path == "/dev/mem") fd = mem_fd;
 			else if (k == cgc_devices::kind::drm) fd = dumb_fd;
 			else if (k == cgc_devices::kind::oss_dsp || k == cgc_devices::kind::pf_spi || k == cgc_devices::kind::rtc) fd = null_fd;
 			if (fd < 0) { say("open %s: no such device", path.c_str()); answer(n.id, -ENOENT); continue; }
@@ -671,6 +575,7 @@ int main(int argc, char **argv)
 			else if (nr == 4) r = devices.write(h, a1, a2, now, due, note);
 			else if (nr == 3) r = devices.read(h, a1, a2, now, due, note);
 			memory.flush();
+			if (nr == 54 && h.type == cgc_devices::kind::drm && r == 0) machine->after_ioctl(a1, a2);
 			if (!note.empty()) g_log.line(note);
 			calls++;
 			if (r == cgc_devices::WAIT) waits.push_back({ due, n.id, true, 0, a0, a1, a2 });
@@ -690,14 +595,14 @@ int main(int argc, char **argv)
 		if (!dump_path.empty()) {              // dump=<folder>: the program's own logs and its three pictures
 			std::error_code ec;
 			for (const char *n : { "z4.log", "score.log" }) fs::copy_file("/proc/" + std::to_string(game) + "/root/tmp/" + n, dump_path + "/" + n, fs::copy_options::overwrite_existing, ec);
-			std::vector<uint8_t> picture(1280 * 768 * 2);
+			std::vector<uint8_t> picture(1280 * 768 * (b.picture.bpp == 32 ? 4 : 2));
 			for (int n = 1; n <= 3; n++)
 				if (pread(dumb_fd, picture.data(), picture.size(), off_t(n) << 24) == ssize_t(picture.size()))
-					if (FILE *f = std::fopen((dump_path + "/picture" + std::to_string(n) + ".rgb565").c_str(), "wb")) { std::fwrite(picture.data(), 1, picture.size(), f); std::fclose(f); }
+					if (FILE *f = std::fopen((dump_path + "/picture" + std::to_string(n) + ".raw").c_str(), "wb")) { std::fwrite(picture.data(), 1, picture.size(), f); std::fclose(f); }
 		}
-		if (!ended) g_log.line(devices.pf_summary());
+		if (!ended) g_log.line(machine->summary());
 		if (!ended) { rusage u; kill(game, SIGKILL); wait4(game, &status, 0, &u); say("the program used %.1f s of processor time in %.1f s", double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, double(mono() - g_t0) / 1e9); }
-		if (!fram_path.empty()) if (FILE *f = std::fopen(fram_path.c_str(), "wb")) { std::fwrite(b.fram, 1, b.FRAM, f); std::fclose(f); }
+		if (!fram_path.empty()) if (FILE *f = std::fopen(fram_path.c_str(), "wb")) { std::fwrite(b.fram, 1, fram_size, f); std::fclose(f); }
 	} else if (game > 0) { kill(game, SIGKILL); waitpid(game, &status, 0); }
 	b.game_pid = 0;
 	struct stat st;

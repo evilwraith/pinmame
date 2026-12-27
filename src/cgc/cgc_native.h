@@ -12,8 +12,10 @@
 
 struct cgc_native_block
 {
-	static constexpr uint32_t MAGIC = 0x43474333; // "CGC3": the layout's version
-	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 8192, AUDIO_FRAMES = 48000, LEVELS = 146;
+	static constexpr uint64_t DUMB_SIZE = 64ull << 24; // the DRM buffers, each at its handle << 24
+	static constexpr uint32_t MAGIC = 0x43474334; // "CGC4": the layout's version
+	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 32768, AUDIO_FRAMES = 48000, LEVELS = 146,
+		WATCHES = 256, WATCH_SIZE = 0x1b;
 	static constexpr uint64_t HOLD = 34000000; // ns, two frames of a host at 60 a second: some coil pulses are 2 ms
 	enum : uint32_t { STARTING = 0, RUNNING = 1, STOPPED = 2 };
 
@@ -25,7 +27,7 @@ struct cgc_native_block
 	uint32_t program_crc;              // cgc_pf_program.h
 	char reason[256];                  // with STOPPED
 
-	// the outputs, written between two increments of out_seq (odd: being written)
+	// Pulp Fiction's outputs, written between two increments of out_seq (odd: being written)
 	std::atomic<uint32_t> out_seq;
 	uint8_t image[39];                 // with each output held on for HOLD from the moment it came on
 	uint8_t bbox[3], pwm[80], levels[LEVELS];
@@ -41,10 +43,21 @@ struct cgc_native_block
 	std::atomic<uint32_t> audio_rate, audio_head, audio_tail;
 	int16_t audio[2 * AUDIO_FRAMES];
 
+	// the WPC remakes' switches, host to helper: the matrix's columns and the two system banks, raw (cgc_public.h)
+	std::atomic<uint8_t> matrix[8], system[2];
+	// ... and their outputs: the emulator's emuio, a copy a packet (about 1050 a second), the newest at watch_head - 1
+	uint32_t watched;                  // its address in the program
+	std::atomic<uint32_t> watch_head;
+	uint8_t watch[WATCHES][WATCH_SIZE];
+	// ... and the picture last shown: a buffer in the memory given as the helper's dumb=, at handle << 24
+	struct shown { uint32_t handle, width, height, pitch, bpp; };
+	std::atomic<uint32_t> pictures, picture_seq; // how many so far; odd: `picture` is being written
+	shown picture;
+
 	// the FRAM: the host's before the start (fram_valid), the helper's from there on
 	uint32_t fram_valid;
 	std::atomic<uint32_t> fram_seq;
-	uint8_t fram[FRAM];
+	uint8_t fram[FRAM];                // Pulp Fiction's is the first 8 KB
 
 	template <typename F> void read_outputs(F f) const
 	{

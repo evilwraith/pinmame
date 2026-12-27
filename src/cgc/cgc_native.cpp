@@ -1,23 +1,26 @@
 // license:BSD-3-Clause
 
-/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c calls (cgc_public.h), answered from
-   the block shared with the helper process that runs the game program (cgc_run.cpp, cgc_native.h).
+/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c and cgcwpc.c call (cgc_public.h),
+   answered from the block shared with the helper process that runs the game program (cgc_run.cpp, cgc_native.h).
 
    VPMU, where the driver and the board model come from, emulates the ARM the program is for and implements
    these functions in cgc_pinmame.cpp. Here the program runs as the native process it is, at the time of the
-   wall clock: pf_pinmame_run() has nothing to run, and what the host is late with is late for the game. */
+   wall clock: pf_pinmame_run() and wpc_pinmame_run() have nothing to run, and what the host is late with is late for the game. */
 
 #include "cgc_native.h"
 #include "cgc_pf_program.h"
 #include "cgc_public.h"
 #include "cgc_native_public.h"
+#include "cgc_unpack.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -60,11 +63,20 @@ struct machine
 	const pf_program *program = nullptr;
 	string ended;        // why the helper ended, once it has
 	string names[PF_SWITCHES];
+	// the WPC remakes: how far emuio's copies are handed out (next_watch), and the picture's band (looked_at)
+	uint32_t watch_tail = 0, watch_low = 0, watch_looks = 0;
+	unsigned char watch[cgc_native_block::WATCH_SIZE] = {};
+	unsigned char *dumb = nullptr;
+	uint32_t pictures = 0, shown = 0;
+	cgc_native_block::shown picture = {};
+	std::vector<unsigned char> band;
 };
 
 machine g;
 string g_error; // why the last machine did not start, or stopped by itself (cgc_native_error)
-std::atomic<bool> g_starting; // the host's setup progress (cgc_native_loading)
+std::atomic<int> g_starting;       // the host's setup progress (cgc_native_loading): 1 unpacking, 2 starting
+std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
+unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
 std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
@@ -149,62 +161,84 @@ void end_helper()
 	reap_ended();
 }
 
-} // anonymous namespace
-
-void cgc_pinmame_set_log(void (*sink)(const char *line)) { g_log_sink = sink; }
-
-int pf_pinmame_start(const cgc_file *files, unsigned count, const char *set, const unsigned char *fram,
-                     unsigned fram_size, char *error, unsigned error_size)
+/* Starts the helper on a set and waits until the program talks to its controller board. `set` is a folder, or a zip
+   whose files are first unpacked into the folder of its name; `prepare` fills in what is the machine's own of
+   the block. 0, with the reason in g_error */
+int launch(const char *kind, const string &found, const std::vector<string> &options, bool pictures, const unsigned char *fram, unsigned fram_size,
+           unsigned fram_wanted, const pf_program *program, const std::function<void (cgc_native_block &)> &prepare)
 {
-	cgc_pinmame_stop();
-	g_error.clear();
-	g_over = false;
-	struct starting { starting() { g_starting = true; } ~starting() { g_starting = false; } } const while_here;
-	const auto fail = [&](const string &why) { g_error = why; snprintf(error, error_size, "%s", why.c_str()); return 0; };
+	g_starting = 2;
+	struct done { ~done() { g_starting = 0; } } const when_done;
+	const auto fail = [&](const string &why) { g_error = why; return 0; };
 	struct stat st;
 	const string helper = helper_path();
 	if (access(helper.c_str(), X_OK) != 0) return fail("cgc-run is not beside libpinmame");
-	if (stat(set, &st) != 0 || !S_ISDIR(st.st_mode)) return fail(string("the set must be a folder here, not a zip: ") + set);
+	string set = found;
+	if (stat(set.c_str(), &st) != 0) return fail("the set cannot be read: " + set);
+	if (!S_ISDIR(st.st_mode)) {
+		if (set.size() < 5 || set.compare(set.size() - 4, 4, ".zip") != 0) return fail("the set is neither a folder nor a zip: " + set);
+		set.resize(set.size() - 4);
+		say("unpacking %s", found.c_str());
+		g_unpacked = g_unpack_all = 0;
+		g_starting = 1;
+		string error;
+		timespec a, b;
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		if (!cgc_unpack(found, set, [](uint64_t n, uint64_t all) { g_unpacked = uint32_t(n >> 20); g_unpack_all = uint32_t(all >> 20); }, error)) return fail(error);
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		g_starting = 2;
+		say("unpacked into %s, %u MB in %.1f s; the zip is not needed any more", set.c_str(), g_unpack_all.load(), double(b.tv_sec - a.tv_sec) + double(b.tv_nsec - a.tv_nsec) / 1e9);
+	}
 
-	const pf_program *program = nullptr;
-	for (unsigned i = 0; i < count; i++)
-		if (!strcmp(files[i].path, "/home/ubuntu/pin/pin")) program = pf_program_for(pf_crc32(files[i].data, size_t(files[i].size)));
-	if (!program) return fail("the game program is not a Pulp Fiction release this knows");
-
-	const int fd = memfd_create("cgc-block", MFD_CLOEXEC);
+	const int fd = memfd_create("cgc-block", MFD_CLOEXEC), dumb = pictures ? memfd_create("cgc-dumb", MFD_CLOEXEC) : -1;
 	void *const at = fd >= 0 && ftruncate(fd, sizeof(cgc_native_block)) == 0
 		? mmap(nullptr, sizeof(cgc_native_block), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
-	if (at == MAP_FAILED) { if (fd >= 0) close(fd); return fail("no memory to share with cgc-run"); }
+	void *const pixels = dumb >= 0 && ftruncate(dumb, off_t(cgc_native_block::DUMB_SIZE)) == 0
+		? mmap(nullptr, cgc_native_block::DUMB_SIZE, PROT_READ, MAP_SHARED, dumb, 0) : MAP_FAILED;
+	const auto close_both = [&] { if (fd >= 0) close(fd); if (dumb >= 0) close(dumb); };
+	const auto unmap = [&] { if (at != MAP_FAILED) munmap(at, sizeof(cgc_native_block)); if (pixels != MAP_FAILED) munmap(pixels, cgc_native_block::DUMB_SIZE); };
+	if (at == MAP_FAILED || (pictures && pixels == MAP_FAILED)) { close_both(); unmap(); return fail("no memory to share with cgc-run"); }
 	cgc_native_block *const b = static_cast<cgc_native_block *>(at); // all zero: STARTING
 	b->magic = b->MAGIC;
 	b->size = sizeof(*b);
 	b->audio_rate = 48000;
 	b->briefcase = -1;
-	if (fram && fram_size == b->FRAM) { memcpy(b->fram, fram, b->FRAM); b->fram_valid = 1; }
+	if (fram && fram_size == fram_wanted) { memcpy(b->fram, fram, fram_wanted); b->fram_valid = 1; }
+	prepare(*b);
 
 	// Everything the child touches is made before the fork: between fork and exec of a program with threads only
-	// async-signal-safe calls are allowed. The block is its descriptor 3
-	const string log = log_path(set), log_arg = "log=" + log;
-	const char *const argv[] = { helper.c_str(), "pulpf", set, "block=/proc/self/fd/3", log_arg.c_str(), nullptr };
+	// async-signal-safe calls are allowed. The block is its descriptor 3, the pictures' memory 4
+	const string log = log_path(set);
+	std::vector<string> args = { helper, kind, set, "block=/proc/self/fd/3", "log=" + log };
+	if (dumb >= 0) args.push_back("dumb=/proc/self/fd/4");
+	args.insert(args.end(), options.begin(), options.end());
+	std::vector<char *> argv;
+	for (string &a : args) argv.push_back(a.data());
+	argv.push_back(nullptr);
 	const char *const envp[] = { "PATH=/usr/bin:/bin", "HOME=/tmp", getenv("CGC_LOG_DISPLAYS") ? "CGC_LOG_DISPLAYS=1" : nullptr, nullptr };
+	const int high = fcntl(fd, F_DUPFD_CLOEXEC, 10), high_dumb = dumb >= 0 ? fcntl(dumb, F_DUPFD_CLOEXEC, 10) : -1; // out of the way of 3 and 4
 	const pid_t pid = fork();
 	if (pid == 0) {
 		setsid();
 		prctl(PR_SET_PDEATHSIG, SIGTERM); // the helper goes with the emulation thread
-		if (fd == 3) fcntl(3, F_SETFD, 0); else dup2(fd, 3);
-		syscall(SYS_close_range, 4u, ~0u, 0u);
-		execve(helper.c_str(), const_cast<char *const *>(argv), const_cast<char *const *>(envp));
+		dup2(high, 3);
+		if (high_dumb >= 0) dup2(high_dumb, 4);
+		syscall(SYS_close_range, high_dumb >= 0 ? 5u : 4u, ~0u, 0u);
+		execve(argv[0], argv.data(), const_cast<char *const *>(envp));
 		_exit(127);
 	}
-	close(fd);
-	if (pid < 0) { munmap(at, sizeof(*b)); return fail(string("cgc-run does not start: ") + strerror(errno)); }
+	const int why_not = errno;
+	close_both();
+	if (high >= 0) close(high);
+	if (high_dumb >= 0) close(high_dumb);
+	if (pid < 0) { unmap(); return fail(string("cgc-run does not start: ") + strerror(why_not)); }
 	{
 		const std::lock_guard<std::mutex> lock(g_lock);
+		g = machine();
 		g.block = b;
 		g.helper = pid;
 		g.program = program;
-		g.ended.clear();
-		for (string &name : g.names) name.clear();
+		g.dumb = pictures ? static_cast<unsigned char *>(pixels) : nullptr;
 	}
 	say("cgc-run started (process %d), its log: %s", int(pid), log.c_str());
 
@@ -227,12 +261,79 @@ int pf_pinmame_start(const cgc_file *files, unsigned count, const char *set, con
 	return 1;
 }
 
+int start(char *error, unsigned error_size, const std::function<int ()> &what)
+{
+	cgc_pinmame_stop();
+	g_error.clear();
+	g_over = false;
+	const int ok = what();
+	if (!ok) snprintf(error, error_size, "%s", g_error.c_str());
+	return ok;
+}
+
+unsigned fram_out(unsigned char *dst, unsigned capacity, unsigned size)
+{
+	const cgc_native_block *const b = g.block;
+	if (!b || !b->fram_valid) return 0;
+	if (!dst || capacity < size) return size;
+	const timespec nap = { 0, 100000 };
+	for (int tries = 0; tries < 1000; tries++, nanosleep(&nap, nullptr)) {
+		const uint32_t seq = b->fram_seq.load(std::memory_order_acquire);
+		if (seq & 1) continue;
+		memcpy(dst, b->fram, size);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (b->fram_seq.load(std::memory_order_relaxed) == seq) break;
+	}
+	return size;
+}
+
+/* A remake's emuio, a copy a look. The helper takes one with each of the program's packets, about 1050 a second; the
+   driver looks once an emulated millisecond, a host's frame of them at a time. So the copies wait here, as many as
+   that needs: what was never needed over 64 looks is left out, its solenoids' bits kept in the next one */
+bool next_watch(unsigned char *dst, unsigned size)
+{
+	constexpr uint32_t N = cgc_native_block::WATCHES, SPARE = 2, LOOKS = 64;
+	cgc_native_block *const b = g.block;
+	const uint32_t waiting = b->watch_head.load(std::memory_order_acquire) - g.watch_tail;
+	uint32_t skip = 0;
+	g.watch_low = g.watch_looks ? std::min(g.watch_low, waiting) : waiting;
+	if (waiting > N / 2) { skip = waiting - 1; g.watch_looks = 0; }        // the host was away
+	else if (++g.watch_looks >= LOOKS) { skip = g.watch_low > SPARE ? g.watch_low - SPARE : 0; g.watch_looks = 0; }
+	if (waiting) {
+		unsigned char on[5] = {};
+		for (; skip; skip--, g.watch_tail++)
+			if (waiting <= N / 2) for (int i = 0; i < 5; i++) on[i] |= b->watch[g.watch_tail % N][9 + i];
+		memcpy(g.watch, b->watch[g.watch_tail++ % N], sizeof(g.watch));
+		for (int i = 0; i < 5; i++) g.watch[9 + i] |= on[i];
+	}
+	memcpy(dst, g.watch, size);
+	return true;
+}
+
+} // anonymous namespace
+
+void cgc_pinmame_set_log(void (*sink)(const char *line)) { g_log_sink = sink; }
+
+int pf_pinmame_start(const cgc_file *files, unsigned count, const char *set, const unsigned char *fram,
+                     unsigned fram_size, char *error, unsigned error_size)
+{
+	return start(error, error_size, [&] {
+		const pf_program *program = nullptr;
+		for (unsigned i = 0; i < count; i++)
+			if (!strcmp(files[i].path, "/home/ubuntu/pin/pin")) program = pf_program_for(pf_crc32(files[i].data, size_t(files[i].size)));
+		if (!program) { g_error = "the game program is not a Pulp Fiction release this knows"; return 0; }
+		return launch("pulpf", set, {}, false, fram, fram_size, PF_FRAM_SIZE, program, [](cgc_native_block &) {});
+	});
+}
+
 void cgc_pinmame_stop(void)
 {
 	const std::lock_guard<std::mutex> lock(g_lock);
 	end_helper();
 	if (g.block) munmap(g.block, sizeof(*g.block));
+	if (g.dumb) munmap(g.dumb, cgc_native_block::DUMB_SIZE);
 	g.block = nullptr;
+	g.dumb = nullptr;
 	g.program = nullptr;
 }
 
@@ -255,7 +356,17 @@ int cgc_pinmame_running(char *reason, unsigned reason_size)
 
 const char *cgc_native_error(void) { return g_error.c_str(); }
 
-int cgc_native_loading(void) { return g_starting ? 2 : 0; }
+int cgc_native_loading(char *text, unsigned size, float *fraction)
+{
+	const int doing = g_starting;
+	const uint32_t done = g_unpacked, all = g_unpack_all;
+	if (doing && text && size) {
+		text[0] = 0;
+		if (doing == 1) snprintf(text, size, "Unpacking the game's files (%u of %u MB)", done, all);
+	}
+	if (doing && fraction) *fraction = doing == 1 && all ? float(done) / float(all) : -1.f;
+	return doing;
+}
 
 void pf_pinmame_lock(void) { g_switches.lock(); }
 void pf_pinmame_unlock(void) { g_switches.unlock(); }
@@ -263,7 +374,9 @@ void pf_pinmame_unlock(void) { g_switches.unlock(); }
 unsigned cgc_pinmame_read_memory(unsigned address, unsigned char *buffer, unsigned size)
 {
 	const std::lock_guard<std::mutex> lock(g_lock);
-	return buffer && size && read_game(address, buffer, size) ? size : 0;
+	if (!buffer || !size || !g.block) return 0;
+	if (g.block->watched && address == g.block->watched && size <= cgc_native_block::WATCH_SIZE) return next_watch(buffer, size) ? size : 0;
+	return read_game(address, buffer, size) ? size : 0;
 }
 
 unsigned pf_pinmame_read_memory(unsigned address, unsigned char *buffer, unsigned size)
@@ -281,21 +394,7 @@ unsigned pf_pinmame_read_memory(unsigned address, unsigned char *buffer, unsigne
 
 int pf_pinmame_run(int cycles) { return cycles; }
 
-unsigned pf_pinmame_fram(unsigned char *dst, unsigned capacity)
-{
-	const cgc_native_block *const b = g.block;
-	if (!b || !b->fram_valid) return 0;
-	if (!dst || capacity < b->FRAM) return b->FRAM;
-	const timespec nap = { 0, 100000 };
-	for (int tries = 0; tries < 1000; tries++, nanosleep(&nap, nullptr)) {
-		const uint32_t seq = b->fram_seq.load(std::memory_order_acquire);
-		if (seq & 1) continue;
-		memcpy(dst, b->fram, b->FRAM);
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (b->fram_seq.load(std::memory_order_relaxed) == seq) break;
-	}
-	return b->FRAM;
-}
+unsigned pf_pinmame_fram(unsigned char *dst, unsigned capacity) { return fram_out(dst, capacity, PF_FRAM_SIZE); }
 
 int pf_pinmame_tables(unsigned *words, unsigned *coil_test, unsigned *lamp_test)
 {
@@ -386,3 +485,85 @@ unsigned pf_pinmame_audio(short *dst, unsigned frames)
 	b->audio_tail.store(tail + n, std::memory_order_release);
 	return n;
 }
+
+// ---------------------------------------------------------------- the WPC remakes
+
+int wpc_pinmame_start(const cgc_wpc_title *title, const cgc_file *files, unsigned count, const char *set,
+                      const unsigned char *fram, unsigned fram_size, char *error, unsigned error_size)
+{
+	(void)files;
+	(void)count;
+	char build[256];
+	snprintf(build, sizeof(build), "build=%x,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x,%x", unsigned(title->map_format), unsigned(title->pic_data),
+		unsigned(title->pic_switch_first), unsigned(title->pic_first), title->pic_map, title->pic_map_count, title->map_pointers,
+		title->cabinet_map, title->system_map, title->system_map_count, title->entry_size, title->cp_key);
+	return start(error, error_size, [&] {
+		return launch("wpc", set, { string("program=") + title->program, build }, true, fram, fram_size, WPC_REMAKE_FRAM_SIZE, nullptr, [](cgc_native_block &b) {
+			for (int i = 0; i < 8; i++) b.matrix[i] = g_wpc_matrix[i];
+			for (int i = 0; i < 2; i++) b.system[i] = g_wpc_system[i];
+		});
+	});
+}
+
+int wpc_pinmame_run(int cycles) { return cycles; }
+
+unsigned wpc_pinmame_fram(unsigned char *dst, unsigned capacity) { return fram_out(dst, capacity, WPC_REMAKE_FRAM_SIZE); }
+
+void wpc_pinmame_set_switches(const unsigned char *matrix, const unsigned char *system)
+{
+	memcpy(g_wpc_matrix, matrix, 8);
+	memcpy(g_wpc_system, system, 2);
+	if (!g.block) return;
+	for (int i = 0; i < 8; i++) g.block->matrix[i].store(matrix[i], std::memory_order_relaxed);
+	for (int i = 0; i < 2; i++) g.block->system[i].store(system[i], std::memory_order_relaxed);
+}
+
+/* The program shows a picture 60 times a second, most of them as the one before: here a picture is new when its band
+   with the dots is. (The rest of it, which no host shows, stays black.) */
+constexpr uint32_t WPC_W = 1280, WPC_H = 768, WPC_TOP = 150, WPC_ROWS = 320; // as cgcwpc.c's
+
+unsigned wpc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *height)
+{
+	const cgc_native_block *const b = driven();
+	if (!b || !g.dumb) return 0;
+	const uint32_t n = b->pictures.load(std::memory_order_acquire);
+	if (n != g.pictures) {
+		cgc_native_block::shown p = {};
+		for (int tries = 0; tries < 1000; tries++) {
+			const uint32_t seq = b->picture_seq.load(std::memory_order_acquire);
+			if (seq & 1) continue;
+			p = b->picture;
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (b->picture_seq.load(std::memory_order_relaxed) == seq) break;
+		}
+		const size_t bytes = size_t(p.pitch) * WPC_ROWS;
+		const uint64_t from = (uint64_t(p.handle) << 24) + uint64_t(p.pitch) * WPC_TOP;
+		g.pictures = n;
+		if (p.width == WPC_W && p.height == WPC_H && (p.bpp == 16 || p.bpp == 32) && p.pitch >= WPC_W * p.bpp / 8 && from + bytes <= b->DUMB_SIZE
+			&& (p.bpp != g.picture.bpp || p.pitch != g.picture.pitch || g.band.size() != bytes || memcmp(g.band.data(), g.dumb + from, bytes) != 0)) {
+			g.band.assign(g.dumb + from, g.dumb + from + bytes);
+			g.picture = p;
+			g.shown++;
+		}
+	}
+	if (!bgra) return g.shown;
+	if (g.band.empty() || !width || !height || *width < WPC_W || *height < WPC_H) return 0;
+	*width = WPC_W;
+	*height = WPC_H;
+	memset(bgra, 0, size_t(WPC_W) * WPC_H * 4);
+	for (uint32_t y = 0; y < WPC_ROWS; y++) {
+		const unsigned char *const row = g.band.data() + size_t(y) * g.picture.pitch;
+		unsigned char *const to = bgra + size_t(WPC_TOP + y) * WPC_W * 4;
+		if (g.picture.bpp == 32) { memcpy(to, row, WPC_W * 4); continue; }
+		for (uint32_t x = 0; x < WPC_W; x++) {   // RGB565
+			const unsigned c = row[2 * x] | unsigned(row[2 * x + 1]) << 8, r = c >> 11, gr = c >> 5 & 63, bl = c & 31;
+			to[4 * x] = static_cast<unsigned char>(bl << 3 | bl >> 2);
+			to[4 * x + 1] = static_cast<unsigned char>(gr << 2 | gr >> 4);
+			to[4 * x + 2] = static_cast<unsigned char>(r << 3 | r >> 2);
+		}
+	}
+	return g.shown;
+}
+
+unsigned wpc_pinmame_audio_rate(void) { return pf_pinmame_audio_rate(); }
+unsigned wpc_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }
