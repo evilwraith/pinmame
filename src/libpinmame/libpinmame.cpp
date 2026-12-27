@@ -4493,6 +4493,13 @@ PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float
 	if (const int doing = spooky_game_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
 		return doing;
 #endif
+#if HAS_CGC
+	if (const int doing = cgc_native_loading()) {
+		if (p_text && size > 0) p_text[0] = 0;
+		if (p_fraction) *p_fraction = -1.f;
+		return doing;
+	}
+#endif
 	unsigned done = 0, total = 0;
 	const int active = pinheck_setup_progress(&done, &total);
 	if (p_text && size > 0) {
