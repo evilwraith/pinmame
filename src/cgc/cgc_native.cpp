@@ -16,6 +16,7 @@
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -63,6 +64,8 @@ struct machine
 
 machine g;
 string g_error; // why the last machine did not start, or stopped by itself (cgc_native_error)
+std::atomic<bool> g_starting; // the host's setup progress (cgc_native_loading)
+std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
 
@@ -155,6 +158,8 @@ int pf_pinmame_start(const cgc_file *files, unsigned count, const char *set, con
 {
 	cgc_pinmame_stop();
 	g_error.clear();
+	g_over = false;
+	struct starting { starting() { g_starting = true; } ~starting() { g_starting = false; } } const while_here;
 	const auto fail = [&](const string &why) { g_error = why; snprintf(error, error_size, "%s", why.c_str()); return 0; };
 	struct stat st;
 	const string helper = helper_path();
@@ -181,7 +186,7 @@ int pf_pinmame_start(const cgc_file *files, unsigned count, const char *set, con
 	// async-signal-safe calls are allowed. The block is its descriptor 3
 	const string log = log_path(set), log_arg = "log=" + log;
 	const char *const argv[] = { helper.c_str(), "pulpf", set, "block=/proc/self/fd/3", log_arg.c_str(), nullptr };
-	const char *const envp[] = { "PATH=/usr/bin:/bin", "HOME=/tmp", nullptr };
+	const char *const envp[] = { "PATH=/usr/bin:/bin", "HOME=/tmp", getenv("CGC_LOG_DISPLAYS") ? "CGC_LOG_DISPLAYS=1" : nullptr, nullptr };
 	const pid_t pid = fork();
 	if (pid == 0) {
 		setsid();
@@ -236,18 +241,21 @@ int cgc_pinmame_running(char *reason, unsigned reason_size)
 	int status = 0;
 	if (g.block && g.ended.empty()) {
 		if (g.block->status.load(std::memory_order_acquire) == g.block->STOPPED) g.ended = g.block->reason;
-		else if (helper_gone(&status)) {
+		else if (helper_gone(&status)) { // killed: the block still says it runs
 			g.helper = 0;
 			g.ended = WIFSIGNALED(status) ? "cgc-run ended with signal " + std::to_string(WTERMSIG(status)) : "cgc-run ended";
 		}
 	}
 	if (g.block && g.ended.empty()) return 1;
 	if (g.block) g_error = g.ended;
+	g_over = true;
 	if (reason && reason_size) snprintf(reason, reason_size, "%s", g.block ? g.ended.c_str() : "not started");
 	return 0;
 }
 
 const char *cgc_native_error(void) { return g_error.c_str(); }
+
+int cgc_native_loading(void) { return g_starting ? 2 : 0; }
 
 void pf_pinmame_lock(void) { g_switches.lock(); }
 void pf_pinmame_unlock(void) { g_switches.unlock(); }
@@ -327,9 +335,15 @@ void pf_pinmame_set_switch(int index, int closed)
 	b->sw_head.store(head + 1, std::memory_order_release);
 }
 
+// the block for what the board drives; none once the game has ended, so no coil, lamp or digit stays on
+static const cgc_native_block *driven()
+{
+	return g.block && !g_over && g.block->status.load(std::memory_order_acquire) != g.block->STOPPED ? g.block : nullptr;
+}
+
 void pf_pinmame_outputs(unsigned char *image, unsigned char *bbox, unsigned char *pwm)
 {
-	const cgc_native_block *const b = g.block;
+	const cgc_native_block *const b = driven();
 	if (image) memset(image, 0, 39);
 	if (bbox) memset(bbox, 0, 3);
 	if (pwm) memset(pwm, 0, 80);
@@ -342,14 +356,14 @@ void pf_pinmame_outputs(unsigned char *image, unsigned char *bbox, unsigned char
 
 void pf_pinmame_lamp_levels(unsigned char *levels)
 {
-	const cgc_native_block *const b = g.block;
+	const cgc_native_block *const b = driven();
 	memset(levels, 0, cgc_native_block::LEVELS);
 	if (b) b->read_outputs([&] { memcpy(levels, b->levels, b->LEVELS); });
 }
 
 void pf_pinmame_digits(int display, unsigned *segments)
 {
-	const cgc_native_block *const b = g.block;
+	const cgc_native_block *const b = driven();
 	memset(segments, 0, 7 * sizeof(unsigned));
 	if (b && display >= 1 && display <= 5) b->read_outputs([&] { memcpy(segments, b->digits[display], 7 * sizeof(unsigned)); });
 }
