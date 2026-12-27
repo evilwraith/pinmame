@@ -124,6 +124,25 @@ private:
 	bool m_end = false;
 } g_log;
 
+/* What the program prints and its two logs are memory here: each is emptied when it is over 4 MB. Their
+   sizes, for the log */
+string keep_small(int out_fd, pid_t game)
+{
+	constexpr off_t LIMIT = 4 << 20;
+	struct stat st;
+	string sizes;
+	const string tmp = "/proc/" + std::to_string(game) + "/root/tmp/";
+	for (const char *const name : { "", "z4.log", "score.log" }) {
+		const string path = tmp + name;
+		const int fd = *name ? open(path.c_str(), O_WRONLY | O_CLOEXEC) : out_fd;
+		const bool there = fd >= 0 && fstat(fd, &st) == 0;
+		sizes += (*name ? string(", ") + name + " " : string()) + (there ? std::to_string(st.st_size) : string("-"));
+		if (there && st.st_blocks * 512 > LIMIT && ftruncate(fd, 0) == 0) sizes += " (emptied)";
+		if (*name && fd >= 0) close(fd);
+	}
+	return sizes;
+}
+
 void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *format, ...)
 {
@@ -394,6 +413,7 @@ int main(int argc, char **argv)
 	if (!fram_path.empty() && read_file(fram_path, fram) && fram.size() == b.FRAM) { std::memcpy(b.fram, fram.data(), b.FRAM); b.fram_valid = 1; }
 
 	const int pruss_fd = memory_file("pruss", PRUSS_SIZE), gpio_fd = memory_file("mem", PHYS_SIZE), dumb_fd = memory_file("dumb", DUMB_SIZE), out_fd = memory_file("out", 0);
+	fcntl(out_fd, F_SETFL, O_APPEND);         // so that it can be cut (keep_small)
 	uint8_t *const pruss = static_cast<uint8_t *>(mmap(nullptr, PRUSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, pruss_fd, 0));
 	uint8_t *const gpio = static_cast<uint8_t *>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gpio_fd, GPIO0));
 	const int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -445,7 +465,9 @@ int main(int argc, char **argv)
 	if (error.empty()) {
 		say("start: the stage is made (%.0f ms)", double(mono() - g_t0) / 1e6);
 		cgc_devices::config cfg;
-		cfg.log = [](const string &line) { g_log.line(line); };
+		// what the displays show, several lines a second in a game, only when asked for
+		static const bool displays = std::getenv("CGC_LOG_DISPLAYS") != nullptr;
+		cfg.log = [](const string &line) { if (displays || line.rfind("pf displays ", 0) != 0) g_log.line(line); };
 		timespec wall;
 		clock_gettime(CLOCK_REALTIME, &wall);
 		cfg.wall_base_ns = uint64_t(wall.tv_sec) * 1000000000ull + uint64_t(wall.tv_nsec);
@@ -563,8 +585,9 @@ int main(int argc, char **argv)
 			if (waitpid(game, &status, WNOHANG) == game) { ended = true; why = WIFSIGNALED(status) ? "the program ended with signal " + std::to_string(WTERMSIG(status)) : "the program ended with status " + std::to_string(WEXITSTATUS(status)); break; }
 		}
 		if (now >= next_stats) {
-			if (next_stats) say("stats: %llu transfers, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between transfers %.1f ms; sound %.1f s so far",
-				(unsigned long long)transfers, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / 48000);
+			const string kept = keep_small(out_fd, game);
+			if (next_stats) say("stats: %llu transfers, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between transfers %.1f ms; sound %.1f s so far; the program printed %s",
+				(unsigned long long)transfers, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / 48000, kept.c_str());
 			transfers = calls = busy = worst = longest_gap = slow_answers = 0;
 			next_stats = now + 10000000000ull;
 		}
