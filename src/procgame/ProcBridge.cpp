@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -271,11 +272,27 @@ static std::string PackagePath(const std::string& procRoot, std::string& gameNam
    return romsDir + '/' + name + kPackageEnd;
 }
 
+static bool HasZip(const std::string& dir)
+{
+   bool found = false;
+   if (DIR* const d = opendir(dir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         const char* const end = strrchr(e->d_name, '.');
+         if (e->d_name[0] != '.' && end != nullptr && strcasecmp(end, ".zip") == 0) {
+            found = true;
+            break;
+         }
+      }
+      closedir(d);
+   }
+   return found;
+}
+
 bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& name)
 {
    std::string roms, gameName = name;
    const std::string pkg = PackagePath(procRoot, gameName, roms);
-   return !pkg.empty() && FileExists(pkg) && !DirExists(GameDir(procRoot, gameName));
+   return !pkg.empty() && !IsGameDir(GameDir(procRoot, gameName)) && (FileExists(pkg) || HasZip(roms) || HasZip(procRoot));
 }
 
 // The helper is silent only while the drive takes what was written: far longer than that is a hang
@@ -324,11 +341,12 @@ bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name,
    }
    close(fds[1]);
 
-   std::string pending, why, text = "Unpacking the game";
+   std::string pending, why, text;
    float fraction = 0.f;
+   bool nothing = false;
    uint32_t silent = 0;
    for (;;) {
-      if (progress)
+      if (progress && !text.empty()) // not before the helper has found something to unpack
          progress(text.c_str(), fraction);
       struct pollfd pfd = { fds[0], POLLIN, 0 };
       const int r = poll(&pfd, 1, 100);
@@ -357,11 +375,17 @@ bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name,
             text = line.substr(us2 + 1);
          } else if (line[0] == 'E' && us != std::string::npos)
             why = line.substr(us + 1);
+         else if (line == "N")
+            nothing = true;
       }
    }
    close(fds[0]);
    int status = 0;
    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+   if (nothing) {
+      error.clear();
+      return false;
+   }
    if (why.empty() && WIFEXITED(status) && WEXITSTATUS(status) == 0 && IsGameDir(gameDir))
       return true;
    error = !why.empty() ? why : "the helper that unpacks it failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
