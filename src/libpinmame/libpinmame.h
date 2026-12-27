@@ -191,6 +191,7 @@ enum { // GCC gives values above 32 bits a wider type; MSVC's C compiler truncat
 	PINMAME_HARDWARE_GEN_SPIKE1 = 0x40000000000000,     // Stern SPIKE 1
 	PINMAME_HARDWARE_GEN_PROCGAME = 0x80000000000000,   // P-ROC game (pyprocgame, SkeletonGame)
 	PINMAME_HARDWARE_GEN_SPOOKY = 0x200000000000000,    // Spooky, Warden board (the game a process of its own)
+	PINMAME_HARDWARE_GEN_CGC = 0x400000000000000,       // Chicago Gaming (the game a native process)
 	PINMAME_HARDWARE_GEN_ALLWPC = 0x00000000000ff,      // All WPC
 	PINMAME_HARDWARE_GEN_ALLS11 = 0x000008000ff00,      // All Sys11
 	PINMAME_HARDWARE_GEN_ALLBY35 = 0x0000047e00000,     // All Bally35 and derivatives
@@ -636,7 +637,8 @@ PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
 
 // A P-ROC game that is not installed but is there as its maker's package: p_procDir is the folder the games are in
 // (<table>/pinmame/proc), p_name the game ("TNA"), the package <table>/pinmame/roms/tna-gamecode.pkg with its owner's
-// key beside it (tna-gamecode.key); an empty p_name is the first package's, in capitals. Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
+// key beside it (tna-gamecode.key); an empty p_name is the first package's, in capitals. Or a zip in either folder: one of
+// the game's folder, or Dutch Pinball's zips of Bride of Pinbot 2.0 (the full 1.16 and the update 1.21). Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
 // p_progress on the calling thread a few times a second (one short line for a person, 0 to 1), for a loading screen.
 // PINMAME_STATUS_OK: made, the folder can be named to PinmameSetProcGameDir; PINMAME_STATUS_GAME_NOT_FOUND with an empty
 // p_error: there is nothing to make it from; any other: p_error says why it could not be made, and nothing was

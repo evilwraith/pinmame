@@ -4460,6 +4460,9 @@ extern "C" {
 #endif
 
 extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
+#if HAS_CGC
+#include "../cgc/cgc_native_public.h"
+#endif
 #if HAS_SPOOKY
 #include "../spooky/spooky_public.h"
 extern "C" {
@@ -4476,6 +4479,10 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int si
 #if HAS_SPOOKY
 	if (p_buffer && size > 0 && (core_gameData->gen & GEN_SPOOKY))
 		snprintf(p_buffer, (size_t)size, "%s", spooky_game_error());
+#endif
+#if HAS_CGC
+	if (p_buffer && size > 0 && (core_gameData->gen & GEN_CGC))
+		snprintf(p_buffer, (size_t)size, "%s", cgc_native_error());
 #endif
 	return PINMAME_STATUS_OK;
 }
@@ -4530,6 +4537,8 @@ PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, cons
 	char why[512] = { 0 };
 	if (procgame_set_up(p_procDir, p_name, step, &sink, why, sizeof(why)))
 		return PINMAME_STATUS_OK;
+	if (!why[0])
+		return PINMAME_STATUS_GAME_NOT_FOUND;
 	libpinmame_log_error("PinmameSetUpProcGame(): %s: %s", p_name[0] ? p_name : "(the first package)", why);
 	if (p_error && size > 0)
 		snprintf(p_error, (size_t)size, "%s", why);
