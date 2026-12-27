@@ -1521,6 +1521,116 @@ static void WriteSwitchFile(const std::vector<GameSwitch>& now)
    });
 }
 
+// ---- a projector's alignment --------------------------------------------------------------------
+//
+// Stranger Things LE throws one 848x480 picture over the playfield, and its service menu ("Projector
+// Control") moves the piece of each surface to where that surface stands in the machine: a machine is
+// aligned by hand when it is set up. A table cuts the pieces out at fixed places (Community Master v1.4:
+// flashers linked to VPMU's display 1), so its machine has to be aligned the way the author's was. From the
+// factory every offset is 0, and then the drop and side targets' pieces lie outside the table's cuts.
+//
+// The game keeps an offset per surface in a record of its settings (84 bytes, found here by the names the
+// program gives them, so in any version of it):
+//   -32 the address of the value, -24 its size (4), -20 the surface's name, -16 the type's name (coord_t),
+//   0 the value: i8 x, i8 y in pixels of the picture, i16 a rotation, +8 the setting's name with its source file
+// The values below are written while all of them are still 0: a machine somebody aligned stays as it is.
+// HELPER_ALIGN=0 in the title's conf leaves them alone.
+struct ProjectorOffset { const char* setting; int8_t x, y; };
+static const ProjectorOffset kStrangerThings[] = {
+   { "projector.cpp:drivein", 0, -11 },
+   { "projector.cpp:left_ramp_lt_standup", -44, -88 },
+   { "projector.cpp:left_ramp_rt_standup", -64, -90 },
+   { "projector.cpp:drop_targets", -2, -63 },
+   { "projector.cpp:right_ramp_lt_standup", 55, -90 },
+   { "projector.cpp:right_ramp_rt_standup", 36, -97 },
+};
+static bool g_align = true;
+
+class ProjectorAlign {
+public:
+   // Once a second while the machine starts: the game may load its saved settings after the first look
+   void Tick(pid_t game)
+   {
+      if (!m_left)
+         return;
+      m_left--;
+      if (!m_searched) {
+         m_searched = true;
+         if (!Find(game)) {
+            Log("projector: its alignment settings were not found in the game, the pieces stay where the factory put them");
+            m_left = 0;
+            return;
+         }
+      }
+      for (const uint32_t at : m_at) {
+         uint32_t v = 0;
+         if (!GameRead(game, at, &v, 4) || v != 0) // aligned, by its owner or by this before
+            return;
+      }
+      for (size_t i = 0; i < m_at.size(); i++) {
+         const uint32_t v = uint8_t(kStrangerThings[i].x) | uint32_t(uint8_t(kStrangerThings[i].y)) << 8;
+         if (!GameWrite(game, m_at[i], &v, 4)) {
+            Log("projector: the alignment could not be written: %s", strerror(errno));
+            m_left = 0;
+            return;
+         }
+      }
+      Log("projector: not aligned yet, set to the places the table shows (%zu surfaces)", m_at.size());
+   }
+
+private:
+   bool Find(pid_t game)
+   {
+      // the program as it lies in memory: its text from 0x8000, then its data
+      uint32_t textHi = 0, dataLo = 0, dataHi = 0;
+      std::ifstream maps("/proc/" + std::to_string((int)game) + "/maps");
+      string line;
+      while (std::getline(maps, line)) {
+         unsigned long long lo = 0, hi = 0;
+         char perms[8] = {};
+         if (sscanf(line.c_str(), "%llx-%llx %7s", &lo, &hi, perms) != 3 || hi > 0x10000000ull)
+            continue;
+         if (lo == 0x8000)
+            textHi = (uint32_t)hi;
+         else if (textHi && perms[1] == 'w' && (!dataLo || lo == dataHi) && line.find("[heap]") == string::npos) {
+            if (!dataLo)
+               dataLo = (uint32_t)lo;
+            dataHi = (uint32_t)hi;
+         }
+      }
+      if (!textHi || !dataLo || textHi > 0x8000000u || dataHi - dataLo > 0x4000000u)
+         return false;
+      string text(textHi - 0x8000, '\0'), data(dataHi - dataLo, '\0');
+      if (!GameRead(game, 0x8000, &text[0], text.size()) || !GameRead(game, dataLo, &data[0], data.size()))
+         return false;
+      const auto word = [&data](size_t at) { uint32_t v; memcpy(&v, &data[at], 4); return v; };
+      const size_t type = text.find(string("\0coord_t\0", 9));
+      if (type == string::npos)
+         return false;
+      m_at.clear();
+      for (const ProjectorOffset& o : kStrangerThings) {
+         const size_t name = text.find('/' + string(o.setting) + '\0');
+         if (name == string::npos)
+            return false;
+         const uint32_t nameAt = 0x8000 + (uint32_t)name + 1;
+         uint32_t found = 0;
+         for (size_t at = 40; at + 4 <= data.size() && !found; at += 4) {
+            const uint32_t value = dataLo + (uint32_t)at - 8;
+            if (word(at) == nameAt && word(at - 40) == value && word(at - 32) == 4 && word(at - 24) == 0x8000 + (uint32_t)type + 1)
+               found = value;
+         }
+         if (!found)
+            return false;
+         m_at.push_back(found);
+      }
+      return true;
+   }
+
+   std::vector<uint32_t> m_at; // the values' addresses, in the table's order
+   int m_left = g_align && g_title == "stranger_things_le" ? 120 : 0;
+   bool m_searched = false;
+};
+
 // The host's switches: the block the library writes (PAD's padsw: a byte per switch id at 8 for the
 // keys and at 280 for everything else, 1 = closed), turned into the boards' input levels. A board's own
 // mechanisms move switches as well (a motor's end stops: spike2_motors); as in PAD's shim the last edge
@@ -1789,6 +1899,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       errno = e;
       return got == number;
    };
+   ProjectorAlign projector;
    uint64_t vpmuStoreDue = 0;
    if (g_vpmuModel)
       VpmuStoreLoad();
@@ -1876,6 +1987,7 @@ static void NotifyThread(int listener, string slave, spike2_devices* dev)
       }
       if (!feed.table.empty() && Now() >= nextConfig) {
          nextConfig = Now() + 1.0;
+         projector.Tick(game);
          int changed = 0;
          for (size_t id = 1; id < feed.table.size(); id++)
             changed += ReadSwitchConfig(game, feed.table[id]) ? 1 : 0;
@@ -2378,6 +2490,10 @@ int main(int argc, char** argv)
    }
    if (const auto it = extra.find("PAD_HELPER_VIDEO"); it != extra.end()) {
       cardVideo |= it->second == "card";
+      extra.erase(it);
+   }
+   if (const auto it = extra.find("PAD_HELPER_ALIGN"); it != extra.end()) {
+      g_align = it->second != "0";
       extra.erase(it);
    }
    if (const auto it = extra.find("PAD_HELPER_SAVE"); it != extra.end()) {
