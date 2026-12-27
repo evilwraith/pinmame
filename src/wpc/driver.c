@@ -3664,6 +3664,9 @@ DRIVER(beetlej,  261119) //Spooky:   2025    Beetlejuice (2026.11.19.11), from t
 #if HAS_CGC
 DRIVER(pulpf,102)       //CGC:      2020    Pulp Fiction (1.02), from the folder of that name on the ROM path
 DRIVER(pulpf,104)       //CGC:      2026    Pulp Fiction (1.04)
+DRIVER(afmr,100)        //CGC:      2017    Attack From Mars (remake, 1.0)
+DRIVER(mbr,103)         //CGC:      2019    Monster Bash (remake, 1.0.3)
+DRIVER(mmr,300)         //CGC:      2020    Medieval Madness (remake, 3.0.0)
 #endif
 #if HAS_PROCGAME
 DRIVERNV(procgame)      //P-ROC:    2013-   any P-ROC game (pyprocgame, SkeletonGame), from the folder the host names

@@ -1,12 +1,12 @@
 # ---------------------------------------------------------------------------
 #  Optional Chicago Gaming subsystem (src/cgc)
 #
-#  Runs Pulp Fiction's own program natively beside the host, on a 64-bit ARM
+#  Runs a Chicago Gaming machine's own program natively beside the host, on a 64-bit ARM
 #  Linux machine that can run 32-bit ARM programs (the RK3588 cabinets): ON
 #  for Linux on aarch64, else OFF. -DPINMAME_CGC=OFF leaves neither the sets
 #  nor the CPU registered.
 #
-#  The driver (src/wpc/cgcpf.c, cgc.c) and the board model are VPMU's
+#  The drivers (src/wpc/cgcpf.c, cgcwpc.c, cgc.c) and the board models are VPMU's
 #  (src/cgc/UPSTREAM.md); the process, its helper cgc-run and what joins the
 #  two are this fork's.
 # ---------------------------------------------------------------------------
@@ -25,12 +25,14 @@ function(pinmame_enable_cgc target)
       return()
    endif()
    if(NOT TARGET cgcgame)
-      add_library(cgcgame OBJECT ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_native.cpp)
+      add_library(cgcgame OBJECT ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_native.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_unpack.cpp)
+      target_include_directories(cgcgame PRIVATE ${_PINMAME_CGC_LIST_DIR}/../ext/zlib)
       set_target_properties(cgcgame PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
    endif()
    target_sources(${target} PRIVATE
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgc.c
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgcpf.c
+      ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgcwpc.c
       $<TARGET_OBJECTS:cgcgame>
    )
    target_compile_definitions(${target} PRIVATE HAS_CGC=1)
@@ -38,7 +40,8 @@ function(pinmame_enable_cgc target)
    # The helper that runs the game and answers its devices; the library looks for it beside itself.
    # Statically linked: it is started with a bare environment, away from the host's libraries
    if(NOT TARGET cgc-run)
-      add_executable(cgc-run ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_run.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_devices.cpp)
+      set(_cgc ${_PINMAME_CGC_LIST_DIR}/../src/cgc)
+      add_executable(cgc-run ${_cgc}/cgc_run.cpp ${_cgc}/cgc_run_pf.cpp ${_cgc}/cgc_run_wpc.cpp ${_cgc}/cgc_devices.cpp ${_cgc}/cgc_wpc.cpp)
       set_target_properties(cgc-run PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
       target_link_options(cgc-run PRIVATE -static)
       target_link_libraries(cgc-run PRIVATE pthread)
