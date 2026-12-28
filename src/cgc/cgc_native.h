@@ -13,9 +13,9 @@
 struct cgc_native_block
 {
 	static constexpr uint64_t DUMB_SIZE = 64ull << 24; // the DRM buffers, each at its handle << 24
-	static constexpr uint32_t MAGIC = 0x43474336; // "CGC6": the layout's version
-	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 32768, AUDIO_FRAMES = 48000, LEVELS = 146,
-		WATCHES = 256, WATCH_SIZE = 0x1b, FAST_SWITCHES = 128, FAST_DRIVERS = 48, FAST_LEDS = 640,
+	static constexpr uint32_t MAGIC = 0x43474337; // "CGC7": the layout's version
+	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 262144, AUDIO_FRAMES = 48000, LEVELS = 146,
+		WATCHES = 256, WATCH_SIZE = 0x1b, FAST_SWITCHES = 128, FAST_DRIVERS = 64, FAST_LEDS = 640,
 		TOTAN_FRAM = 8192, TOTAN_NV = TOTAN_FRAM + 64; // fram.bin, then BIOS.bin
 	static constexpr uint64_t HOLD = 34000000; // ns, two frames of a host at 60 a second: some coil pulses are 2 ms
 	enum : uint32_t { STARTING = 0, RUNNING = 1, STOPPED = 2 };
@@ -67,10 +67,16 @@ struct cgc_native_block
 	std::atomic<uint32_t> fast_switch[FAST_SWITCHES], driver[FAST_DRIVERS], led[FAST_LEDS], shaker, flippers, longest_gap;
 	std::atomic<uint64_t> packet_ns, program_at;
 
+	// FunHouse 2.0's, by the kit's own numbers. `fast_switch`, roster number - 1, as above; `driver` n is 1 while it is on,
+	// | 2 while it is held on | 4 x its pulses so far; `flippers` their relay; kit_lamps the matrix's columns; kit_classic 1
+	// while the 1990 game's board has the playfield, and all of these with it: its GI strings go from 0 to 8, not to 255
+	std::atomic<uint8_t> kit_lamps[8], kit_gi[8], kit_classic;
+
 	// the FRAM: the host's before the start (fram_valid), the helper's from there on
 	uint32_t fram_valid;
 	std::atomic<uint32_t> fram_seq;
-	uint8_t fram[FRAM];                // Pulp Fiction's is the first 8 KB; Arabian Nights' two files are the first TOTAN_NV
+	uint8_t fram[FRAM];                // Pulp Fiction's is the first 8 KB; Arabian Nights' two files are the first TOTAN_NV;
+	                                   // FunHouse 2.0's are packed as VPMU's cgc_vfs has them, after 4 bytes with their length
 
 	template <typename F> void read_outputs(F f) const
 	{
