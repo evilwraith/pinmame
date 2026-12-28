@@ -87,7 +87,7 @@ std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
 unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
 unsigned char g_cc_contacts[CC_SWITCHES];         // Cactus Canyon's
 unsigned char g_totan_closed[TOTAN_SWITCHES];     // Arabian Nights'
-unsigned char g_fh2_closed[FH2_SWITCHES];         // FunHouse 2.0's, by roster number - 1
+unsigned char g_fh2_closed[FH2_SWITCHES];         // FunHouse 2.0's and Whirlwind's, by roster number - 1
 std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
@@ -826,13 +826,10 @@ unsigned totan_pinmame_display(unsigned char *bgra)
 
 unsigned totan_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }
 
-// ---------------------------------------------------------------- FunHouse 2.0
+// ---------------------------------------------------------------- FunHouse 2.0, Whirlwind: Total Chaos
 
-int fh2_pinmame_start(const cgc_file *files, unsigned count, const char *set,
-                      const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
+static int kit_start(const char *kind, const char *set, const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
 {
-	(void)files;
-	(void)count;
 	constexpr uint32_t SIZE = cgc_native_block::FRAM;
 	std::vector<unsigned char> kept(SIZE);
 	const bool have = nv && nv_size > 5 && nv_size <= SIZE - 4 && !memcmp(nv, "S1NV\1", 5);
@@ -842,10 +839,27 @@ int fh2_pinmame_start(const cgc_file *files, unsigned count, const char *set,
 		memcpy(kept.data() + 4, nv, nv_size);
 	}
 	return start(error, error_size, [&] {
-		return launch("fh2", set, {}, true, have ? kept.data() : nullptr, SIZE, SIZE, nullptr, [](cgc_native_block &b) {
+		return launch(kind, set, {}, true, have ? kept.data() : nullptr, SIZE, SIZE, nullptr, [](cgc_native_block &b) {
 			for (int i = 0; i < FH2_SWITCHES; i++) b.fast_switch[i] = g_fh2_closed[i];
 		});
 	});
+}
+
+int fh2_pinmame_start(const cgc_file *files, unsigned count, const char *set,
+                      const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
+{
+	(void)files;
+	(void)count;
+	return kit_start("fh2", set, nv, nv_size, error, error_size);
+}
+
+int ww_pinmame_start(const cgc_file *files, unsigned count, const char *set,
+                     const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
+{
+	(void)files;
+	(void)count;
+	memset(g_fh2_closed + 64, 0, sizeof(g_fh2_closed) - 64); // the matrix is all that the host gives before the start
+	return kit_start("ww", set, nv, nv_size, error, error_size);
 }
 
 int fh2_pinmame_run(int cycles) { return cycles; }
@@ -926,6 +940,22 @@ int fh2_pinmame_classic_lamps(int column)
 
 int fh2_pinmame_classic_gi(int n) { return fh2_pinmame_gi(n); }
 int fh2_pinmame_classic_flippers(void) { const cgc_native_block *const b = driven(); return b && b->flippers.load(std::memory_order_relaxed) ? 1 : 0; }
+
+// Whirlwind's own; what it has with FunHouse 2.0 comes and goes the same way, and its matrix has the roster's numbers
+int ww_pinmame_aux(void) { const cgc_native_block *const b = driven(); return b ? b->kit_aux.load(std::memory_order_relaxed) : 0; }
+int ww_pinmame_in_menu(void) { const cgc_native_block *const b = driven(); return b ? b->kit_menu.load(std::memory_order_relaxed) : 0; }
+int ww_pinmame_classic(void) { return fh2_pinmame_classic(); }
+void ww_pinmame_classic_switch(int no, int closed) { if (no <= 64) fh2_pinmame_set_switch(no, closed); }
+void ww_pinmame_classic_door(int buttons)
+{
+	for (int n = 0; g.block && n < 4; n++) {
+		std::atomic<uint32_t> &s = g.block->fast_switch[cgc_native_block::KIT_DOOR + n];
+		const uint32_t was = s.load(std::memory_order_relaxed);
+		if ((was & 1) != (uint32_t(buttons) >> n & 1)) s.store((was + 2) ^ 1, std::memory_order_release);
+	}
+}
+int ww_pinmame_classic_solenoid(int no) { return fh2_pinmame_classic_solenoid(no); }
+int ww_pinmame_classic_lamps(int column) { return fh2_pinmame_classic_lamps(column); }
 
 unsigned fh2_pinmame_display(int display, unsigned char *bgra, unsigned *width, unsigned *height)
 {

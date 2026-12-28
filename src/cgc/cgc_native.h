@@ -13,9 +13,9 @@
 struct cgc_native_block
 {
 	static constexpr uint64_t DUMB_SIZE = 64ull << 24; // the DRM buffers, each at its handle << 24
-	static constexpr uint32_t MAGIC = 0x43474337; // "CGC7": the layout's version
+	static constexpr uint32_t MAGIC = 0x43474338; // "CGC8": the layout's version
 	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 262144, AUDIO_FRAMES = 48000, LEVELS = 146,
-		WATCHES = 256, WATCH_SIZE = 0x1b, FAST_SWITCHES = 128, FAST_DRIVERS = 64, FAST_LEDS = 640,
+		WATCHES = 256, WATCH_SIZE = 0x1b, FAST_SWITCHES = 128, FAST_DRIVERS = 64, FAST_LEDS = 640, KIT_DOOR = 96,
 		TOTAN_FRAM = 8192, TOTAN_NV = TOTAN_FRAM + 64; // fram.bin, then BIOS.bin
 	static constexpr uint64_t HOLD = 34000000; // ns, two frames of a host at 60 a second: some coil pulses are 2 ms
 	enum : uint32_t { STARTING = 0, RUNNING = 1, STOPPED = 2 };
@@ -71,6 +71,9 @@ struct cgc_native_block
 	// | 2 while it is held on | 4 x its pulses so far; `flippers` their relay; kit_lamps the matrix's columns; kit_classic 1
 	// while the 1990 game's board has the playfield, and all of these with it: its GI strings go from 0 to 8, not to 255
 	std::atomic<uint8_t> kit_lamps[8], kit_gi[8], kit_classic;
+	// Whirlwind: Total Chaos' beside them: its `flippers` is driver 0x1e held; its auxiliary latch; 1 while the program is in its
+	// service menu. From KIT_DOOR on, behind the roster, `fast_switch` has the coin door's four buttons in the 1990 game: back, down, up, enter
+	std::atomic<uint8_t> kit_aux, kit_menu;
 
 	// the FRAM: the host's before the start (fram_valid), the helper's from there on
 	uint32_t fram_valid;

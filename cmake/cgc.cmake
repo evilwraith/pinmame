@@ -6,7 +6,7 @@
 #  for Linux on aarch64, else OFF. -DPINMAME_CGC=OFF leaves neither the sets
 #  nor the CPU registered.
 #
-#  The drivers (src/wpc/cgcpf.c, cgcwpc.c, cgccc.c, cgctotan.c, cgcfh2.c, cgc.c) and the board models are VPMU's
+#  The drivers (src/wpc/cgcpf.c, cgcwpc.c, cgccc.c, cgctotan.c, cgcfh2.c, cgcww.c, cgc.c) and the board models are VPMU's
 #  (src/cgc/UPSTREAM.md); the process, its helper cgc-run and what joins the
 #  two are this fork's.
 # ---------------------------------------------------------------------------
@@ -36,6 +36,7 @@ function(pinmame_enable_cgc target)
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgccc.c
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgctotan.c
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgcfh2.c
+      ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgcww.c
       $<TARGET_OBJECTS:cgcgame>
    )
    target_compile_definitions(${target} PRIVATE HAS_CGC=1)
@@ -56,7 +57,7 @@ function(pinmame_enable_cgc target)
       set_source_files_properties(${_cgc}/cgc_run_totan.cpp PROPERTIES OBJECT_DEPENDS ${_board}/cgc-totan-board.so
          COMPILE_DEFINITIONS "CGC_TOTAN_BOARD_SO=\"${_board}/cgc-totan-board.so\"")
       add_executable(cgc-run ${_cgc}/cgc_run.cpp ${_cgc}/cgc_run_pf.cpp ${_cgc}/cgc_run_wpc.cpp ${_cgc}/cgc_run_cc.cpp ${_cgc}/cgc_run_totan.cpp ${_cgc}/cgc_run_fh2.cpp ${_cgc}/cgc_devices.cpp ${_cgc}/cgc_wpc.cpp ${_cgc}/cgc_cc.cpp
-         ${_cgc}/cgc_fh2.cpp ${_cgc}/cgc_fh2_sound.cpp ${_cgc}/cgc_fh2_ogg.c ${_cgc}/cgc_pinsound.cpp ${_cgc}/cgc_wpc89.cpp ${_cgc}/cgc_m6809.cpp ${_PINMAME_CGC_LIST_DIR}/../ext/zlib/crc32.c)
+         ${_cgc}/cgc_fh2.cpp ${_cgc}/cgc_fh2_sound.cpp ${_cgc}/cgc_fh2_ogg.c ${_cgc}/cgc_pinsound.cpp ${_cgc}/cgc_wpc89.cpp ${_cgc}/cgc_m6809.cpp ${_cgc}/cgc_s11b.cpp ${_cgc}/cgc_s11cs.cpp ${_cgc}/cgc_m6808.cpp ${_PINMAME_CGC_LIST_DIR}/../ext/zlib/crc32.c)
       target_include_directories(cgc-run PRIVATE ${_PINMAME_CGC_LIST_DIR}/../ext ${_PINMAME_CGC_LIST_DIR}/../ext/zlib)
       set_target_properties(cgc-run PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
       target_link_options(cgc-run PRIVATE -static)
