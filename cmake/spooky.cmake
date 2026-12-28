@@ -5,7 +5,7 @@
 #  process of its own, reached through shared memory. Disable with
 #  -DPINMAME_SPOOKY=OFF, which leaves neither its sets nor its CPU registered.
 #
-#  Like the P-ROC subsystem (cmake/procgame.cmake) it is its own OBJECT
+#  Like the Spike 1 subsystem (cmake/spike1.cmake) it is its own OBJECT
 #  library: it is C++17 and includes no PinMAME header; src/wpc/spooky.c,
 #  PinMAME's half, is compiled with the target.
 # ---------------------------------------------------------------------------

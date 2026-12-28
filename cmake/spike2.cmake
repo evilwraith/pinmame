@@ -6,7 +6,7 @@
 #  by default, ON for Linux on aarch64. -DPINMAME_SPIKE2=OFF leaves neither
 #  src/wpc/spike2.c's set nor its CPU registered.
 #
-#  Like the P-ROC subsystem (cmake/procgame.cmake) it is its own OBJECT
+#  Like the Spike 1 subsystem (cmake/spike1.cmake) it is its own OBJECT
 #  library: it is C++17 and includes no PinMAME header; src/wpc/spike2.c,
 #  PinMAME's half, is built with the consumer's own settings.
 #

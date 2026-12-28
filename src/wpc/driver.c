@@ -3674,9 +3674,6 @@ DRIVER(fh2,11)          //Pedretti: 2024    FunHouse 2.0: Rudy's Nightmare (1.1)
 DRIVER(whirltc,070)     //Pedretti: 2023    Whirlwind: Total Chaos (0.70)
 DRIVER(totanr,0992)     //Pedretti: 2026    Tales of the Arabian Nights (remake, 0.9.92)
 #endif
-#if HAS_PROCGAME
-DRIVERNV(procgame)      //P-ROC:    2013-   any P-ROC game (pyprocgame, SkeletonGame), from the folder the host names
-#endif
 
 #if HAS_SPIKE2
 DRIVERNV(spike2)        //Spike 2:  2017-   any SPIKE 2 title as a native process, from the folder the host names (RK3588 cabinets)

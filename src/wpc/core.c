@@ -2695,8 +2695,6 @@ static int core_getSolLive(int solNo) {
     const int level = core_gameData->hw.getSol(solNo);
     return (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL)) ? level : (level != 0);
   }
-  if (core_gameData->gen & GEN_PROCGAME) // P-ROC game: every solenoid as the game numbers it (src/wpc/procgame.c)
-    return coreGlobals.nSolenoids && (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL)) && solNo <= coreGlobals.nSolenoids ? saturatedByte(coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + solNo - 1].value) : core_gameData->hw.getSol(solNo);
   // Binary states are returned as 0/1, like the changed solenoid list. The integrated value is only returned with physical solenoid outputs
   // or modulated solenoids: with CORE_MODOUT_FORCE_ON alone (SAM, Capcom, pinHeck), a blinking flasher would read on for the whole sequence
   // 1-32: driver board outputs, like core_getAllSol / core_getAllPhysicSols
@@ -2790,7 +2788,7 @@ static UINT8 core_getFlipSolBits(void) {
 static UINT64 core_getAllSolLive(void) {
   const UINT8 flipBits = core_getFlipSolBits();
   UINT64 sol = coreGlobals.solenoids;
-  if (core_gameData->gen & (GEN_PROCGAME | GEN_SPOOKY | GEN_CGC)) { // every solenoid as the driver numbers it (src/wpc/procgame.c, spooky.c, cgcpf.c)
+  if (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)) { // every solenoid as the driver numbers it (src/wpc/spooky.c, cgcpf.c)
     int ii;
     for (sol = 0, ii = 1; ii <= CORE_MAXSOL; ii++)
       if (core_gameData->hw.getSol(ii)) sol |= ((UINT64)1) << (ii - 1);
@@ -2861,11 +2859,6 @@ static void core_getAllPhysicSolsLive(float* const state)
   if (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)) { // the board's levels at this moment (src/wpc/spooky.c, cgcpf.c)
     for (int i = 0; i < coreGlobals.nSolenoids; i++)
       state[i] = core_gameData->hw.getSol(i + 1) / 255.0f;
-    return;
-  }
-  if (core_gameData->gen & GEN_PROCGAME) { // P-ROC game: every solenoid as the game numbers it (src/wpc/procgame.c)
-    for (int i = 0; i < coreGlobals.nSolenoids; i++)
-      state[i] = coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + i].value;
     return;
   }
   // 1..32 solenoids (for WPC also GameOn and J111 GPIO)

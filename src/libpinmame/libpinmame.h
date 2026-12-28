@@ -189,7 +189,6 @@ enum { // GCC gives values above 32 bits a wider type; MSVC's C compiler truncat
 	PINMAME_HARDWARE_GEN_PINHECK = 0x10000000000000,    // Spooky pinHeck
 	PINMAME_HARDWARE_GEN_CAPCOM = 0x20000000000000,     // Capcom
 	PINMAME_HARDWARE_GEN_SPIKE1 = 0x40000000000000,     // Stern SPIKE 1
-	PINMAME_HARDWARE_GEN_PROCGAME = 0x80000000000000,   // P-ROC game (pyprocgame, SkeletonGame)
 	PINMAME_HARDWARE_GEN_SPOOKY = 0x200000000000000,    // Spooky, Warden board (the game a process of its own)
 	PINMAME_HARDWARE_GEN_CGC = 0x400000000000000,       // Chicago Gaming (the game a native process)
 	PINMAME_HARDWARE_GEN_ALLWPC = 0x00000000000ff,      // All WPC
@@ -626,82 +625,9 @@ PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize
 PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction);
 
 // Why the running set's game, a process of its own, did not start or has ended since, once the machine runs
-// (PinmameIsRunning() == 1): an empty string while it runs, or when the set has no such game. For the Spooky sets (Evil Dead); a P-ROC game has
-// PinmameGetProcGameError(). The machine runs on without its game, so a host that cares ends it and says why
+// (PinmameIsRunning() == 1): an empty string while it runs, or when the set has no such game. For the Spooky sets (Evil Dead).
+// The machine runs on without its game, so a host that cares ends it and says why
 PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int size);
-
-// Name the P-ROC game (pyprocgame, SkeletonGame) the "procgame" set runs: the directory that holds its config.yaml or
-// config/machine.yaml. It applies to every following PinmameRun() of that set until replaced; set it before the game is
-// started (PINMAME_STATUS_GAME_ALREADY_RUNNING otherwise). PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir);
-
-// A P-ROC game that is not installed but is there as its maker's package: p_procDir is the folder the games are in
-// (<table>/pinmame/proc), p_name the game ("TNA"), the package <table>/pinmame/roms/tna-gamecode.pkg with its owner's
-// key beside it (tna-gamecode.key); an empty p_name is the first package's, in capitals. Or a zip in either folder: one of
-// the game's folder, or Dutch Pinball's zips of Bride of Pinbot 2.0 (the full 1.16 and the update 1.21). Makes p_procDir/p_name from it, once: blocks for a minute or so, and calls
-// p_progress on the calling thread a few times a second (one short line for a person, 0 to 1), for a loading screen.
-// PINMAME_STATUS_OK: made, the folder can be named to PinmameSetProcGameDir; PINMAME_STATUS_GAME_NOT_FOUND with an empty
-// p_error: there is nothing to make it from; any other: p_error says why it could not be made, and nothing was
-typedef void (PINMAMECALLBACK *PinmameOnProcGameSetupCallback)(const char* p_text, float fraction, void* const p_userData);
-PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, const char* const p_name, PinmameOnProcGameSetupCallback p_progress, void* const p_userData, char* const p_error, const int size);
-
-// Why the procgame set's game did not start, once the machine runs (PinmameIsRunning() == 1): an empty string when
-// it started, else the reason ("the game process exited before the game was ready: ImportError: ..."). A machine
-// whose game did not start runs with nothing behind it, so a host should check this and stop it.
-// PINMAME_STATUS_EMULATOR_NOT_RUNNING before then, PINMAME_STATUS_GAME_NOT_FOUND in a build without P-ROC games
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameError(char* const p_buffer, const int size);
-
-// A P-ROC game made for its own machine (a P3-ROC, machineType pdb: Spooky's Total Nuclear Annihilation) has no
-// VPinMAME numbers: its switches, coils and RGB LEDs go by the names in its machine yaml. For such a game the functions
-// below give a host that face; the numbered state (PinmameGetChangedLamps...) means nothing for it, and a numbered
-// switch is not passed on to it. Fork only.
-//
-// They read a block the game process publishes and never wait on the game; they may be called from any thread, and
-// while no game runs (they then answer PINMAME_PROCGAME_NAMES_NO_GAME, 0 or nothing). An index is a position in the
-// name table, from 0, fixed while the game runs. What "changed since the last call" is kept for ONE caller per
-// function and starts over when the game stops.
-typedef enum {
-	PINMAME_PROCGAME_NAMES_NO_GAME = 0,   // no P-ROC game runs
-	PINMAME_PROCGAME_NAMES_NOT_READY = 1, // the game is starting
-	PINMAME_PROCGAME_NAMES_NONE = 2,      // the game runs and speaks VPinMAME numbers
-	PINMAME_PROCGAME_NAMES_READY = 3
-} PINMAME_PROCGAME_NAMES;
-
-typedef enum {
-	PINMAME_PROCGAME_NAME_SWITCH = 0,
-	PINMAME_PROCGAME_NAME_COIL = 1,
-	PINMAME_PROCGAME_NAME_LED = 2
-} PINMAME_PROCGAME_NAME_KIND;
-
-typedef struct {
-	int index;
-	int value;
-} PinmameProcGameChange;
-
-PINMAMEAPI PINMAME_PROCGAME_NAMES PinmameGetProcGameNamesState();
-PINMAMEAPI int PinmameGetProcGameNameCount(const PINMAME_PROCGAME_NAME_KIND kind);
-// The name of an item into p_buffer; PINMAME_STATUS_EMULATOR_NOT_RUNNING outside the table or before the names are ready
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameName(const PINMAME_PROCGAME_NAME_KIND kind, const int index, char* const p_buffer, const int size);
-// A switch: state 1 active, 0 inactive (normally-closed switches are the game side's business). By name it may be set
-// while the game is starting and reaches the game when it is ready; an unknown name is reported once (stderr).
-// "Starting" begins when the procgame machine starts its game (its machine init, after PinmameRun()): a call made
-// with no game (PINMAME_PROCGAME_NAMES_NO_GAME) is dropped, not kept. So a host must not set a switch before its own
-// Run has seen the machine running (PinmameIsRunning() == 1), which is when a table's Controller.Run returns
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitch(const int index, const int state);
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitchByName(const char* const p_name, const int state);
-// Up to maxChanges (index, value) rows of what changed since the last call, returned as their count; rows that do not
-// fit come at the next call, none is dropped. The first call for a game gives every item once.
-//  Coils: value is the level, 0 (off) to 100 (percent driven). A coil that was driven at any time since the last call
-//         is reported driven at this call and its return to 0 at the next call at the earliest, however short the pulse
-//  LEDs:  value is the colour as an OLE_COLOR, 0x00BBGGRR (what VBScript's RGB(r, g, b) gives)
-PINMAMEAPI int PinmameGetProcGameChangedCoils(PinmameProcGameChange* const p_changes, const int maxChanges);
-PINMAMEAPI int PinmameGetProcGameChangedLEDs(PinmameProcGameChange* const p_changes, const int maxChanges);
-// 1 while the game has its flippers enabled (the flippers of such a table are flipped by the table)
-PINMAMEAPI int PinmameGetProcGameFlippersEnabled();
-// Score displays outside the P3-ROC (the game's lines to its display board, "<command>:<display>:<text>"): one row per
-// line in the order they came, index = the display, value = the command; the text is that display's newest
-PINMAMEAPI int PinmameGetProcGameChangedDisplays(PinmameProcGameChange* const p_changes, const int maxChanges);
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char* const p_buffer, const int size);
 
 // A Stern SPIKE 2 game, run by the "spike2" set as a native process beside the host (64-bit ARM Linux hosts that run
 // 32-bit ARM programs; src/spike2/spike2_public.h says what the directory holds and how the numbers run: switches

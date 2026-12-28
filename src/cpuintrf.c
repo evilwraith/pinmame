@@ -42,9 +42,6 @@
 #if defined(PINMAME) && (HAS_CGC)
 #include "wpc/cgc.h"
 #endif
-#if defined(PINMAME) && (HAS_PROCGAME)
-#include "wpc/procgame.h"
-#endif
 #if defined(PINMAME) && (HAS_SPIKE2)
 #include "wpc/spike2.h"
 #endif
@@ -420,9 +417,6 @@ const struct cpu_interface cpuintrf[] =
 #endif
 #if defined(PINMAME) && (HAS_CGC)
 	CPU0(CGC,      cgccpu,	 1,  0,1.00,32,32ledw, 0,32,LE,4, 4	),
-#endif
-#if defined(PINMAME) && (HAS_PROCGAME)
-	CPU0(PROCGAME, procgamecpu,	 1,  0,1.00,32,32ledw, 0,32,LE,4, 4	),
 #endif
 #if defined(PINMAME) && (HAS_SPIKE2)
 	CPU0(SPIKE2,   spike2cpu,	 1,  0,1.00,32,32ledw, 0,32,LE,4, 4	),

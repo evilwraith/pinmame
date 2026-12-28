@@ -690,8 +690,8 @@ static bool UpdatePinmameDisplayBitmap(PinmameDisplay* pDisplay, struct mame_bit
 		return changed;
 	}
 
-	/* The same for a 32 bpp direct screen, unrotated (a P-ROC game's display, up to 1280x720, every
-	   frame): rows walked directly, 0x00RRGGBB per pixel as src/wpc/procgame.c writes it */
+	/* The same for a 32 bpp direct screen, unrotated (a game's own LCD picture, up to 1920x445, every
+	   frame): rows walked directly, 0x00RRGGBB per pixel as the drivers write it */
 	if (direct && (depth == 32) && (rotation == 0)) {
 		unsigned int changed = 0;
 		for (int y = 0; y < height; y++) {
@@ -4452,13 +4452,6 @@ PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize
 	return PINMAME_STATUS_OK;
 }
 
-#if HAS_PROCGAME
-#include "../procgame/procgame_public.h"
-extern "C" {
-#include "procgame.h"
-}
-#endif
-
 extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
 #if HAS_CGC
 #include "../cgc/cgc_native_public.h"
@@ -4507,183 +4500,6 @@ PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float
 	if (p_fraction)
 		*p_fraction = active ? (float)done / (float)total : -1.f;
 	return active;
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameDir(const char* const p_dir)
-{
-#if HAS_PROCGAME
-	// read by the procgame driver's machine init, on the game thread
-	if (_isRunning) {
-		libpinmame_log_error("PinmameSetProcGameDir(): cannot change the P-ROC game while a game is running");
-		return PINMAME_STATUS_GAME_ALREADY_RUNNING;
-	}
-	procgame_set_game_dir(p_dir);
-	return PINMAME_STATUS_OK;
-#else
-	(void)p_dir;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameSetUpProcGame(const char* const p_procDir, const char* const p_name, PinmameOnProcGameSetupCallback p_progress, void* const p_userData, char* const p_error, const int size)
-{
-	if (p_error && size > 0)
-		p_error[0] = 0;
-#if HAS_PROCGAME
-	if (!procgame_package_waiting(p_procDir, p_name))
-		return PINMAME_STATUS_GAME_NOT_FOUND;
-	struct Sink { PinmameOnProcGameSetupCallback fn; void* data; } sink = { p_progress, p_userData };
-	const auto step = [](const char* text, float fraction, void* context) {
-		const Sink* const s = (const Sink*)context;
-		if (s->fn)
-			s->fn(text, fraction, s->data);
-	};
-	char why[512] = { 0 };
-	if (procgame_set_up(p_procDir, p_name, step, &sink, why, sizeof(why)))
-		return PINMAME_STATUS_OK;
-	if (!why[0])
-		return PINMAME_STATUS_GAME_NOT_FOUND;
-	libpinmame_log_error("PinmameSetUpProcGame(): %s: %s", p_name[0] ? p_name : "(the first package)", why);
-	if (p_error && size > 0)
-		snprintf(p_error, (size_t)size, "%s", why);
-	return PINMAME_STATUS_CONFIG_NOT_SET;
-#else
-	(void)p_procDir; (void)p_name; (void)p_progress; (void)p_userData;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameError(char* const p_buffer, const int size)
-{
-	if (p_buffer && size > 0)
-		p_buffer[0] = 0;
-#if HAS_PROCGAME
-	// written in the driver's machine init, before the running state
-	if (PinmameIsRunning() != 1)
-		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-	if (p_buffer && size > 0 && strcmp(Machine->gamedrv->name, "procgame") == 0)
-		snprintf(p_buffer, size, "%s", procgame_start_error());
-	return PINMAME_STATUS_OK;
-#else
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-// A P-ROC game with names (libpinmame.h). None of these touches the emulation's state: they read the game's own
-// block through src/procgame, which answers "no game" by itself, so there is no running check to get wrong
-PINMAMEAPI PINMAME_PROCGAME_NAMES PinmameGetProcGameNamesState()
-{
-#if HAS_PROCGAME
-	return (PINMAME_PROCGAME_NAMES)procgame_names_state();
-#else
-	return PINMAME_PROCGAME_NAMES_NO_GAME;
-#endif
-}
-
-PINMAMEAPI int PinmameGetProcGameNameCount(const PINMAME_PROCGAME_NAME_KIND kind)
-{
-#if HAS_PROCGAME
-	return procgame_name_count((int)kind);
-#else
-	(void)kind;
-	return 0;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameName(const PINMAME_PROCGAME_NAME_KIND kind, const int index, char* const p_buffer, const int size)
-{
-	if (p_buffer && size > 0)
-		p_buffer[0] = 0;
-#if HAS_PROCGAME
-	return p_buffer && size > 0 && procgame_name((int)kind, index, p_buffer, (unsigned)size) ? PINMAME_STATUS_OK : PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-#else
-	(void)kind; (void)index;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitch(const int index, const int state)
-{
-#if HAS_PROCGAME
-	procgame_set_named_switch_index(index, state);
-	return PINMAME_STATUS_OK;
-#else
-	(void)index; (void)state;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameSetProcGameSwitchByName(const char* const p_name, const int state)
-{
-#if HAS_PROCGAME
-	if (!p_name)
-		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-	procgame_set_named_switch(p_name, state);
-	return PINMAME_STATUS_OK;
-#else
-	(void)p_name; (void)state;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-#if HAS_PROCGAME
-static int ProcGameChanges(int (*take)(int*, int), PinmameProcGameChange* const p_changes, const int maxChanges)
-{
-	// PinmameProcGameChange is two ints: the contract's (index, value) pairs
-	static_assert(sizeof(PinmameProcGameChange) == 2 * sizeof(int), "PinmameProcGameChange is a pair of ints");
-	return p_changes && maxChanges > 0 ? take(&p_changes->index, maxChanges) : 0;
-}
-#endif
-
-PINMAMEAPI int PinmameGetProcGameChangedCoils(PinmameProcGameChange* const p_changes, const int maxChanges)
-{
-#if HAS_PROCGAME
-	return ProcGameChanges(procgame_changed_coils, p_changes, maxChanges);
-#else
-	(void)p_changes; (void)maxChanges;
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameGetProcGameChangedLEDs(PinmameProcGameChange* const p_changes, const int maxChanges)
-{
-#if HAS_PROCGAME
-	return ProcGameChanges(procgame_changed_leds, p_changes, maxChanges);
-#else
-	(void)p_changes; (void)maxChanges;
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameGetProcGameFlippersEnabled()
-{
-#if HAS_PROCGAME
-	return procgame_flippers_enabled();
-#else
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameGetProcGameChangedDisplays(PinmameProcGameChange* const p_changes, const int maxChanges)
-{
-#if HAS_PROCGAME
-	return ProcGameChanges(procgame_changed_displays, p_changes, maxChanges);
-#else
-	(void)p_changes; (void)maxChanges;
-	return 0;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char* const p_buffer, const int size)
-{
-	if (p_buffer && size > 0)
-		p_buffer[0] = 0;
-#if HAS_PROCGAME
-	return p_buffer && size > 0 && procgame_display_text(display, p_buffer, (unsigned)size) ? PINMAME_STATUS_OK : PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-#else
-	(void)display;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
 }
 
 #if HAS_SPIKE2
