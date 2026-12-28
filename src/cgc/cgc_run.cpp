@@ -515,7 +515,7 @@ int main(int argc, char **argv)
 		if (now >= next_stats) {
 			const string kept = keep_small(out_fd, game);
 			if (next_stats) say("stats: %llu packets, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between packets %.1f ms; sound %.1f s so far; the program printed %s",
-				(unsigned long long)packets, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / 48000, kept.c_str());
+				(unsigned long long)packets, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / std::max(1u, unsigned(b.audio_rate.load())), kept.c_str());
 			packets = calls = busy = worst = longest_gap = slow_answers = 0;
 			next_stats = now + 10000000000ull;
 		}
