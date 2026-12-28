@@ -3,12 +3,13 @@
 Pulp Fiction (`pulpf_102`, `pulpf_104`) and the WPC remakes: Attack From Mars (`afmr_100`), Medieval Madness
 (`mmr_300`), Monster Bash (`mbr_103`), and Cactus Canyon, which is an engine of its own (`ccr_115`, `ccr_117`).
 And Pedretti's Tales of the Arabian Nights (`totanr_0992`), which has that engine on a Raspberry Pi,
-and their FunHouse 2.0 (`fh2_11`), a program of its own on a Raspberry Pi.
+and their FunHouse 2.0 (`fh2_11`) and Whirlwind: Total Chaos (`whirltc_070`), one program of their own on a Raspberry Pi.
 
 From VPMUnleashed/vpmu at commit 829f124 (VPMU 1.4.4), BSD-3-Clause, byte for byte: `cgc_devices.{h,cpp}`,
 `cgc_pf_program.h`, `cgc_wpc.{h,cpp}`, `cgc_cc.{h,cpp}`, `cgc_public.h` here, `core_rgb.h`, `core_rgb_cxx.h`, `cgc.{h,c}`,
 `cgcwpc_roms.h`, `cgc_devnames.h` in `src/wpc`, and FunHouse's boards `cgc_fh2.{h,cpp}`, `cgc_fh2_sound.{h,cpp}`,
-`cgc_fh2_ogg.{h,c}`, `cgc_wpc89.{h,cpp}`, `cgc_m6809.{h,cpp}`. **Do not
+`cgc_fh2_ogg.{h,c}`, `cgc_wpc89.{h,cpp}`, `cgc_m6809.{h,cpp}`; and from commit c725e28 the System 11 boards of
+Whirlwind's 1990 game, `cgc_s11b.{h,cpp}`, `cgc_s11cs.{h,cpp}`, `cgc_m6808.{h,cpp}`. **Do not
 edit them here**: a later VPMU release is a file copy, and a fix belongs upstream. `cgc_pinsound.{h,cpp}` are VPMU's
 without PinSound's keys, **which are never to be committed here**: they come from `pinsound.key` (88 bytes, laid out in
 `cgc_pinsound.h`) beside the set's folder, and without that file FunHouse 2.0 plays without sound. `src/wpc/cgcpf.c` is VPMU's
@@ -31,6 +32,9 @@ the boards, the display and the sound is in `cgc_totan_board.cpp`.
 `src/wpc/cgcfh2.c` is VPMU's with: `osd_get_full_path`'s answer, the coin door and the switches given before the start, a
 switch given to the game when the host sets it (`fh2_look_switch`), `CORE_VIDEO_DMD` on the backbox's picture,
 `fh2_plain_outputs`, and a solenoid read when the host asks (`fh2_getSol`), 31 (GameOn) and 45 to 48 among them.
+`src/wpc/cgcww.c` is VPMU's with the same: `osd_get_full_path`'s answer, the switches and the coin door given before the
+start, `ww_look_switch`, `CORE_VIDEO_DMD`, `ww_plain_outputs`, `ww_getSol`, and the coin door's buttons let go when the
+playfield changes boards.
 
 VPMU emulates the game's CPU. This fork runs the game as the 32-bit ARM program it is, in namespaces of its
 own, and answers its devices with VPMU's board model:
@@ -52,6 +56,13 @@ own, and answers its devices with VPMU's board model:
   software renderer, and each finished picture goes to the memory of `cgc_fh2_shared.h`. The adjustments, audits and
   scores and the 1990 game's RAM are the NVRAM, in VPMU's format. "Original" on its select screen stops at "FACTORY
   SETTINGS RESTORED" on a new machine, as the Williams game does; START held for five seconds goes back to the screen.
+  Whirlwind: Total Chaos is the same program with other data, so the same file runs it (`make_whirlwind`). What differs:
+  the 1990 game's board (`whirlwind_1990`, which is VPMU's `classic11_*`: START and the coin door's buttons as key
+  presses, and a new machine switched on twice, as its ROM asks), the kit's own sounds, which are a folder of WAV files
+  read by a thread of their own, 48 kHz, and the service menu, which the helper finds by a word of the program's memory
+  (pinterface 0.70's address). Two notices of its screen are answered here: "CHECK 12V FUSE", which it shows when no
+  switch is closed at its start (`fuse`), and "Money in", which it leaves over the 1990 game's display when a coin went
+  in just before START (`SDL_Delay` in `cgc_fh2_lib.c`).
 - `cgc_unpack.{h,cpp}`: a set's folder made from its zip at the first start.
 - `cgc_native.h`: the memory the helper and libpinmame share.
 - `cgc_native.cpp`: the library's end, the functions of `cgc_public.h` that `cgcpf.c` calls.

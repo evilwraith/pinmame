@@ -45,6 +45,7 @@ public:
 	virtual uint32_t fram_size() const = 0;
 	virtual std::vector<uint32_t> calls() const = 0;                          // the system calls those changes make: numbers ARM does not use
 	virtual bool data_folders() const { return false; }                       // the folders in the program's own are bound as they are, not file by file
+	virtual std::string kept_out() const { return ""; }                        // a folder of the set that the program never opens
 	virtual bool own_devices() const { return false; }                        // a program whose devices are a library in its own process, or not calls at all: none of its calls comes here
 	virtual int listen_port() const { return 0; }                             // a port of the program's own network, for listener()
 	virtual void in_set(const std::string &folder) { (void)folder; }
@@ -75,3 +76,4 @@ std::unique_ptr<cgc_game> make_wpc_remake(const std::vector<std::string> &option
 std::unique_ptr<cgc_game> make_cactus_canyon(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_arabian_nights(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_funhouse(const std::vector<std::string> &options);
+std::unique_ptr<cgc_game> make_whirlwind(const std::vector<std::string> &options);

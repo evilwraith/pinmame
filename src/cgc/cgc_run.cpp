@@ -296,6 +296,7 @@ int listen_on(int port)
 	for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
 		const string from = it->path().string(), to = p.stage + from.substr(root.size());
 		if (it->is_directory()) {
+			if (from.substr(root.size()) == p.game->kept_out()) { it.disable_recursion_pending(); continue; }
 			fs::create_directories(to, ec);
 			if (p.game->data_folders() && it->path().parent_path() == root + home) { // a folder of data: as it is, and read only
 				bind(from, to);
@@ -407,8 +408,8 @@ int main(int argc, char **argv)
 	std::vector<string> options;
 	for (int i = 3; i < argc; i++) options.push_back(argv[i]);
 	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : kind == "cc" ? make_cactus_canyon(options)
-		: kind == "totan" ? make_arabian_nights(options) : kind == "fh2" ? make_funhouse(options) : nullptr;
-	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc|totan|fh2 <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
+		: kind == "totan" ? make_arabian_nights(options) : kind == "fh2" ? make_funhouse(options) : kind == "ww" ? make_whirlwind(options) : nullptr;
+	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc|totan|fh2|ww <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
 	plan p;
 	p.set = argv[2];
 	p.game = machine.get();

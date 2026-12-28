@@ -1,6 +1,6 @@
 /* license:BSD-3-Clause */
 
-/* cgc_fh2_lib.c - the few calls of FunHouse 2.0's program that the cabinet's surroundings cannot answer.
+/* cgc_fh2_lib.c - the few calls of FunHouse 2.0's and Whirlwind: Total Chaos' program that the cabinet's surroundings cannot answer.
  *
  * Loaded into the program (LD_PRELOAD) by cgc-run. The program and its libraries are otherwise untouched: SDL draws
  * with its own software renderer on its dummy video driver, the boards' lines are pseudo-terminals (cgc_run_fh2.cpp).
@@ -8,11 +8,13 @@
  *   SDL_CreateWindow     without OpenGL and full screen, which the dummy driver has not
  *   SDL_CreateRenderer   the software one, without a wait for a panel
  *   SDL_RenderPresent    the picture goes to the memory shared with cgc-run (cgc_fh2_shared.h)
+ *   SDL_Delay            a notice left over the 1990 game's display is taken down
  *   write, read          the program asks the FAST board something, sleeps 550 us and takes what is there. The board is
  *                        always done by then; a helper process on a busy machine need not be, so a read after a question
  *                        waits for the answer
  *   connect, send        the sound board's daemon has answered when they are over
- *   tcflush              what is on its way to the board stays: on the line it has been sent by then
+ *   tcflush              what is on its way to the board stays: on the line it has been sent by then. So does an answer
+ *                        that is owed: Whirlwind's flushes both ways right after each write, before a board could answer
  *   system               the machine's shell scripts are not here. The one that starts the program again does that
  *
  * make_arm32.sh makes cgc_fh2_lib_so.h of it. It links against nothing: what it calls is in the program's C library.
@@ -47,6 +49,7 @@ extern int SDL_RenderReadPixels(void *, const void *, unsigned, void *, int);
 #define ARGB8888 0x16362004u
 #define FRAME_NS 16666667L
 #define ANSWER_MS 2000
+#define NOTICE_S 3
 
 static struct cgc_fh2_shared *shared(void)
 {
@@ -104,13 +107,37 @@ void SDL_RenderPresent(void *renderer)
 	real(renderer);
 }
 
+/* pinterface's display thread, while it only shows the 1990 game's display, pauses for a millisecond a picture and no
+   longer counts how long a notice has been up: "Money in", of a coin just before START, would stay over that game until
+   the end. It is taken down here, on that thread, with the program's own function */
+void SDL_Delay(unsigned ms)
+{
+	static void (*real)(unsigned);
+	if (!real) real = dlsym(NEXT, "SDL_Delay");
+	if (ms == 1) {
+		static long since, last;
+		static int done;
+		timespec32 now;
+		syscall(NR_CLOCK_GETTIME, 1L, &now);
+		if (now.s - last > 1) { since = now.s; done = 0; }
+		last = now.s;
+		if (!done && now.s - since >= NOTICE_S) {
+			void (*const clear)(void *) = dlsym(0, "_ZN2av10av_manager9ClearInfoEv");
+			void *const manager = dlsym(0, "AV_manager");
+			if (clear && manager) clear(manager);
+			done = 1;
+		}
+	}
+	real(ms);
+}
+
 static int asked = -1; /* the FAST board's descriptor, while it owes an answer */
 
 int write(int fd, const void *data, unsigned size)
 {
 	const char *const b = data;
 	const int n = (int)syscall(NR_WRITE, (long)fd, data, size);
-	if (n >= 3 && b[2] == ':' && ((b[0] == 'S' && b[1] == 'A') || (b[0] == 'I' && b[1] == 'D'))) asked = fd;
+	if (n >= 3 && b[2] == ':' && ((b[0] == 'S' && b[1] == 'A') || (b[0] == 'I' && b[1] == 'D') || (b[0] == 'D' && b[1] == 'R'))) asked = fd;
 	return n;
 }
 
@@ -153,7 +180,7 @@ int send(int fd, const void *data, unsigned size, int flags)
 
 int tcflush(int fd, int queue)
 {
-	return queue == 1 ? 0 : ioctl(fd, 0x540b, 0); /* TCFLSH: what came in */
+	return queue == 1 || fd == asked ? 0 : ioctl(fd, 0x540b, 0); /* TCFLSH: what came in */
 }
 
 int system(const char *command)
