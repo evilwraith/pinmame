@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 
-/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c, cgcwpc.c and cgccc.c call (cgc_public.h),
+/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c, cgcwpc.c, cgccc.c and cgctotan.c call (cgc_public.h),
    answered from the block shared with the helper process that runs the game program (cgc_run.cpp, cgc_native.h).
 
    VPMU, where the driver and the board model come from, emulates the ARM the program is for and implements
@@ -83,6 +83,7 @@ std::atomic<int> g_starting;       // the host's setup progress (cgc_native_load
 std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
 unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
 unsigned char g_cc_contacts[CC_SWITCHES];         // Cactus Canyon's
+unsigned char g_totan_closed[TOTAN_SWITCHES];     // Arabian Nights'
 std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
@@ -128,7 +129,12 @@ bool read_game(uint32_t address, void *dst, size_t size)
 {
 	const pid_t pid = g.block ? g.block->game_pid.load(std::memory_order_acquire) : 0;
 	if (pid <= 0) return false;
-	const iovec to = { dst, size }, from = { reinterpret_cast<void *>(uintptr_t(address)), size };
+	uint64_t at = address;
+	if (const uint64_t loaded = g.block->program_at.load(std::memory_order_relaxed)) { // a 64-bit program, which is somewhere else each time: VPMU has it at 0x10000000
+		if (address < 0x10000000u) return false;
+		at = address - 0x10000000u + loaded;
+	}
+	const iovec to = { dst, size }, from = { reinterpret_cast<void *>(uintptr_t(at)), size };
 	return process_vm_readv(pid, &to, 1, &from, 1, 0) == ssize_t(size);
 }
 
@@ -291,6 +297,31 @@ unsigned fram_out(unsigned char *dst, unsigned capacity, unsigned size)
 		if (b->fram_seq.load(std::memory_order_relaxed) == seq) break;
 	}
 	return size;
+}
+
+// The picture last shown, where it lies whole in the pictures' memory
+cgc_native_block::shown newest_picture(const cgc_native_block *b)
+{
+	cgc_native_block::shown p = {};
+	for (int tries = 0; tries < 1000; tries++) {
+		const uint32_t seq = b->picture_seq.load(std::memory_order_acquire);
+		if (seq & 1) continue;
+		p = b->picture;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (b->picture_seq.load(std::memory_order_relaxed) == seq) break;
+	}
+	return p;
+}
+
+void rgb565_row(const unsigned char *row, unsigned char *to, uint32_t width) // to b,g,r,x
+{
+	for (uint32_t x = 0; x < width; x++) {
+		const unsigned c = row[2 * x] | unsigned(row[2 * x + 1]) << 8, r = c >> 11, gr = c >> 5 & 63, bl = c & 31;
+		to[4 * x] = static_cast<unsigned char>(bl << 3 | bl >> 2);
+		to[4 * x + 1] = static_cast<unsigned char>(gr << 2 | gr >> 4);
+		to[4 * x + 2] = static_cast<unsigned char>(r << 3 | r >> 2);
+		to[4 * x + 3] = 0;
+	}
 }
 
 /* The copies of a remake's emuio, or Cactus Canyon's packets, one a look. The helper makes one with each of the
@@ -543,14 +574,7 @@ unsigned wpc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *hei
 	if (!b || !g.dumb) return 0;
 	const uint32_t n = b->pictures.load(std::memory_order_acquire);
 	if (n != g.pictures) {
-		cgc_native_block::shown p = {};
-		for (int tries = 0; tries < 1000; tries++) {
-			const uint32_t seq = b->picture_seq.load(std::memory_order_acquire);
-			if (seq & 1) continue;
-			p = b->picture;
-			std::atomic_thread_fence(std::memory_order_acquire);
-			if (b->picture_seq.load(std::memory_order_relaxed) == seq) break;
-		}
+		const cgc_native_block::shown p = newest_picture(b);
 		const size_t bytes = size_t(p.pitch) * WPC_ROWS;
 		const uint64_t from = (uint64_t(p.handle) << 24) + uint64_t(p.pitch) * WPC_TOP;
 		g.pictures = n;
@@ -569,13 +593,8 @@ unsigned wpc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *hei
 	for (uint32_t y = 0; y < WPC_ROWS; y++) {
 		const unsigned char *const row = g.band.data() + size_t(y) * g.picture.pitch;
 		unsigned char *const to = bgra + size_t(WPC_TOP + y) * WPC_W * 4;
-		if (g.picture.bpp == 32) { memcpy(to, row, WPC_W * 4); continue; }
-		for (uint32_t x = 0; x < WPC_W; x++) {   // RGB565
-			const unsigned c = row[2 * x] | unsigned(row[2 * x + 1]) << 8, r = c >> 11, gr = c >> 5 & 63, bl = c & 31;
-			to[4 * x] = static_cast<unsigned char>(bl << 3 | bl >> 2);
-			to[4 * x + 1] = static_cast<unsigned char>(gr << 2 | gr >> 4);
-			to[4 * x + 2] = static_cast<unsigned char>(r << 3 | r >> 2);
-		}
+		if (g.picture.bpp == 32) memcpy(to, row, WPC_W * 4);
+		else rgb565_row(row, to, WPC_W);
 	}
 	return g.shown;
 }
@@ -678,3 +697,127 @@ void cc_pinmame_saloon(unsigned char *state)
 unsigned cc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *height) { return wpc_pinmame_display(bgra, width, height); }
 unsigned cc_pinmame_audio_rate(void) { return pf_pinmame_audio_rate(); }
 unsigned cc_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }
+
+// ---------------------------------------------------------------- Tales of the Arabian Nights
+
+namespace {
+
+/* The NVRAM as VPMU keeps it (cgc_vfs::save()): "S1NV", a version, then each file: 1, its path's length (2 bytes),
+   its path, its size (4 bytes) and its bytes. The block has the two files' bytes alone, fram.bin first */
+constexpr uint32_t TOTAN_FRAM = cgc_native_block::TOTAN_FRAM, TOTAN_NV = cgc_native_block::TOTAN_NV;
+struct kept_file { const char *path; uint32_t at, size; };
+constexpr kept_file totan_kept[] = { { "/home/pi/pp/BIOS.bin", TOTAN_FRAM, TOTAN_NV - TOTAN_FRAM }, { "/home/pi/pp/fram.bin", 0, TOTAN_FRAM } };
+
+std::vector<unsigned char> totan_pack(const unsigned char *files)
+{
+	std::vector<unsigned char> out = { 'S', '1', 'N', 'V', 1 };
+	for (const kept_file &f : totan_kept) {
+		const size_t length = strlen(f.path);
+		out.insert(out.end(), { 1, static_cast<unsigned char>(length), static_cast<unsigned char>(length >> 8) });
+		out.insert(out.end(), f.path, f.path + length);
+		for (int i = 0; i < 4; i++) out.push_back(static_cast<unsigned char>(f.size >> 8 * i));
+		out.insert(out.end(), files + f.at, files + f.at + f.size);
+	}
+	return out;
+}
+
+bool totan_unpack(const unsigned char *nv, size_t size, unsigned char *files)
+{
+	if (size < 5 || memcmp(nv, "S1NV\1", 5) != 0) return false;
+	bool fram = false;
+	for (size_t p = 5; p + 3 <= size;) {
+		const size_t length = nv[p + 1] | nv[p + 2] << 8;
+		const unsigned char kind = nv[p];
+		p += 3;
+		if (size - p < length + 4) return false;
+		const string path(reinterpret_cast<const char *>(nv + p), length);
+		p += length;
+		const size_t bytes = nv[p] | nv[p + 1] << 8 | nv[p + 2] << 16 | size_t(nv[p + 3]) << 24;
+		p += 4;
+		if (size - p < bytes) return false;
+		for (const kept_file &f : totan_kept)
+			if (kind == 1 && path == f.path && bytes == f.size) { memcpy(files + f.at, nv + p, bytes); fram |= f.at == 0; }
+		p += bytes;
+	}
+	return fram;
+}
+
+} // anonymous namespace
+
+int totan_pinmame_start(const cgc_file *files, unsigned count, const char *set,
+                        const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
+{
+	(void)files;
+	(void)count;
+	std::vector<unsigned char> kept(TOTAN_NV);
+	const bool have = nv && nv_size && totan_unpack(nv, nv_size, kept.data());
+	if (nv && nv_size && !have) say("the NVRAM is not this game's: a new machine");
+	return start(error, error_size, [&] {
+		return launch("totan", set, {}, true, have ? kept.data() : nullptr, TOTAN_NV, TOTAN_NV, nullptr, [](cgc_native_block &b) {
+			for (int i = 0; i < TOTAN_SWITCHES; i++) b.fast_switch[i] = g_totan_closed[i];
+		});
+	});
+}
+
+int totan_pinmame_run(int cycles) { return cycles; }
+
+unsigned totan_pinmame_nvram(unsigned char *dst, unsigned capacity)
+{
+	unsigned char files[TOTAN_NV];
+	if (!fram_out(files, sizeof(files), sizeof(files))) return 0;
+	const std::vector<unsigned char> block = totan_pack(files);
+	if (dst && block.size() <= capacity) memcpy(dst, block.data(), block.size());
+	return unsigned(block.size());
+}
+
+// Each change is counted, for the board to see one that is over before its next packet (cgc_totan_board.cpp)
+void totan_pinmame_set_switch(int id, int closed)
+{
+	if (id < 0 || id >= TOTAN_SWITCHES) return;
+	const unsigned char now = closed ? 1 : 0;
+	const bool changed = g_totan_closed[id] != now;
+	g_totan_closed[id] = now;
+	if (g.block && changed) g.block->fast_switch[id].store((g.block->fast_switch[id].load(std::memory_order_relaxed) + 2) ^ 1, std::memory_order_release);
+}
+
+int totan_pinmame_switch_closed(int id) { return id >= 0 && id < TOTAN_SWITCHES ? g_totan_closed[id] : 0; }
+
+unsigned totan_pinmame_driver(int n)
+{
+	const cgc_native_block *const b = driven();
+	if (!b || n < 0 || n >= TOTAN_DRIVERS) return 0;
+	timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	const uint64_t now = uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec), last = b->packet_ns.load(std::memory_order_acquire);
+	return now > last + 100000000ull ? 0 : b->driver[n].load(std::memory_order_relaxed);
+}
+
+unsigned totan_pinmame_led(int n)
+{
+	const cgc_native_block *const b = driven();
+	return b && n >= 0 && n < TOTAN_LEDS ? b->led[n].load(std::memory_order_relaxed) : 0;
+}
+
+int totan_pinmame_shaker(void) { const cgc_native_block *const b = driven(); return b ? int(b->shaker.load(std::memory_order_relaxed)) : 0; }
+int totan_pinmame_flippers(void) { const cgc_native_block *const b = driven(); return b && b->flippers.load(std::memory_order_relaxed) ? 1 : 0; }
+
+// The program's picture is nine lines taller than the panel it shows it on
+unsigned totan_pinmame_display(unsigned char *bgra)
+{
+	const cgc_native_block *const b = driven();
+	if (!b || !g.dumb) return 0;
+	const uint32_t n = b->pictures.load(std::memory_order_acquire);
+	if (!bgra || !n) return n;
+	const cgc_native_block::shown p = newest_picture(b);
+	const uint64_t from = uint64_t(p.handle) << 24;
+	if (p.width != TOTAN_LCD_W || p.height < TOTAN_LCD_H || (p.bpp != 16 && p.bpp != 32) || p.pitch < p.width * p.bpp / 8 || from + uint64_t(p.pitch) * p.height > b->DUMB_SIZE) return 0;
+	for (uint32_t y = 0; y < TOTAN_LCD_H; y++) {
+		const unsigned char *const row = g.dumb + from + size_t(y) * p.pitch;
+		unsigned char *const to = bgra + size_t(y) * TOTAN_LCD_W * 4;
+		if (p.bpp == 32) memcpy(to, row, TOTAN_LCD_W * 4);
+		else rgb565_row(row, to, TOTAN_LCD_W);
+	}
+	return n;
+}
+
+unsigned totan_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }

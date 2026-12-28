@@ -1,9 +1,9 @@
 // license:BSD-3-Clause
 
 /* cgc-run - the helper process of PinMAME's Chicago Gaming sets on AArch64: it runs a machine's own program as
-   the native 32-bit process it is, with VPMU's board models answering its devices.
+   the native process it is, a 32-bit one but for the last, with VPMU's board models answering its devices.
 
-       cgc-run pulpf|wpc|cc <set folder> [block=<file>] [dumb=<file>] [log=<file>] [fram=<file>] [seconds=<n>]
+       cgc-run pulpf|wpc|cc|totan <set folder> [block=<file>] [dumb=<file>] [log=<file>] [fram=<file>] [seconds=<n>]
                [level=<n>] [press=<s>:<switch>:<ms>[:<gap ms>:<times>]]... [dump=<folder>] [the game's own options]
 
    The set folder holds root/..., the files at their paths on the machine (VPMU's ROM builder); it is only
@@ -13,6 +13,7 @@
    Linux does not have, which this process answers (cgc_run_pf.cpp Pulp Fiction, cgc_run_wpc.cpp the WPC
    remakes, cgc_run_cc.cpp Cactus Canyon). Everything else goes through the devices it opens: their descriptors are placed at 1000 and up, and
    a seccomp filter hands the calls on those to this process (as spike2-run does for SPIKE 2).
+   Arabian Nights' program is a 64-bit one, and its devices are a library in its own process (cgc_run_totan.cpp).
 
    block= is the memory shared with libpinmame (cgc_native.h), dumb= the program's pictures. Without them the
    helper runs by itself. */
@@ -187,8 +188,30 @@ struct plan
 	const cgc_game *game = nullptr;
 	std::vector<uint8_t> program; // changed for this run
 	std::vector<uint32_t> calls;
-	int sock = -1, in = -1, out = -1;
+	int sock = -1, in = -1, out = -1, block = -1, dumb = -1;
 };
+
+/* An RK3588 has four cores that are two and a half times as fast as the other four, on which a program with
+   drawing, sound and a packet to its boards each millisecond in one loop does not keep up: this process and
+   what it becomes stay on the fast ones, where there are three or more */
+void keep_to_fast_cores()
+{
+	cpu_set_t allowed, fast;
+	int capacity[CPU_SETSIZE] = {}, top = 0, fast_ones = 0;
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+	for (int n = 0; n < CPU_SETSIZE; n++) {
+		if (!CPU_ISSET(n, &allowed)) continue;
+		FILE *const f = std::fopen(("/sys/devices/system/cpu/cpu" + std::to_string(n) + "/cpu_capacity").c_str(), "r");
+		if (!f) return;                        // the cores are alike
+		if (std::fscanf(f, "%d", &capacity[n]) != 1) capacity[n] = 0;
+		std::fclose(f);
+		top = std::max(top, capacity[n]);
+	}
+	CPU_ZERO(&fast);
+	for (int n = 0; n < CPU_SETSIZE; n++)
+		if (capacity[n] && capacity[n] * 10 >= top * 9) { CPU_SET(n, &fast); fast_ones++; }
+	if (fast_ones >= 3) sched_setaffinity(0, sizeof(fast), &fast);
+}
 
 [[noreturn]] void child(const plan &p)
 {
@@ -242,11 +265,15 @@ struct plan
 		}
 	}
 	if (ec) { errno = ec.value(); fail(root); }
-	put(p.stage + "/libcgcalign.so", cgc_align_so, sizeof(cgc_align_so), 0755);
+	const bool own = p.game->own_devices();
+	if (own) keep_to_fast_cores();
+	else put(p.stage + "/libcgcalign.so", cgc_align_so, sizeof(cgc_align_so), 0755);
 	for (const char *d : { "/dev", "/proc", "/tmp", "/var" }) fs::create_directories(p.stage + d, ec);
 	p.game->stage([&](const string &path, const string &what) {
 		fs::create_directories(fs::path(p.stage + path).parent_path(), ec);
-		text(p.stage + path, what);
+		if (path.back() == '/') return;
+		if (what.rfind("->", 0) != 0) { text(p.stage + path, what); return; }
+		if (symlink(what.c_str() + 2, (p.stage + path).c_str()) != 0) fail("link " + path);
 	});
 	for (const char *d : { "/dev/null", "/dev/zero", "/dev/urandom" }) {
 		text(p.stage + d, "");
@@ -256,6 +283,29 @@ struct plan
 	if (chroot(p.stage.c_str()) != 0 || chdir(home.c_str()) != 0) fail("chroot");
 	const rlimit files = { 4096, 4096 };
 	setrlimit(RLIMIT_NOFILE, &files);
+
+	std::vector<string> env = p.game->environment();
+	for (const char *e : { "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", "TERM=linux", "SHELL=/bin/sh", "USER=root" }) env.push_back(e);
+	const auto run = [&] {
+		std::vector<char *> envp;
+		for (string &e : env) envp.push_back(e.data());
+		envp.push_back(nullptr);
+		dup2(p.in, 0);
+		dup2(p.out, 1);
+		for (int fd = 3; fd < 64; fd++) close(fd);
+		char *const argv[] = { const_cast<char *>(program.c_str()), p.level.empty() ? nullptr : const_cast<char *>(p.level.c_str()), nullptr };
+		execve(argv[0], argv, envp.data());
+		fail("exec " + program);
+	};
+	if (own) {                                 // it finds the host's memory by these
+		constexpr int BLOCK = 100, DUMB = 101;
+		if (dup2(p.block, BLOCK) < 0 || dup2(p.dumb, DUMB) < 0) fail("dup2");
+		env.push_back("CGC_BLOCK=" + std::to_string(BLOCK));
+		env.push_back("CGC_DUMB=" + std::to_string(DUMB));
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fail("no_new_privs");
+		run();
+	}
+	env.push_back("LD_PRELOAD=/libcgcalign.so");
 
 	// what goes to this helper. From here every 32-bit call is judged by it; this code is 64-bit and passes
 	std::vector<sock_filter> f;
@@ -298,17 +348,7 @@ struct plan
 	c->cmsg_len = CMSG_LEN(sizeof(int));
 	std::memcpy(CMSG_DATA(c), &listener, sizeof(int));
 	if (sendmsg(p.sock, &msg, 0) < 0) fail("send the listener");
-	dup2(p.in, 0);
-	dup2(p.out, 1);
-	for (int fd = 3; fd < 64; fd++) close(fd);
-	std::vector<string> env = p.game->environment();
-	for (const char *e : { "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", "TERM=linux", "SHELL=/bin/sh", "USER=root", "LD_PRELOAD=/libcgcalign.so" }) env.push_back(e);
-	std::vector<char *> envp;
-	for (string &e : env) envp.push_back(e.data());
-	envp.push_back(nullptr);
-	char *const argv[] = { const_cast<char *>(program.c_str()), p.level.empty() ? nullptr : const_cast<char *>(p.level.c_str()), nullptr };
-	execve(argv[0], argv, envp.data());
-	fail("exec " + program);
+	run();
 	_exit(111);
 }
 
@@ -322,8 +362,9 @@ int main(int argc, char **argv)
 	const string kind = argc >= 3 ? argv[1] : "";
 	std::vector<string> options;
 	for (int i = 3; i < argc; i++) options.push_back(argv[i]);
-	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : kind == "cc" ? make_cactus_canyon(options) : nullptr;
-	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
+	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : kind == "cc" ? make_cactus_canyon(options)
+		: kind == "totan" ? make_arabian_nights(options) : nullptr;
+	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc|totan <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
 	plan p;
 	p.set = argv[2];
 	p.game = machine.get();
@@ -375,6 +416,8 @@ int main(int argc, char **argv)
 	std::vector<uint8_t> fram;
 	if (!fram_path.empty() && read_file(fram_path, fram) && fram.size() == fram_size) { std::memcpy(b.fram, fram.data(), fram_size); b.fram_valid = 1; }
 
+	machine->prepare(b);
+
 	const int mem_fd = g_physical = memory_file("mem", PHYS_SIZE), out_fd = memory_file("out", 0);
 	const int dumb_fd = dumb_path.empty() ? memory_file("dumb", b.DUMB_SIZE) : open(dumb_path.c_str(), O_RDWR | O_CLOEXEC);
 	if (dumb_fd < 0) { std::perror(dumb_path.c_str()); return 1; }
@@ -388,6 +431,8 @@ int main(int argc, char **argv)
 	p.sock = sock[1];
 	p.in = in[0];
 	p.out = out_fd;
+	p.block = block_fd;
+	p.dumb = dumb_fd;
 	const pid_t host = getppid();
 	pid_t game = 0;
 	if (error.empty()) {
@@ -403,7 +448,8 @@ int main(int argc, char **argv)
 	say("cgc-run: %s from %s, process %d", machine->title(), p.set.c_str(), int(game));
 
 	int listener = -1;
-	if (error.empty() && game > 0) {
+	const bool own = machine->own_devices();
+	if (error.empty() && game > 0 && !own) {
 		pollfd pf = { sock[0], POLLIN, 0 };
 		char byte;
 		iovec iov = { &byte, 1 };
@@ -441,9 +487,10 @@ int main(int argc, char **argv)
 		machine->start(run);
 	}
 	const auto publish_fram = [&] {
-		if (b.fram_valid && std::memcmp(b.fram, machine->fram(), fram_size) == 0) return;
+		const uint8_t *const now = machine->fram();
+		if (!machine->fram_ready() || (b.fram_valid && std::memcmp(b.fram, now, fram_size) == 0)) return;
 		b.fram_seq.fetch_add(1);
-		std::memcpy(b.fram, machine->fram(), fram_size);
+		std::memcpy(b.fram, now, fram_size);
 		b.fram_valid = 1;
 		b.fram_seq.fetch_add(1);
 	};
@@ -508,6 +555,10 @@ int main(int argc, char **argv)
 			}
 			answer(w.id, w.result);
 		}
+		if (own && press_at < presses.size()) {
+			run.presses(now);
+			if (press_at < presses.size()) wake = std::min(wake, std::max(now, presses[press_at].at));
+		}
 		if (now >= next_slow) {
 			next_slow = now + 100000000ull;
 			publish_fram();
@@ -515,6 +566,12 @@ int main(int argc, char **argv)
 		}
 		if (now >= next_stats) {
 			const string kept = keep_small(out_fd, game);
+			if (own) {
+				const uint64_t all = b.packets.load(std::memory_order_relaxed);
+				packets = all - last_packet;
+				last_packet = all;
+				longest_gap = b.longest_gap.exchange(0, std::memory_order_relaxed);
+			}
 			if (next_stats) say("stats: %llu packets, %llu other calls in 10 s; busy %.1f %%, longest answer %.2f ms, %llu over 1 ms; longest gap between packets %.1f ms; sound %.1f s so far; the program printed %s",
 				(unsigned long long)packets, (unsigned long long)calls, double(busy) / 1e8, double(worst) / 1e6, (unsigned long long)slow_answers, double(longest_gap) / 1e6, double(b.audio_head.load()) / std::max(1u, unsigned(b.audio_rate.load())), kept.c_str());
 			packets = calls = busy = worst = longest_gap = slow_answers = 0;

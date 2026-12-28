@@ -45,7 +45,10 @@ public:
 	virtual uint32_t fram_size() const = 0;
 	virtual std::vector<uint32_t> calls() const = 0;                          // the system calls those changes make: numbers ARM does not use
 	virtual bool data_folders() const { return false; }                       // the folders in the program's own are bound as they are, not file by file
-	virtual void stage(const std::function<void (const std::string &path, const std::string &text)> &put) const { (void)put; }
+	virtual bool own_devices() const { return false; }                        // a 64-bit program whose devices are a library in its own process: none of its calls comes here
+	virtual void prepare(const cgc_native_block &block) { (void)block; }      // what the host gave, for stage()
+	using stage_file = std::function<void (const std::string &path, const std::string &text)>; // a path that ends in / is a folder; a text "->name" makes a link
+	virtual void stage(const stage_file &put) const { (void)put; }
 	virtual const char *title() const = 0;
 
 	// ---- the machine
@@ -56,6 +59,7 @@ public:
 	virtual void after_call() {}                                              // once the program goes on from it
 	virtual void after_ioctl(uint32_t req, uint32_t arg) { (void)req; (void)arg; }
 	virtual const uint8_t *fram() = 0;
+	virtual bool fram_ready() const { return true; }                          // it is a machine's, not yet empty
 	virtual bool press(int index, bool closed) = 0;                           // false: not in this packet any more
 	virtual std::string switch_name(int index) const { (void)index; return ""; }
 	virtual std::string summary() const = 0;
@@ -65,3 +69,4 @@ public:
 std::unique_ptr<cgc_game> make_pulp_fiction(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_wpc_remake(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_cactus_canyon(const std::vector<std::string> &options);
+std::unique_ptr<cgc_game> make_arabian_nights(const std::vector<std::string> &options);

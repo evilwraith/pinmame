@@ -2,6 +2,7 @@
 
 Pulp Fiction (`pulpf_102`, `pulpf_104`) and the WPC remakes: Attack From Mars (`afmr_100`), Medieval Madness
 (`mmr_300`), Monster Bash (`mbr_103`), and Cactus Canyon, which is an engine of its own (`ccr_115`, `ccr_117`).
+And Pedretti's Tales of the Arabian Nights (`totanr_0992`), which has that engine on a Raspberry Pi.
 
 From VPMUnleashed/vpmu at commit 829f124 (VPMU 1.4.4), BSD-3-Clause, byte for byte: `cgc_devices.{h,cpp}`,
 `cgc_pf_program.h`, `cgc_wpc.{h,cpp}`, `cgc_cc.{h,cpp}`, `cgc_public.h` here, `core_rgb.h`, `core_rgb_cxx.h`, `cgc.{h,c}`,
@@ -18,6 +19,11 @@ reported at once.
 switches given before the start, `CORE_VIDEO_DMD`, the solenoids a host's thread reads kept apart from the ones
 being made (`locals.out`), and `cc_plain_outputs`: a table written for the Williams game may give its solenoids
 bulb models (`Controller.SolMask(1000 + n)`), which would hold this driver's levels at 0, so they are taken back.
+`src/wpc/cgctotan.c` is VPMU's with: the same answer, `totan_catch_up` (late sound), the coin door and the switches
+given before the start, `CORE_VIDEO_DMD`, `totan_plain_outputs`, a switch given to the game when the host sets it
+(`totan_look_switch`; the board holds one that was over too soon, as VPMU's driver does), and a solenoid read when the
+host asks (`totan_solenoid`). VPMU's `cgc_totan.*`, `cgc_a64_drm.*` and `cgc_a64_sdl.*` are not here: what they say of
+the boards, the display and the sound is in `cgc_totan_board.cpp`.
 
 VPMU emulates the game's CPU. This fork runs the game as the 32-bit ARM program it is, in namespaces of its
 own, and answers its devices with VPMU's board model:
@@ -28,6 +34,10 @@ own, and answers its devices with VPMU's board model:
   the helper answers), by `cgc_program.h`.
 - `cgc_cc_board.h`: VPMU's Cactus Canyon board, given whole packets. The library has a second one, which it gives
   the packets the helper's took: the lamps and coils a table sees are their on-times over the last 8 or 32.
+- `cgc_run_totan.cpp` and `cgc_totan_board.cpp`: Arabian Nights' program is a 64-bit one, so it needs no change and no
+  supervisor. Its boards, display and sound are a library in its own process, which stands where SDL's would, before
+  the C library, and answers the calls the program makes; CMake builds it and `cgc-run` carries it. Its two files of
+  settings and scores are the NVRAM, in VPMU's format.
 - `cgc_unpack.{h,cpp}`: a set's folder made from its zip at the first start.
 - `cgc_native.h`: the memory the helper and libpinmame share.
 - `cgc_native.cpp`: the library's end, the functions of `cgc_public.h` that `cgcpf.c` calls.
