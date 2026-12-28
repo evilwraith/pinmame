@@ -1,5 +1,5 @@
 // license:BSD-3-Clause
-// Made by src/cgc/make_align.sh from cgc_align.c: a 32-bit ARM library, which the 64-bit build cannot compile itself
+// Made by src/cgc/make_arm32.sh from cgc_align.c: a 32-bit ARM library, which the 64-bit build cannot compile itself
 static const unsigned char cgc_align_so[] = {
 	127,69,76,70,1,1,1,0,0,0,0,0,0,0,0,0,3,0,40,0,1,0,0,0,0,0,0,0,52,0,0,0,
 	196,19,0,0,0,4,0,5,52,0,32,0,6,0,40,0,18,0,17,0,1,0,0,0,0,0,0,0,0,0,0,0,

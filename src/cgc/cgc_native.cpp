@@ -9,6 +9,7 @@
 
 #include "cgc_cc_board.h"
 #include "cgc_native.h"
+#include "cgc_fh2_shared.h"
 #include "cgc_pf_program.h"
 #include "cgc_public.h"
 #include "cgc_native_public.h"
@@ -75,6 +76,8 @@ struct machine
 	// Cactus Canyon: the board its packets are run through again, for the outputs' histories, and the time not yet looked at
 	std::unique_ptr<cgc_cc_board> cc;
 	int cycles = 0;
+	uint32_t pulses[FH2_DRIVERS] = {};      // FunHouse 2.0: each driver's as the last look had them
+	const cgc_fh2_shared *lcds() const { return reinterpret_cast<const cgc_fh2_shared *>(dumb); }
 };
 
 machine g;
@@ -84,6 +87,7 @@ std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
 unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
 unsigned char g_cc_contacts[CC_SWITCHES];         // Cactus Canyon's
 unsigned char g_totan_closed[TOTAN_SWITCHES];     // Arabian Nights'
+unsigned char g_fh2_closed[FH2_SWITCHES];         // FunHouse 2.0's, by roster number - 1
 std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
@@ -821,3 +825,124 @@ unsigned totan_pinmame_display(unsigned char *bgra)
 }
 
 unsigned totan_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }
+
+// ---------------------------------------------------------------- FunHouse 2.0
+
+int fh2_pinmame_start(const cgc_file *files, unsigned count, const char *set,
+                      const unsigned char *nv, unsigned nv_size, char *error, unsigned error_size)
+{
+	(void)files;
+	(void)count;
+	constexpr uint32_t SIZE = cgc_native_block::FRAM;
+	std::vector<unsigned char> kept(SIZE);
+	const bool have = nv && nv_size > 5 && nv_size <= SIZE - 4 && !memcmp(nv, "S1NV\1", 5);
+	if (nv && nv_size && !have) say("the NVRAM is not this game's: a new machine");
+	if (have) {
+		for (int i = 0; i < 4; i++) kept[i] = static_cast<unsigned char>(nv_size >> 8 * i);
+		memcpy(kept.data() + 4, nv, nv_size);
+	}
+	return start(error, error_size, [&] {
+		return launch("fh2", set, {}, true, have ? kept.data() : nullptr, SIZE, SIZE, nullptr, [](cgc_native_block &b) {
+			for (int i = 0; i < FH2_SWITCHES; i++) b.fast_switch[i] = g_fh2_closed[i];
+		});
+	});
+}
+
+int fh2_pinmame_run(int cycles) { return cycles; }
+
+unsigned fh2_pinmame_nvram(unsigned char *dst, unsigned capacity)
+{
+	std::vector<unsigned char> kept(cgc_native_block::FRAM);
+	if (!fram_out(kept.data(), unsigned(kept.size()), unsigned(kept.size()))) return 0;
+	const uint32_t size = kept[0] | kept[1] << 8 | kept[2] << 16 | uint32_t(kept[3]) << 24;
+	if (size > kept.size() - 4) return 0;
+	if (dst && size <= capacity) memcpy(dst, kept.data() + 4, size);
+	return size;
+}
+
+// Each change is counted, for the board to see one that is over before its next look (cgc_run_fh2.cpp)
+void fh2_pinmame_set_switch(int roster, int closed)
+{
+	if (roster < 1 || roster > FH2_SWITCHES) return;
+	const int i = roster - 1;
+	const unsigned char now = closed ? 1 : 0;
+	const bool changed = g_fh2_closed[i] != now;
+	g_fh2_closed[i] = now;
+	if (g.block && changed) g.block->fast_switch[i].store((g.block->fast_switch[i].load(std::memory_order_relaxed) + 2) ^ 1, std::memory_order_release);
+}
+
+int fh2_pinmame_switch_closed(int roster) { return roster >= 1 && roster <= FH2_SWITCHES ? g_fh2_closed[roster - 1] : 0; }
+
+int fh2_pinmame_driver(int n)
+{
+	const cgc_native_block *const b = driven();
+	if (!b || n < 0 || n >= FH2_DRIVERS) return 0;
+	const uint32_t v = b->driver[n].load(std::memory_order_relaxed);
+	const bool pulsed = v >> 2 != g.pulses[n];
+	g.pulses[n] = v >> 2;
+	return (v & 1) || pulsed ? 1 : 0;
+}
+
+int fh2_pinmame_driver_held(int n)
+{
+	const cgc_native_block *const b = driven();
+	return b && n >= 0 && n < FH2_DRIVERS && (b->driver[n].load(std::memory_order_relaxed) & 2) ? 1 : 0;
+}
+
+int fh2_pinmame_lamp(int n) { return n >= 0 && n < FH2_LAMPS ? fh2_pinmame_classic_lamps(n / 8) >> (n % 8) & 1 : 0; }
+
+int fh2_pinmame_gi(int n)
+{
+	const cgc_native_block *const b = driven();
+	return b && n >= 0 && n < FH2_GIS ? b->kit_gi[n].load(std::memory_order_relaxed) : 0;
+}
+
+unsigned fh2_pinmame_watchdogs(void) { return g.block ? g.block->packets.load(std::memory_order_relaxed) : 0; }
+
+/* The 1990 game's board. The helper gives a switch to whichever board has the playfield, so its numbers are only
+   turned into the kit's here; and its outputs come where the kit's do */
+int fh2_pinmame_classic(void) { const cgc_native_block *const b = driven(); return b ? b->kit_classic.load(std::memory_order_acquire) : 0; }
+
+void fh2_pinmame_classic_switch(int no, int active)
+{
+	const int column = no / 10, row = no % 10;
+	if (column < 1 || column > 8 || row < 1 || row > 8) return;
+	fh2_pinmame_set_switch(no == 11 ? 2 : no == 12 ? 1 : (column - 1) * 8 + row, active);
+}
+
+void fh2_pinmame_classic_cabinet(int bits) { for (int n = 0; n < 8; n++) fh2_pinmame_set_switch(81 + n, bits >> n & 1); }
+
+int fh2_pinmame_classic_solenoid(int no)
+{
+	const cgc_native_block *const b = driven();
+	return b && no >= 1 && no <= FH2_DRIVERS ? int(b->driver[no - 1].load(std::memory_order_relaxed) & 1) : 0;
+}
+
+int fh2_pinmame_classic_lamps(int column)
+{
+	const cgc_native_block *const b = driven();
+	return b && column >= 0 && column < 8 ? b->kit_lamps[column].load(std::memory_order_relaxed) : 0;
+}
+
+int fh2_pinmame_classic_gi(int n) { return fh2_pinmame_gi(n); }
+int fh2_pinmame_classic_flippers(void) { const cgc_native_block *const b = driven(); return b && b->flippers.load(std::memory_order_relaxed) ? 1 : 0; }
+
+unsigned fh2_pinmame_display(int display, unsigned char *bgra, unsigned *width, unsigned *height)
+{
+	if (!driven() || !g.dumb || display < 0 || display >= FH2_DISPLAYS) return 0;
+	const auto &lcd = g.lcds()->lcd[display];
+	const unsigned frames = __atomic_load_n(&lcd.frames, __ATOMIC_ACQUIRE);
+	if (!frames) return 0;
+	const uint64_t from = uint64_t(__atomic_load_n(&lcd.handle, __ATOMIC_ACQUIRE)) << 24, bytes = uint64_t(lcd.width) * lcd.height * 4;
+	if (from < 1u << 24 || bytes > FH2_LCD_MAX || from + bytes > cgc_native_block::DUMB_SIZE) return 0;
+	if (width) *width = lcd.width;
+	if (height) *height = lcd.height;
+	if (bgra) memcpy(bgra, g.dumb + from, bytes);
+	return frames;
+}
+
+void fh2_pinmame_audio(short *dst, unsigned frames)
+{
+	const unsigned n = pf_pinmame_audio(dst, frames);
+	memset(dst + 2 * n, 0, size_t(frames - n) * 4);
+}

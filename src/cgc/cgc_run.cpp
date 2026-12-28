@@ -40,6 +40,8 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/ioctl.h>
@@ -213,6 +215,59 @@ void keep_to_fast_cores()
 	if (fast_ones >= 3) sched_setaffinity(0, sizeof(fast), &fast);
 }
 
+// A descriptor from the child to this process
+bool send_descriptor(int sock, int fd)
+{
+	char byte = 0;
+	iovec iov = { &byte, 1 };
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+	msghdr msg = {};
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof(control);
+	cmsghdr *c = CMSG_FIRSTHDR(&msg);
+	c->cmsg_level = SOL_SOCKET;
+	c->cmsg_type = SCM_RIGHTS;
+	c->cmsg_len = CMSG_LEN(sizeof(int));
+	std::memcpy(CMSG_DATA(c), &fd, sizeof(int));
+	return sendmsg(sock, &msg, 0) >= 0;
+}
+
+int receive_descriptor(int sock)
+{
+	int fd = -1;
+	pollfd pf = { sock, POLLIN, 0 };
+	char byte;
+	iovec iov = { &byte, 1 };
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+	msghdr msg = {};
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof(control);
+	if (poll(&pf, 1, 60000) > 0 && recvmsg(sock, &msg, MSG_CMSG_CLOEXEC) == 1)
+		for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+			if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) std::memcpy(&fd, CMSG_DATA(c), sizeof(int));
+	return fd;
+}
+
+// The child's network has the loopback alone, which is down at first: up, with something that listens at a port
+int listen_on(int port)
+{
+	const int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
+	ifreq up = {};
+	std::strcpy(up.ifr_name, "lo");
+	up.ifr_flags = IFF_UP | IFF_RUNNING;
+	sockaddr_in at = {};
+	at.sin_family = AF_INET;
+	at.sin_port = htons(uint16_t(port));
+	at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	const bool ok = s >= 0 && ioctl(s, SIOCSIFFLAGS, &up) == 0 && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0
+		&& bind(s, reinterpret_cast<const sockaddr *>(&at), sizeof(at)) == 0 && listen(s, 4) == 0;
+	return ok ? s : -1;
+}
+
 [[noreturn]] void child(const plan &p)
 {
 	const auto fail = [](const string &what) { dprintf(2, "cgc-run: %s: %s\n", what.c_str(), std::strerror(errno)); _exit(111); };
@@ -232,6 +287,7 @@ void keep_to_fast_cores()
 	text("/proc/self/setgroups", "deny");
 	text("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n");
 	text("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n");
+	if (const int port = p.game->listen_port(); port && !send_descriptor(p.sock, listen_on(port))) fail("listen");
 	if (mount("none", "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) fail("make / private");
 	if (mount("cgc", p.stage.c_str(), "tmpfs", MS_NOSUID, "size=64m,mode=0755") != 0) fail("tmpfs");
 	std::error_code ec;
@@ -267,11 +323,12 @@ void keep_to_fast_cores()
 	if (ec) { errno = ec.value(); fail(root); }
 	const bool own = p.game->own_devices();
 	if (own) keep_to_fast_cores();
-	else put(p.stage + "/libcgcalign.so", cgc_align_so, sizeof(cgc_align_so), 0755);
+	put(p.stage + "/libcgcalign.so", cgc_align_so, sizeof(cgc_align_so), 0755);
 	for (const char *d : { "/dev", "/proc", "/tmp", "/var" }) fs::create_directories(p.stage + d, ec);
 	p.game->stage([&](const string &path, const string &what) {
 		fs::create_directories(fs::path(p.stage + path).parent_path(), ec);
 		if (path.back() == '/') return;
+		if (what.rfind("=", 0) == 0) { text(p.stage + path, ""); bind(what.substr(1), p.stage + path); return; }
 		if (what.rfind("->", 0) != 0) { text(p.stage + path, what); return; }
 		if (symlink(what.c_str() + 2, (p.stage + path).c_str()) != 0) fail("link " + path);
 	});
@@ -334,20 +391,7 @@ void keep_to_fast_cores()
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fail("no_new_privs");
 	const int listener = int(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog));
 	if (listener < 0) fail("seccomp");
-	char byte = 0;
-	iovec iov = { &byte, 1 };
-	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-	msghdr msg = {};
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	msg.msg_control = control;
-	msg.msg_controllen = sizeof(control);
-	cmsghdr *c = CMSG_FIRSTHDR(&msg);
-	c->cmsg_level = SOL_SOCKET;
-	c->cmsg_type = SCM_RIGHTS;
-	c->cmsg_len = CMSG_LEN(sizeof(int));
-	std::memcpy(CMSG_DATA(c), &listener, sizeof(int));
-	if (sendmsg(p.sock, &msg, 0) < 0) fail("send the listener");
+	if (!send_descriptor(p.sock, listener)) fail("send the listener");
 	run();
 	_exit(111);
 }
@@ -363,8 +407,8 @@ int main(int argc, char **argv)
 	std::vector<string> options;
 	for (int i = 3; i < argc; i++) options.push_back(argv[i]);
 	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : kind == "cc" ? make_cactus_canyon(options)
-		: kind == "totan" ? make_arabian_nights(options) : nullptr;
-	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc|totan <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
+		: kind == "totan" ? make_arabian_nights(options) : kind == "fh2" ? make_funhouse(options) : nullptr;
+	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc|totan|fh2 <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
 	plan p;
 	p.set = argv[2];
 	p.game = machine.get();
@@ -416,6 +460,7 @@ int main(int argc, char **argv)
 	std::vector<uint8_t> fram;
 	if (!fram_path.empty() && read_file(fram_path, fram) && fram.size() == fram_size) { std::memcpy(b.fram, fram.data(), fram_size); b.fram_valid = 1; }
 
+	machine->in_set(p.set);
 	machine->prepare(b);
 
 	const int mem_fd = g_physical = memory_file("mem", PHYS_SIZE), out_fd = memory_file("out", 0);
@@ -449,19 +494,13 @@ int main(int argc, char **argv)
 
 	int listener = -1;
 	const bool own = machine->own_devices();
+	if (error.empty() && game > 0 && machine->listen_port()) {
+		const int at = receive_descriptor(sock[0]);
+		if (at < 0) error = "the program's surroundings could not be made";
+		else machine->listener(at);
+	}
 	if (error.empty() && game > 0 && !own) {
-		pollfd pf = { sock[0], POLLIN, 0 };
-		char byte;
-		iovec iov = { &byte, 1 };
-		alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-		msghdr msg = {};
-		msg.msg_iov = &iov;
-		msg.msg_iovlen = 1;
-		msg.msg_control = control;
-		msg.msg_controllen = sizeof(control);
-		if (poll(&pf, 1, 60000) > 0 && recvmsg(sock[0], &msg, MSG_CMSG_CLOEXEC) == 1)
-			for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
-				if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) std::memcpy(&listener, CMSG_DATA(c), sizeof(int));
+		listener = receive_descriptor(sock[0]);
 		if (listener < 0) error = "the program's surroundings could not be made";
 	}
 
@@ -650,6 +689,7 @@ int main(int argc, char **argv)
 
 	if (error.empty()) {
 		publish_fram();
+		machine->finish();
 		if (!dump_path.empty()) {              // dump=<folder>: the program's own logs and its three pictures
 			std::error_code ec;
 			for (const char *n : { "z4.log", "z5.log", "score.log" }) fs::copy_file("/proc/" + std::to_string(game) + "/root/tmp/" + n, dump_path + "/" + n, fs::copy_options::overwrite_existing, ec);

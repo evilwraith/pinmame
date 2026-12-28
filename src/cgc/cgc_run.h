@@ -45,14 +45,18 @@ public:
 	virtual uint32_t fram_size() const = 0;
 	virtual std::vector<uint32_t> calls() const = 0;                          // the system calls those changes make: numbers ARM does not use
 	virtual bool data_folders() const { return false; }                       // the folders in the program's own are bound as they are, not file by file
-	virtual bool own_devices() const { return false; }                        // a 64-bit program whose devices are a library in its own process: none of its calls comes here
+	virtual bool own_devices() const { return false; }                        // a program whose devices are a library in its own process, or not calls at all: none of its calls comes here
+	virtual int listen_port() const { return 0; }                             // a port of the program's own network, for listener()
+	virtual void in_set(const std::string &folder) { (void)folder; }
 	virtual void prepare(const cgc_native_block &block) { (void)block; }      // what the host gave, for stage()
-	using stage_file = std::function<void (const std::string &path, const std::string &text)>; // a path that ends in / is a folder; a text "->name" makes a link
+	using stage_file = std::function<void (const std::string &path, const std::string &text)>; // a path that ends in / is a folder; a text "->name" makes a link, "=name" is the machine's own file of that name
 	virtual void stage(const stage_file &put) const { (void)put; }
 	virtual const char *title() const = 0;
 
 	// ---- the machine
+	virtual void listener(int fd) { (void)fd; }                               // before start()
 	virtual void start(cgc_run &run) = 0;
+	virtual void finish() {}                                                  // the run is over: its threads end
 	virtual int device(const std::string &path, cgc_devices::kind kind) { (void)path; (void)kind; return -1; } // a descriptor for a device of its own
 	// One of calls(): the result, and in `packet` whether the board has had its outputs. false ends the run, with why
 	virtual bool call(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint64_t now, int64_t &result, bool &packet, std::string &why) = 0;
@@ -70,3 +74,4 @@ std::unique_ptr<cgc_game> make_pulp_fiction(const std::vector<std::string> &opti
 std::unique_ptr<cgc_game> make_wpc_remake(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_cactus_canyon(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_arabian_nights(const std::vector<std::string> &options);
+std::unique_ptr<cgc_game> make_funhouse(const std::vector<std::string> &options);
