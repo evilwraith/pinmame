@@ -56,8 +56,9 @@ public:
    static std::string GameDir(const std::string& procRoot, const std::string& gameName);
 
    // A game that is not installed may lie beside its folder as its maker delivers it: Spooky's
-   // <game>-gamecode.pkg in pinmame/roms, next to pinmame/proc (the game "TNA": tna-gamecode.pkg),
-   // with its owner's key in a file of the same name ending in .key. A table that names no game (an empty
+   // <game>-gamecode.pkg in pinmame/roms, next to pinmame/proc (the game "TNA": tna-gamecode.pkg), or
+   // with its version, rm-gamecode-20230322.pkg (the game "RM"), and its owner's key in a file of the
+   // same name, with or without the version, ending in .key. A table that names no game (an empty
    // gameName) gets the first package's. Or as a zip in either folder: the game folder, or Dutch Pinball's
    // own zips of Bride of Pinbot 2.0. PackageWaiting says, cheaply, that something is there to look into.
    // SetUpGame makes procRoot/<game> from it, once, through the host script (--setup, game_zip.py):
