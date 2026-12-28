@@ -38,7 +38,7 @@ static uint16_t adc_sample(uint32_t phase)
 {
 	if (phase >= ADC_LOW_SAMPLES) return ADC_HIGH;
 	constexpr double pi = 3.1415926535897932384626433832795;
-	return uint16_t(ADC_THRESHOLD - (int)std::lround((float)ADC_VALLEY * std::sinf(((float)phase + 0.5f) * (float)(pi / ADC_LOW_SAMPLES))));
+	return uint16_t(ADC_THRESHOLD - (int)std::lround((float)ADC_VALLEY * std::sin(((float)phase + 0.5f) * (float)(pi / ADC_LOW_SAMPLES))));
 }
 
 // A board counts time in ticks at the rate its GetVersion reports; the game converts the times
