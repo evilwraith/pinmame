@@ -12,7 +12,8 @@ too, with changes of this fork, because the game runs beside the emulation here 
 `pf_look_switch`), a coil is read when the host asks (`pf_coils`, `pf_getSol`, and `GEN_CGC` beside
 `GEN_SPOOKY` in `core.c`); and `osd_get_full_path` answers 1 for a path in this fork, 0 in VPMU's.
 `src/wpc/cgcwpc.c` is VPMU's with fewer: the same answer of `osd_get_full_path`, `wr_catch_up` (late sound), the
-coin door and the switches given before the start, and `CORE_VIDEO_DMD` on its picture.
+coin door and the switches given before the start, `CORE_VIDEO_DMD` on its picture, and a flipper coil's release
+reported at once.
 
 VPMU emulates the game's CPU. This fork runs the game as the 32-bit ARM program it is, in namespaces of its
 own, and answers its devices with VPMU's board model:
