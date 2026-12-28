@@ -13,7 +13,7 @@
 struct cgc_native_block
 {
 	static constexpr uint64_t DUMB_SIZE = 64ull << 24; // the DRM buffers, each at its handle << 24
-	static constexpr uint32_t MAGIC = 0x43474334; // "CGC4": the layout's version
+	static constexpr uint32_t MAGIC = 0x43474335; // "CGC5": the layout's version
 	static constexpr uint32_t SWITCHES = 80, SWITCH_RING = 1024, FRAM = 32768, AUDIO_FRAMES = 48000, LEVELS = 146,
 		WATCHES = 256, WATCH_SIZE = 0x1b;
 	static constexpr uint64_t HOLD = 34000000; // ns, two frames of a host at 60 a second: some coil pulses are 2 ms
@@ -49,7 +49,13 @@ struct cgc_native_block
 	uint32_t watched;                  // its address in the program
 	std::atomic<uint32_t> watch_head;
 	uint8_t watch[WATCHES][WATCH_SIZE];
-	// ... and the picture last shown: a buffer in the memory given as the helper's dumb=, at handle << 24
+	// Cactus Canyon's, here: its packet (24 bytes), the cabinet's lamps with it (2) and the J8 LED (1); its switches, by
+	// its own numbers, host to helper; and what its board was last told, helper to host (cgc_public.h; a command's
+	// argument + 1, 0 before the first)
+	std::atomic<uint8_t> contacts[92];
+	std::atomic<uint8_t> saloon[14], rgb[112], j118[3];
+	std::atomic<int16_t> command[256];
+	// The remakes' and Cactus Canyon's picture last shown: a buffer in the memory given as the helper's dumb=, at handle << 24
 	struct shown { uint32_t handle, width, height, pitch, bpp; };
 	std::atomic<uint32_t> pictures, picture_seq; // how many so far; odd: `picture` is being written
 	shown picture;

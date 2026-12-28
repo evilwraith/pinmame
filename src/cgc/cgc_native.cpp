@@ -1,12 +1,13 @@
 // license:BSD-3-Clause
 
-/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c and cgcwpc.c call (cgc_public.h),
+/* The Chicago Gaming subsystem, native form: the functions src/wpc/cgcpf.c, cgcwpc.c and cgccc.c call (cgc_public.h),
    answered from the block shared with the helper process that runs the game program (cgc_run.cpp, cgc_native.h).
 
    VPMU, where the driver and the board model come from, emulates the ARM the program is for and implements
    these functions in cgc_pinmame.cpp. Here the program runs as the native process it is, at the time of the
-   wall clock: pf_pinmame_run() and wpc_pinmame_run() have nothing to run, and what the host is late with is late for the game. */
+   wall clock: pf_pinmame_run() and its like have nothing to run, and what the host is late with is late for the game. */
 
+#include "cgc_cc_board.h"
 #include "cgc_native.h"
 #include "cgc_pf_program.h"
 #include "cgc_public.h"
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -70,6 +72,9 @@ struct machine
 	uint32_t pictures = 0, shown = 0;
 	cgc_native_block::shown picture = {};
 	std::vector<unsigned char> band;
+	// Cactus Canyon: the board its packets are run through again, for the outputs' histories, and the time not yet looked at
+	std::unique_ptr<cgc_cc_board> cc;
+	int cycles = 0;
 };
 
 machine g;
@@ -77,6 +82,7 @@ string g_error; // why the last machine did not start, or stopped by itself (cgc
 std::atomic<int> g_starting;       // the host's setup progress (cgc_native_loading): 1 unpacking, 2 starting
 std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
 unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
+unsigned char g_cc_contacts[CC_SWITCHES];         // Cactus Canyon's
 std::atomic<bool> g_over;     // the machine ended by itself: its outputs are off, whatever the block last said
 std::mutex g_switches;
 std::mutex g_lock; // the machine coming and going against a memory read on another thread
@@ -287,18 +293,27 @@ unsigned fram_out(unsigned char *dst, unsigned capacity, unsigned size)
 	return size;
 }
 
-/* A remake's emuio, a copy a look. The helper takes one with each of the program's packets, about 1050 a second; the
-   driver looks once an emulated millisecond, a host's frame of them at a time. So the copies wait here, as many as
-   that needs: what was never needed over 64 looks is left out, its solenoids' bits kept in the next one */
-bool next_watch(unsigned char *dst, unsigned size)
+/* The copies of a remake's emuio, or Cactus Canyon's packets, one a look. The helper makes one with each of the
+   program's packets, about 1050 a second; the driver looks once an emulated millisecond, a host's frame of them at
+   a time. So they wait here, as many as that needs: what was never needed over 64 looks is to be skipped */
+constexpr uint32_t N = cgc_native_block::WATCHES;
+uint32_t watches_waiting(uint32_t &skip)
 {
-	constexpr uint32_t N = cgc_native_block::WATCHES, SPARE = 2, LOOKS = 64;
-	cgc_native_block *const b = g.block;
-	const uint32_t waiting = b->watch_head.load(std::memory_order_acquire) - g.watch_tail;
-	uint32_t skip = 0;
+	constexpr uint32_t SPARE = 2, LOOKS = 64;
+	const uint32_t waiting = g.block->watch_head.load(std::memory_order_acquire) - g.watch_tail;
+	skip = 0;
 	g.watch_low = g.watch_looks ? std::min(g.watch_low, waiting) : waiting;
 	if (waiting > N / 2) { skip = waiting - 1; g.watch_looks = 0; }        // the host was away
 	else if (++g.watch_looks >= LOOKS) { skip = g.watch_low > SPARE ? g.watch_low - SPARE : 0; g.watch_looks = 0; }
+	return waiting;
+}
+
+// emuio's next copy, with the solenoids' bits of those skipped
+bool next_watch(unsigned char *dst, unsigned size)
+{
+	cgc_native_block *const b = g.block;
+	uint32_t skip = 0;
+	const uint32_t waiting = watches_waiting(skip);
 	if (waiting) {
 		unsigned char on[5] = {};
 		for (; skip; skip--, g.watch_tail++)
@@ -567,3 +582,99 @@ unsigned wpc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *hei
 
 unsigned wpc_pinmame_audio_rate(void) { return pf_pinmame_audio_rate(); }
 unsigned wpc_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }
+
+// ---------------------------------------------------------------- Cactus Canyon
+
+int cc_pinmame_start(const cgc_file *files, unsigned count, const char *set,
+                     const unsigned char *fram, unsigned fram_size, char *error, unsigned error_size)
+{
+	string program = "program=/home/debian/pin/pin"; // 1.1.7: on CGC OS, at /opt/pin
+	for (unsigned i = 0; i < count; i++) if (files[i].path && !strcmp(files[i].path, "/opt/pin/pin")) program = "program=/opt/pin/pin";
+	return start(error, error_size, [&] {
+		const int ok = launch("cc", set, { program }, true, fram, fram_size, CC_FRAM_SIZE, nullptr, [](cgc_native_block &b) {
+			for (int i = 0; i < CC_SWITCHES; i++) b.contacts[i] = g_cc_contacts[i];
+		});
+		if (ok) {
+			g.cc = std::make_unique<cgc_cc_board>(nullptr, nullptr);
+			g.cc->power_up();
+		}
+		return ok;
+	});
+}
+
+// A look at the outputs each millisecond of the emulation's: the board here gets the packets due by then. After a
+// host's absence the last 32 are enough: a history is no longer
+int cc_pinmame_run(int cycles)
+{
+	constexpr int LOOK = CGC_CPU_HZ / 1000;
+	const cgc_native_block *const b = driven();
+	if (!b || !g.cc) return cycles;
+	for (g.cycles += cycles; g.cycles >= LOOK; g.cycles -= LOOK) {
+		uint32_t skip = 0;
+		const uint32_t waiting = watches_waiting(skip);
+		if (!waiting) continue;
+		if (waiting > N / 2) { g.watch_tail += waiting - 32; skip = 31; }
+		for (uint32_t i = 0; i <= skip; i++, g.watch_tail++) {
+			const uint8_t *const p = b->watch[g.watch_tail % N];
+			g.cc->cabinet_out(p + CC_PIC_PACKET);
+			g.cc->aux(p[CC_PIC_PACKET + 2]);
+			g.cc->packet(p, nullptr, CC_PIC_PACKET);
+		}
+	}
+	return cycles;
+}
+
+unsigned cc_pinmame_fram(unsigned char *dst, unsigned capacity) { return fram_out(dst, capacity, CC_FRAM_SIZE); }
+
+int cc_pinmame_adjustment(int n)
+{
+	const cgc_native_block *const b = g.block;
+	const int at = 0xC00 + 2 * n;
+	return b && b->fram_valid && n >= 0 && at + 1 < CC_FRAM_SIZE ? b->fram[at] | b->fram[at + 1] << 8 : -1;
+}
+
+void cc_pinmame_set_switch(int no, int closed)
+{
+	if (no < 0 || no >= CC_SWITCHES) return;
+	g_cc_contacts[no] = closed ? 1 : 0;
+	if (g.block) g.block->contacts[no].store(g_cc_contacts[no], std::memory_order_relaxed);
+}
+
+int cc_pinmame_switch_closed(int no) { return no >= 0 && no < CC_SWITCHES ? g_cc_contacts[no] : 0; }
+
+void cc_pinmame_outputs(unsigned char *pic, unsigned char *cabinet)
+{
+	const cgc_cc *const cc = driven() ? g.cc.get() : nullptr;
+	if (pic) { if (cc) memcpy(pic, cc->pic_packet(), CC_PIC_PACKET); else memset(pic, 0, CC_PIC_PACKET); }
+	if (cabinet) { if (cc) memcpy(cabinet, cc->cabinet_outputs(), 2); else memset(cabinet, 0, 2); }
+}
+
+void cc_pinmame_output_history(unsigned *history)
+{
+	const cgc_cc *const cc = driven() ? g.cc.get() : nullptr;
+	for (int n = 0; n < CC_OUTPUTS; n++) history[n] = cc ? cc->history(n) : 0;
+}
+
+void cc_pinmame_rgb(unsigned char *rgb)
+{
+	const cgc_native_block *const b = driven();
+	for (int n = 0; n < CC_RGB_CHANNELS; n++) rgb[n] = b ? b->rgb[n].load(std::memory_order_relaxed) : 0;
+}
+
+int cc_pinmame_command(int cmd) { return g.block && cmd >= 0 && cmd < 256 ? g.block->command[cmd].load(std::memory_order_relaxed) - 1 : -1; }
+
+void cc_pinmame_j118(unsigned char *rgb)
+{
+	const cgc_native_block *const b = driven();
+	for (int c = 0; c < 3; c++) rgb[c] = b ? b->j118[c].load(std::memory_order_relaxed) : 0;
+}
+
+void cc_pinmame_saloon(unsigned char *state)
+{
+	const cgc_native_block *const b = driven();
+	for (int n = 0; n < CC_SALOON_STATE; n++) state[n] = b ? b->saloon[n].load(std::memory_order_relaxed) : 0;
+}
+
+unsigned cc_pinmame_display(unsigned char *bgra, unsigned *width, unsigned *height) { return wpc_pinmame_display(bgra, width, height); }
+unsigned cc_pinmame_audio_rate(void) { return pf_pinmame_audio_rate(); }
+unsigned cc_pinmame_audio(short *dst, unsigned frames) { return pf_pinmame_audio(dst, frames); }

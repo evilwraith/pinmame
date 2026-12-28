@@ -3668,6 +3668,8 @@ DRIVER(pulpf,104)       //CGC:      2026    Pulp Fiction (1.04)
 DRIVER(afmr,100)        //CGC:      2017    Attack From Mars (remake, 1.0)
 DRIVER(mbr,103)         //CGC:      2019    Monster Bash (remake, 1.0.3)
 DRIVER(mmr,300)         //CGC:      2020    Medieval Madness (remake, 3.0.0)
+DRIVER(ccr,115)         //CGC:      2021    Cactus Canyon (remake, 1.15 Saloon)
+DRIVER(ccr,117)         //CGC:      2026    Cactus Canyon (remake, 1.1.7 Saloon)
 #endif
 #if HAS_PROCGAME
 DRIVERNV(procgame)      //P-ROC:    2013-   any P-ROC game (pyprocgame, SkeletonGame), from the folder the host names
