@@ -1058,7 +1058,7 @@ and regional machines OPDB does not carry. The rest are matching failures: add t
 | `che_cho`          | Cheech & Chong: Road-Trip'pin (Harley-Davidson unofficial MOD) | 2021 | Bally/watacaractr         | `src/wpc/sims/wpc/full/hd.c` |
 | `beav_butt`        | Beavis and Butt-Head (Class of 1812 MOD)                       | 2023 | Gottlieb                  | `src/wpc/gts3games.c`        |
 | `acd_170_ac`       | American Country (AC/DC MOD)                                   | 2024 | Stern                     | `src/wpc/sam.c`              |
-| `gnarlybot`        | GNARLYBOT (Radical! unofficial MOD)                            | 2026 | Bally/JamFactory          | `src/wpc/s11games.c`         |
+| `gnarlybot`        | GNARLYBOT (Radical! P-3 MOD)                                   | 2026 | Bally/JamFactory          | `src/wpc/s11games.c`         |
 | `alcapone`         | Al Capone                                                      |      | LTD                       | `src/wpc/ltdgames.c`         |
 | `alienwar`         | Alien Warrior                                                  |      | LTD                       | `src/wpc/ltdgames.c`         |
 | `arizona`          | Arizona                                                        |      | LTD                       | `src/wpc/ltdgames.c`         |
@@ -1156,8 +1156,8 @@ scripts/gen_supported_machines.py
 
 The script reads a cached copy of OPDB and re-downloads only with `--refresh`; `--check`
 fails if this file is out of date. Machine data comes from the OPDB snapshot of
-**2026-12-23**; driver data from `src/wpc` at the commit this file was generated from, on
-**2026-12-23**.
+**2026-12-27**; driver data from `src/wpc` at the commit this file was generated from, on
+**2026-12-27**.
 
 A machine is one OPDB *group*, so a title and its remakes are one row, dated and credited
 to the original. Its status is that of the *worst* of its ROM sets, so "fully working"
