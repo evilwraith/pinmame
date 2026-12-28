@@ -513,6 +513,8 @@ static void wr_start(const wr_build *build)
   core_set_pwm_output_type(CORE_MODOUT_SOL0 + 29 - 1, 3, CORE_MODOUT_PULSE);
   core_set_pwm_output_type(CORE_MODOUT_SOL0 + 33 - 1, 16, CORE_MODOUT_LEGACY_SOL_2_STATE);
   coreGlobals.hasModulatedFlippers = TRUE;
+  /* a flipper coil gives one power pulse, then holds steadily: its release is reported at once, not 60 ms later (wpc.c) */
+  for (int i = 45; i <= 48; i++) coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + i - 1].state.sol.switchDownLatency = 0.015f;
   if (build->outputs) build->outputs();
   /* the GI: the remake's own levels, 0-8, as they are */
   coreGlobals.nGI = WR_GI;
