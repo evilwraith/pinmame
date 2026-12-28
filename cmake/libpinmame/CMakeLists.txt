@@ -965,36 +965,3 @@ endif()
 if(TARGET pinmame_static)
    pinmame_enable_spike1(pinmame_static)
 endif()
-
-# --- Spooky subsystem (src/spooky)
-# On by default on Linux; -DPINMAME_SPOOKY=OFF leaves neither its sets nor its CPU registered -
-# see cmake/spooky.cmake
-include(${CMAKE_SOURCE_DIR}/cmake/spooky.cmake)
-if(TARGET pinmame_shared)
-   pinmame_enable_spooky(pinmame_shared)
-endif()
-if(TARGET pinmame_static)
-   pinmame_enable_spooky(pinmame_static)
-endif()
-
-# --- Chicago Gaming subsystem (src/cgc)
-# On by default for Linux on aarch64, where the game runs as a native process beside the host;
-# -DPINMAME_CGC=OFF leaves neither its sets nor its CPU registered - see cmake/cgc.cmake
-include(${CMAKE_SOURCE_DIR}/cmake/cgc.cmake)
-if(TARGET pinmame_shared)
-   pinmame_enable_cgc(pinmame_shared)
-endif()
-if(TARGET pinmame_static)
-   pinmame_enable_cgc(pinmame_static)
-endif()
-
-# --- Stern SPIKE 2 subsystem (src/spike2)
-# On by default for Linux on aarch64, where a SPIKE 2 game can run as a native process beside the
-# host; -DPINMAME_SPIKE2=OFF leaves neither the set nor its CPU registered - see cmake/spike2.cmake
-include(${CMAKE_SOURCE_DIR}/cmake/spike2.cmake)
-if(TARGET pinmame_shared)
-   pinmame_enable_spike2(pinmame_shared)
-endif()
-if(TARGET pinmame_static)
-   pinmame_enable_spike2(pinmame_static)
-endif()

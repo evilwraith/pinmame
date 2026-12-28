@@ -56,13 +56,6 @@ PINMAME_DMD_MODE g_fDmdMode = PINMAME_DMD_MODE_BRIGHTNESS;
 char g_szGameName[256] = {}; // String containing requested game name (may be different from ROM if aliased), set by PinmameRun
 }
 
-#if HAS_SPIKE2
-#include "../spike2/spike2_public.h"
-extern "C" {
-#include "spike2.h"
-}
-#endif
-
 // Run state: 0 stopped, 2 starting (PinmameRun), 1 running (end of the core's machine init), 3 stopping (start of its
 // machine stop). The API only touches the emulation in state 1, under a shared lock of _stateMutex: the game thread
 // takes it exclusively to change the state, so it can't leave state 1 (and tear down) while an API call is in flight
@@ -71,13 +64,6 @@ static char _recordName[256] = {};   // PinmameSetRecord()
 static char _playbackName[256] = {}; // PinmameSetPlayback()
 static std::shared_mutex _stateMutex;
 static inline bool IsEmulationRunning() { return _isRunning == 1; }
-#if HAS_SPIKE2
-// A SPIKE 2 machine's numbers are not a matrix's (src/wpc/spike2.c): while the spike2 set runs, the switch, lamp,
-// solenoid and mech calls go to src/spike2 as they are. Switches also before it runs, once a game is named: a
-// table sets its trough before it starts the machine, and they are handed to the game when it is alive
-static inline bool Spike2Runs() { return _isRunning == 1 && spike2_machine_running(); }
-static inline bool Spike2TakesSwitches() { return spike2_selected() && (_isRunning == 0 || strcmp(g_szGameName, "spike2") == 0); }
-#endif
 static std::atomic<int> _timeToQuit = 0; // written by PinmameStop on the host thread, polled by the game thread
 static PinmameConfig* _p_Config = nullptr;
 static std::thread* _p_gameThread = nullptr;
@@ -479,26 +465,20 @@ static const char* CheckGameAlias(const char* const romName)
  * GetGameNumFromString
  ******************************************************/
 
-/* Sets that VPMU has under another name than this library: a table made for it asks for that one. Looked up only for a
-   name that is no driver's, so a driver of that name would win */
-static const char* const _secondNames[][2] = {
-	{ "beetlejuice_261119", "beetlej_261119" },
-};
-
 static int GetGameNumFromString(const char* const name)
 {
-	const auto find = [](const char* const gameName) {
-		for (int gameNum = 0; drivers[gameNum]; gameNum++)
-			if (!strcasecmp(drivers[gameNum]->name, gameName))
-				return gameNum;
-		return -1;
-	};
+	int gameNum = 0;
+	const char* gameName = CheckGameAlias(name);
 
-	const char* const gameName = CheckGameAlias(name);
-	int gameNum = find(gameName);
-	for (const auto& second : _secondNames)
-		if (gameNum < 0 && !strcasecmp(second[0], gameName))
-			gameNum = find(second[1]);
+	while (drivers[gameNum]) {
+		if (!strcasecmp(drivers[gameNum]->name, gameName))
+			break;
+		gameNum++;
+	}
+
+	if (!drivers[gameNum])
+		return -1;
+
 	return gameNum;
 }
 
@@ -688,25 +668,6 @@ static bool UpdatePinmameDisplayBitmap(PinmameDisplay* pDisplay, struct mame_bit
 			}
 		}
 		return changed;
-	}
-
-	/* The same for a 32 bpp direct screen, unrotated (a game's own LCD picture, up to 1920x445, every
-	   frame): rows walked directly, 0x00RRGGBB per pixel as the drivers write it */
-	if (direct && (depth == 32) && (rotation == 0)) {
-		unsigned int changed = 0;
-		for (int y = 0; y < height; y++) {
-			const UINT32* __restrict const src = (const UINT32*)p_bitmap->line[top + y] + left;
-			UINT8* __restrict row = dst + (size_t)y * width * 3;
-			for (int x = 0; x < width; x++, row += 3) {
-				const UINT32 c = src[x];
-				const UINT8 r = (UINT8)(c >> 16), g = (UINT8)(c >> 8), b = (UINT8)c;
-				changed |= (unsigned int)((row[0] ^ r) | (row[1] ^ g) | (row[2] ^ b));
-				row[0] = r;
-				row[1] = g;
-				row[2] = b;
-			}
-		}
-		return changed != 0;
 	}
 
 	for (int y = 0; y < height; y++) {
@@ -1355,17 +1316,6 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGame(const char* const p_name, PinmameGameCa
 
 	int gameNum = GetGameNumFromString(p_name);
 
-#if HAS_SPIKE2
-	// A SPIKE 2 set in the table's own folder is a game this library has, under the set's name: it runs in the
-	// spike2 driver, which is what is described here but for the name and the description
-	static char spike2SetName[64], spike2SetDescription[160];
-	const bool spike2Set = gameNum < 0 && p_name && spike2_known_set(p_name, spike2SetDescription, sizeof(spike2SetDescription));
-	if (spike2Set) {
-		snprintf(spike2SetName, sizeof(spike2SetName), "%s", p_name);
-		gameNum = GetGameNumFromString("spike2");
-	}
-#endif
-
 	if (gameNum < 0)
 		return PINMAME_STATUS_GAME_NOT_FOUND;
 
@@ -1380,14 +1330,6 @@ PINMAMEAPI PINMAME_STATUS PinmameGetGame(const char* const p_name, PinmameGameCa
 	game.manufacturer = drivers[gameNum]->manufacturer;
 	game.flags = drivers[gameNum]->flags;
 	game.found = RomsetMissing(gameNum) == 0;
-#if HAS_SPIKE2
-	if (spike2Set) {
-		game.name = spike2SetName;
-		game.clone_of = drivers[gameNum]->name;
-		game.description = spike2SetDescription;
-		game.found = 1;
-	}
-#endif
 
 	if (callback)
 		(*callback)(&game, p_userData);
@@ -1905,10 +1847,6 @@ PINMAMEAPI PINMAME_HARDWARE_GEN PinmameGetHardwareGen()
 PINMAMEAPI int PinmameGetSwitch(const int swNo)
 {
 	const std::shared_lock lock(_stateMutex);
-#if HAS_SPIKE2
-	if (Spike2TakesSwitches())
-		return spike2_get_switch(swNo);
-#endif
 	return IsEmulationRunning() ? vp_getSwitch(swNo) : 0;
 }
 
@@ -1919,12 +1857,6 @@ PINMAMEAPI int PinmameGetSwitch(const int swNo)
 PINMAMEAPI void PinmameSetSwitch(const int swNo, const int state)
 {
 	const std::shared_lock lock(_stateMutex);
-#if HAS_SPIKE2
-	if (Spike2TakesSwitches()) {
-		spike2_set_switch(swNo, state ? 1 : 0);
-		return;
-	}
-#endif
 	if (!IsEmulationRunning())
 		return;
 
@@ -1938,13 +1870,6 @@ PINMAMEAPI void PinmameSetSwitch(const int swNo, const int state)
 PINMAMEAPI void PinmameSetSwitches(const PinmameSwitchState* const p_states, const int numSwitches)
 {
 	const std::shared_lock lock(_stateMutex);
-#if HAS_SPIKE2
-	if (Spike2TakesSwitches()) {
-		for (int i = 0; i < numSwitches; ++i)
-			spike2_set_switch(p_states[i].swNo, p_states[i].state ? 1 : 0);
-		return;
-	}
-#endif
 	if (!IsEmulationRunning())
 		return;
 
@@ -1968,10 +1893,6 @@ PINMAMEAPI uint32_t PinmameGetSolenoidMask(const int low)
 PINMAMEAPI void PinmameSetSolenoidMask(const int low, const uint32_t mask)
 {
 	vp_setSolMask(low, mask);
-#if HAS_SPIKE2
-	if (low == 2)
-		spike2_set_levels((int)mask); // the spike2 set's outputs are not PinMAME's arrays: it is told the mode
-#endif
 }
 
 /******************************************************
@@ -2017,10 +1938,6 @@ PINMAMEAPI int PinmameGetMaxSolenoids()
 PINMAMEAPI int PinmameGetSolenoid(const int solNo)
 {
 	const std::shared_lock lock(_stateMutex);
-#if HAS_SPIKE2
-	if (Spike2Runs())
-		return spike2_get_solenoid(solNo);
-#endif
 	if (!IsEmulationRunning() || solNo < 1 || solNo > CORE_MODOUT_SOL_MAX)
 		return 0;
 
@@ -2039,18 +1956,6 @@ PINMAMEAPI int PinmameGetChangedSolenoids(PinmameSolenoidState* const p_changedS
 	const std::shared_lock lock(_stateMutex);
 	if (!IsEmulationRunning())
 		return -1;
-
-#if HAS_SPIKE2
-	if (Spike2Runs()) {
-		int numbers[CORE_MODOUT_SOL_MAX], states[CORE_MODOUT_SOL_MAX];
-		const int count = spike2_changed_solenoids(numbers, states, CORE_MODOUT_SOL_MAX);
-		for (int i = 0; i < count; i++) {
-			p_changedStates[i].solNo = numbers[i];
-			p_changedStates[i].state = states[i];
-		}
-		return count;
-	}
-#endif
 
 	core_update_pwm_solenoids();
 
@@ -2080,11 +1985,6 @@ PINMAMEAPI int PinmameGetLamp(const int lampNo)
 	if (!IsEmulationRunning())
 		return 0;
 
-#if HAS_SPIKE2
-	if (Spike2Runs())
-		return spike2_get_lamp(lampNo);
-#endif
-
 	core_update_pwm_lamps();
 
 	return vp_getLamp(lampNo);
@@ -2099,18 +1999,6 @@ PINMAMEAPI int PinmameGetChangedLamps(PinmameLampState* const p_changedStates)
 	const std::shared_lock lock(_stateMutex);
 	if (!IsEmulationRunning())
 		return -1;
-
-#if HAS_SPIKE2
-	if (Spike2Runs()) {
-		static int numbers[CORE_MODOUT_LAMP_MAX], states[CORE_MODOUT_LAMP_MAX]; // one caller: the host's script thread
-		const int count = spike2_changed_lamps(numbers, states, CORE_MODOUT_LAMP_MAX);
-		for (int i = 0; i < count; i++) {
-			p_changedStates[i].lampNo = numbers[i];
-			p_changedStates[i].state = states[i];
-		}
-		return count;
-	}
-#endif
 
 	core_update_pwm_lamps();
 
@@ -2208,10 +2096,6 @@ PINMAMEAPI int PinmameGetMaxMechs()
 PINMAMEAPI int PinmameGetMech(const int mechNo)
 {
 	const std::shared_lock lock(_stateMutex);
-#if HAS_SPIKE2
-	if (Spike2Runs())
-		return spike2_get_mech(mechNo);
-#endif
 	return IsEmulationRunning() ? vp_getMech(mechNo) : 0;
 }
 
@@ -3588,9 +3472,7 @@ static void SetupMsgApiVideoDisplays()
             def.srcId.width = layout->start;
             def.srcId.height = layout->length;
          }
-         if (((layout->type & CORE_SEGMASK) == CORE_VIDEO) && (layout->type & CORE_VIDEO_DMD))
-            def.srcId.hardware = CTLPI_DISPLAY_HARDWARE_LCD_DISPLAY; // an LCD in the DMD's place (P-ROC games)
-         else if ((layout->type & CORE_SEGMASK) == CORE_VIDEO)
+         if ((layout->type & CORE_SEGMASK) == CORE_VIDEO)
             def.srcId.hardware = CTLPI_DISPLAY_HARDWARE_CRT_DISPLAY;
          else if ((layout->length < 128) || (layout->start < 16))
             def.srcId.hardware = CTLPI_DISPLAY_HARDWARE_UNKNOWN; // Mini display, usually LEDs
@@ -3743,8 +3625,8 @@ static void ReleaseMsgApi()
 
 static void OnGameStart(void*)
 {
-   // Queued by the game's thread, run later by the main one: a machine the host stopped in between (a SPIKE 2
-   // game that did not start) has no emulation state left to describe
+   // Queued by the game's thread, run later by the main one: a machine the host stopped in
+   // between has no emulation state left to describe
    if (_isRunning != 1)
       return;
    if (msgLocals.msgApi)
@@ -4453,43 +4335,9 @@ PINMAMEAPI PINMAME_STATUS PinmameSetGameDef(const uint8_t* game, size_t gameSize
 }
 
 extern "C" int pinheck_setup_progress(unsigned *done, unsigned *total);
-#if HAS_CGC
-#include "../cgc/cgc_native_public.h"
-#endif
-#if HAS_SPOOKY
-#include "../spooky/spooky_public.h"
-extern "C" {
-#include "spooky.h"
-}
-#endif
-
-PINMAMEAPI PINMAME_STATUS PinmameGetGameError(char* const p_buffer, const int size)
-{
-	if (p_buffer && size > 0)
-		p_buffer[0] = 0;
-	if (!IsEmulationRunning())
-		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-#if HAS_SPOOKY
-	if (p_buffer && size > 0 && (core_gameData->gen & GEN_SPOOKY))
-		snprintf(p_buffer, (size_t)size, "%s", spooky_game_error());
-#endif
-#if HAS_CGC
-	if (p_buffer && size > 0 && Machine && Machine->drv->cpu[0].cpu_type == CPU_CGC)
-		snprintf(p_buffer, (size_t)size, "%s", cgc_native_error());
-#endif
-	return PINMAME_STATUS_OK;
-}
 
 PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float* const p_fraction)
 {
-#if HAS_SPOOKY
-	if (const int doing = spooky_game_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
-		return doing;
-#endif
-#if HAS_CGC
-	if (const int doing = cgc_native_loading(p_text, size > 0 ? (unsigned)size : 0, p_fraction))
-		return doing;
-#endif
 	unsigned done = 0, total = 0;
 	const int active = pinheck_setup_progress(&done, &total);
 	if (p_text && size > 0) {
@@ -4500,143 +4348,4 @@ PINMAMEAPI int PinmameGetSetupProgress(char* const p_text, const int size, float
 	if (p_fraction)
 		*p_fraction = active ? (float)done / (float)total : -1.f;
 	return active;
-}
-
-#if HAS_SPIKE2
-static void Spike2LogInfo(const char* text) { libpinmame_log_info("%s", text); }
-static void Spike2LogError(const char* text) { libpinmame_log_error("%s", text); }
-#endif
-
-PINMAMEAPI PINMAME_STATUS PinmameSetSpike2Game(const PinmameSpike2Game* const p_game)
-{
-#if HAS_SPIKE2
-	// read by the spike2 driver's machine init, on the game thread
-	if (_isRunning && strcmp(g_szGameName, "spike2") == 0) {
-		libpinmame_log_error("PinmameSetSpike2Game(): cannot change the SPIKE 2 game while it is running");
-		return PINMAME_STATUS_GAME_ALREADY_RUNNING;
-	}
-	spike2_set_log(Spike2LogInfo, Spike2LogError);
-	if (!p_game) {
-		spike2_set_game(nullptr);
-		return PINMAME_STATUS_OK;
-	}
-	const spike2_setup setup = { p_game->p_dir, p_game->p_map, p_game->p_stage, p_game->p_lcdOutput, p_game->p_waylandDisplay,
-		p_game->p_xdgRuntimeDir, p_game->p_gpuDir };
-	return spike2_set_game(&setup) ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_ALREADY_RUNNING;
-#else
-	(void)p_game;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameFindSpike2Game(const char* const p_tableDir, const char* const p_map, char* const p_dir, const int dirSize)
-{
-	if (p_dir && dirSize > 0)
-		p_dir[0] = 0;
-#if HAS_SPIKE2
-	spike2_set_log(Spike2LogInfo, Spike2LogError);
-	return p_dir && dirSize > 0 && spike2_find_game(p_tableDir, p_map, p_dir, (unsigned)dirSize) ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_NOT_FOUND;
-#else
-	(void)p_tableDir; (void)p_map;
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmamePrestartSpike2Game()
-{
-#if HAS_SPIKE2
-	return spike2_prestart() ? PINMAME_STATUS_OK : PINMAME_STATUS_GAME_NOT_FOUND;
-#else
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI void PinmameCancelSpike2Prestart(const char* const p_why)
-{
-#if HAS_SPIKE2
-	spike2_cancel_prestart(p_why);
-#else
-	(void)p_why;
-#endif
-}
-
-PINMAMEAPI int PinmameIsSpike2GameReady(const int playStarts)
-{
-#if HAS_SPIKE2
-	const int ready = Spike2Runs() && spike2_ready();
-	if (playStarts)
-		spike2_play_starts();
-	return ready;
-#else
-	(void)playStarts;
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameGetSpike2SetupProgress(char* const p_text, const int size, float* const p_fraction)
-{
-	if (p_text && size > 0)
-		p_text[0] = 0;
-	if (p_fraction)
-		*p_fraction = -1.f;
-#if HAS_SPIKE2
-	return spike2_setup_progress(p_text, size > 0 ? (unsigned)size : 0u, p_fraction);
-#else
-	return 0;
-#endif
-}
-
-PINMAMEAPI PINMAME_STATUS PinmameGetSpike2Error(char* const p_buffer, const int size)
-{
-	if (p_buffer && size > 0)
-		p_buffer[0] = 0;
-#if HAS_SPIKE2
-	// written in the driver's machine init, before the running state
-	if (PinmameIsRunning() != 1)
-		return PINMAME_STATUS_EMULATOR_NOT_RUNNING;
-	if (p_buffer && size > 0 && strcmp(Machine->gamedrv->name, "spike2") == 0)
-		snprintf(p_buffer, size, "%s", spike2_start_error());
-	return PINMAME_STATUS_OK;
-#else
-	return PINMAME_STATUS_GAME_NOT_FOUND;
-#endif
-}
-
-PINMAMEAPI int PinmameGetSpike2Display2Size(int* const p_width, int* const p_height)
-{
-#if HAS_SPIKE2
-	unsigned width = 0, height = 0;
-	if (!spike2_display2_size(&width, &height))
-		return 0;
-	if (p_width)
-		*p_width = (int)width;
-	if (p_height)
-		*p_height = (int)height;
-	return 1;
-#else
-	(void)p_width; (void)p_height;
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameCopySpike2Display2(uint8_t* const p_rgba, const int pitch, const int width, const int height, uint32_t* const p_serial)
-{
-#if HAS_SPIKE2
-	if (pitch <= 0 || width <= 0 || height <= 0)
-		return 0;
-	return spike2_display2_copy(p_rgba, (unsigned)pitch, (unsigned)width, (unsigned)height, p_serial);
-#else
-	(void)p_rgba; (void)pitch; (void)width; (void)height; (void)p_serial;
-	return 0;
-#endif
-}
-
-PINMAMEAPI int PinmameIsSpike2SoundMuted(const char* const p_name)
-{
-#if HAS_SPIKE2
-	return spike2_selected() ? spike2_sound_muted(p_name) : 0;
-#else
-	(void)p_name;
-	return 0;
-#endif
 }

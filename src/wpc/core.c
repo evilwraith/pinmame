@@ -2691,10 +2691,6 @@ static int core_getSolLive(int solNo) {
   // No solenoid 0, but VPM's Solenoids/SolenoidsState arrays start at index 0
   if (solNo < 1)
     return 0;
-  if (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)) { // the board's level at this moment (src/wpc/spooky.c, cgcpf.c)
-    const int level = core_gameData->hw.getSol(solNo);
-    return (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL)) ? level : (level != 0);
-  }
   // Binary states are returned as 0/1, like the changed solenoid list. The integrated value is only returned with physical solenoid outputs
   // or modulated solenoids: with CORE_MODOUT_FORCE_ON alone (SAM, Capcom, pinHeck), a blinking flasher would read on for the whole sequence
   // 1-32: driver board outputs, like core_getAllSol / core_getAllPhysicSols
@@ -2788,12 +2784,6 @@ static UINT8 core_getFlipSolBits(void) {
 static UINT64 core_getAllSolLive(void) {
   const UINT8 flipBits = core_getFlipSolBits();
   UINT64 sol = coreGlobals.solenoids;
-  if (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)) { // every solenoid as the driver numbers it (src/wpc/spooky.c, cgcpf.c)
-    int ii;
-    for (sol = 0, ii = 1; ii <= CORE_MAXSOL; ii++)
-      if (core_gameData->hw.getSol(ii)) sol |= ((UINT64)1) << (ii - 1);
-    return sol;
-  }
   if (core_gameData->gen & GEN_ALLWPC) // 29-32 GameOn
     sol = (sol & 0x0fffffffull) | ((coreGlobals.solenoids2 & 0x0f00ull)<<20);
   if (core_gameData->gen & (GEN_WPC95|GEN_WPC95DCS)) { // 37-44 WPC95 extra, duplicated at 0x......XX........
@@ -2856,11 +2846,6 @@ static void core_getAllPhysicSolsLive(float* const state)
 {
   assert(coreGlobals.nSolenoids && (options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_SOLENOIDS | CORE_MODOUT_ENABLE_MODSOL | CORE_MODOUT_FORCE_ON)));
   memset(state, 0, CORE_MODOUT_SOL_MAX * sizeof(float)); // To avoid reporting garbage states for unused solenoid slots
-  if (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)) { // the board's levels at this moment (src/wpc/spooky.c, cgcpf.c)
-    for (int i = 0; i < coreGlobals.nSolenoids; i++)
-      state[i] = core_gameData->hw.getSol(i + 1) / 255.0f;
-    return;
-  }
   // 1..32 solenoids (for WPC also GameOn and J111 GPIO)
   for (int i = 0; i < 32; i++)
     state[i] = coreGlobals.physicOutputState[CORE_MODOUT_SOL0 + i].value;
@@ -2920,26 +2905,23 @@ static void core_getAllPhysicSolsLive(float* const state)
   }
 }
 
-/*-- The above live on the emulation thread, published on the host threads (see core_outputs). Live on any thread for a
-     Spooky PC game or a Chicago Gaming one: its levels are its own process's, and a published one would be up to a video frame old --*/
-#define SOLS_LIVE (core_on_emulation_thread || (core_gameData->gen & (GEN_SPOOKY | GEN_CGC)))
-
+/*-- The above live on the emulation thread, published on the host threads (see core_outputs) --*/
 int core_getSol(int solNo) {
-  if (SOLS_LIVE)
+  if (core_on_emulation_thread)
     return core_getSolLive(solNo);
   return (solNo >= 1 && solNo <= CORE_MODOUT_SOL_MAX) ? core_outputs()->sol[solNo] : 0;
 }
 
 UINT64 core_getAllSol(void) {
-  return SOLS_LIVE ? core_getAllSolLive() : core_outputs()->allSol;
+  return core_on_emulation_thread ? core_getAllSolLive() : core_outputs()->allSol;
 }
 
 UINT32 core_getAllSolHigh(void) {
-  return SOLS_LIVE ? core_getAllSolHighLive() : core_outputs()->allSolHigh;
+  return core_on_emulation_thread ? core_getAllSolHighLive() : core_outputs()->allSolHigh;
 }
 
 void core_getAllPhysicSols(float* const state) {
-  if (SOLS_LIVE)
+  if (core_on_emulation_thread)
     core_getAllPhysicSolsLive(state);
   else
     memcpy(state, core_outputs()->physSol, CORE_MODOUT_SOL_MAX * sizeof(float));

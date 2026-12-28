@@ -3658,27 +3658,6 @@ DRIVER(supreme,101)     //Spike 1:  2018    Supreme (1.01.0)
 DRIVER(smancp,101)      //Spike 1:  2016    Spider-Man CP (1.01)
 #endif
 
-#if HAS_SPOOKY
-DRIVER(evildead, 261030) //Spooky:   2025    Evil Dead (2026.10.30), from the folder of that name on the ROM path
-DRIVER(beetlej,  261119) //Spooky:   2025    Beetlejuice (2026.11.19.11), from the folder of that name on the ROM path
-#endif
-#if HAS_CGC
-DRIVER(pulpf,102)       //CGC:      2020    Pulp Fiction (1.02), from the folder of that name on the ROM path
-DRIVER(pulpf,104)       //CGC:      2026    Pulp Fiction (1.04)
-DRIVER(afmr,100)        //CGC:      2017    Attack From Mars (remake, 1.0)
-DRIVER(mbr,103)         //CGC:      2019    Monster Bash (remake, 1.0.3)
-DRIVER(mmr,300)         //CGC:      2020    Medieval Madness (remake, 3.0.0)
-DRIVER(ccr,115)         //CGC:      2021    Cactus Canyon (remake, 1.15 Saloon)
-DRIVER(ccr,117)         //CGC:      2026    Cactus Canyon (remake, 1.1.7 Saloon)
-DRIVER(fh2,11)          //Pedretti: 2024    FunHouse 2.0: Rudy's Nightmare (1.1)
-DRIVER(whirltc,070)     //Pedretti: 2023    Whirlwind: Total Chaos (0.70)
-DRIVER(totanr,0992)     //Pedretti: 2026    Tales of the Arabian Nights (remake, 0.9.92)
-#endif
-
-#if HAS_SPIKE2
-DRIVERNV(spike2)        //Spike 2:  2017-   any SPIKE 2 title as a native process, from the folder the host names (RK3588 cabinets)
-#endif
-
 #ifdef PIN2K_SOUND_TEST
 DRIVERNV(pin2ksnd)      //                  Pinball 2000 PinMAME DCS2 sound board test harness, RFM  (see docs/pin2k_sound.md)
 DRIVERNV(pin2ksw1)      //                  Pinball 2000 PinMAME DCS2 sound board test harness, SWEP1

@@ -69,9 +69,6 @@
 #define GEN_PINHECK     U64(0x10000000000000)/* Spooky PinHeck */
 #define GEN_CAPCOM      U64(0x20000000000000)/* Capcom */
 #define GEN_SPIKE1      U64(0x40000000000000)/* Stern SPIKE 1 */
-#define GEN_SPIKE2      U64(0x100000000000000)/* Stern SPIKE 2, the game a native process (src/spike2) */
-#define GEN_SPOOKY      U64(0x200000000000000)/* Spooky, Warden board, the game a process of its own (src/spooky) */
-#define GEN_CGC         U64(0x400000000000000)/* Chicago Gaming (a BeagleBone Black), the game a native process (src/cgc) */
 
 #define GEN_ALLWPC      U64(0x00000000000ff) /* All WPC */
 #define GEN_ALLS11      U64(0x000008000ff00) /* All Sys11 */
