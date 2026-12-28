@@ -1,10 +1,10 @@
 # src/cgc: Chicago Gaming's machines as native processes
 
 Pulp Fiction (`pulpf_102`, `pulpf_104`) and the WPC remakes: Attack From Mars (`afmr_100`), Medieval Madness
-(`mmr_300`), Monster Bash (`mbr_103`).
+(`mmr_300`), Monster Bash (`mbr_103`), and Cactus Canyon, which is an engine of its own (`ccr_115`, `ccr_117`).
 
 From VPMUnleashed/vpmu at commit 829f124 (VPMU 1.4.4), BSD-3-Clause, byte for byte: `cgc_devices.{h,cpp}`,
-`cgc_pf_program.h`, `cgc_wpc.{h,cpp}`, `cgc_public.h` here, `core_rgb.h`, `core_rgb_cxx.h`, `cgc.{h,c}`,
+`cgc_pf_program.h`, `cgc_wpc.{h,cpp}`, `cgc_cc.{h,cpp}`, `cgc_public.h` here, `core_rgb.h`, `core_rgb_cxx.h`, `cgc.{h,c}`,
 `cgcwpc_roms.h`, `cgc_devnames.h` in `src/wpc`. **Do not
 edit them here**: a later VPMU release is a file copy, and a fix belongs upstream. `src/wpc/cgcpf.c` is VPMU's
 too, with changes of this fork, because the game runs beside the emulation here and not inside it:
@@ -14,13 +14,20 @@ too, with changes of this fork, because the game runs beside the emulation here 
 `src/wpc/cgcwpc.c` is VPMU's with fewer: the same answer of `osd_get_full_path`, `wr_catch_up` (late sound), the
 coin door and the switches given before the start, `CORE_VIDEO_DMD` on its picture, and a flipper coil's release
 reported at once.
+`src/wpc/cgccc.c` is VPMU's with: `osd_get_full_path`'s answer, `cc_catch_up` (late sound), the coin door and the
+switches given before the start, `CORE_VIDEO_DMD`, the solenoids a host's thread reads kept apart from the ones
+being made (`locals.out`), and `cc_plain_outputs`: a table written for the Williams game may give its solenoids
+bulb models (`Controller.SolMask(1000 + n)`), which would hold this driver's levels at 0, so they are taken back.
 
 VPMU emulates the game's CPU. This fork runs the game as the 32-bit ARM program it is, in namespaces of its
 own, and answers its devices with VPMU's board model:
 
 - `cgc_run.{h,cpp}`: the helper `cgc-run`, which starts the program and holds the board model. Its head comment
-  says how. `cgc_run_pf.cpp` and `cgc_run_wpc.cpp` are the two kinds of game: the files, the devices, and what is
-  changed in the helper's copy of the program (a remake's board functions become system calls the helper answers).
+  says how. `cgc_run_pf.cpp`, `cgc_run_wpc.cpp` and `cgc_run_cc.cpp` are the three kinds of game: the files, the
+  devices, and what is changed in the helper's copy of the program (a remake's board functions become system calls
+  the helper answers), by `cgc_program.h`.
+- `cgc_cc_board.h`: VPMU's Cactus Canyon board, given whole packets. The library has a second one, which it gives
+  the packets the helper's took: the lamps and coils a table sees are their on-times over the last 8 or 32.
 - `cgc_unpack.{h,cpp}`: a set's folder made from its zip at the first start.
 - `cgc_native.h`: the memory the helper and libpinmame share.
 - `cgc_native.cpp`: the library's end, the functions of `cgc_public.h` that `cgcpf.c` calls.

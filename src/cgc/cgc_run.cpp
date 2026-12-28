@@ -3,7 +3,7 @@
 /* cgc-run - the helper process of PinMAME's Chicago Gaming sets on AArch64: it runs a machine's own program as
    the native 32-bit process it is, with VPMU's board models answering its devices.
 
-       cgc-run pulpf|wpc <set folder> [block=<file>] [dumb=<file>] [log=<file>] [fram=<file>] [seconds=<n>]
+       cgc-run pulpf|wpc|cc <set folder> [block=<file>] [dumb=<file>] [log=<file>] [fram=<file>] [seconds=<n>]
                [level=<n>] [press=<s>:<switch>:<ms>[:<gap ms>:<times>]]... [dump=<folder>] [the game's own options]
 
    The set folder holds root/..., the files at their paths on the machine (VPMU's ROM builder); it is only
@@ -11,7 +11,7 @@
    the small files are copied there, the large ones and the folders of sounds are bound from the set.
    The program is changed where it does what cannot be seen from outside: it then makes a system call that ARM
    Linux does not have, which this process answers (cgc_run_pf.cpp Pulp Fiction, cgc_run_wpc.cpp the WPC
-   remakes). Everything else goes through the devices it opens: their descriptors are placed at 1000 and up, and
+   remakes, cgc_run_cc.cpp Cactus Canyon). Everything else goes through the devices it opens: their descriptors are placed at 1000 and up, and
    a seccomp filter hands the calls on those to this process (as spike2-run does for SPIKE 2).
 
    block= is the memory shared with libpinmame (cgc_native.h), dumb= the program's pictures. Without them the
@@ -125,10 +125,11 @@ string keep_small(int out_fd, pid_t game)
 	struct stat st;
 	string sizes;
 	const string tmp = "/proc/" + std::to_string(game) + "/root/tmp/";
-	for (const char *const name : { "", "z4.log", "score.log" }) {
+	for (const char *const name : { "", "z4.log", "z5.log", "score.log" }) {
 		const string path = tmp + name;
 		const int fd = *name ? open(path.c_str(), O_WRONLY | O_CLOEXEC) : out_fd;
 		const bool there = fd >= 0 && fstat(fd, &st) == 0;
+		if (*name && !there) { if (fd >= 0) close(fd); continue; }
 		sizes += (*name ? string(", ") + name + " " : string()) + (there ? std::to_string(st.st_size) : string("-"));
 		if (there && st.st_blocks * 512 > LIMIT && ftruncate(fd, 0) == 0) sizes += " (emptied)";
 		if (*name && fd >= 0) close(fd);
@@ -321,8 +322,8 @@ int main(int argc, char **argv)
 	const string kind = argc >= 3 ? argv[1] : "";
 	std::vector<string> options;
 	for (int i = 3; i < argc; i++) options.push_back(argv[i]);
-	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : nullptr;
-	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
+	const std::unique_ptr<cgc_game> machine = kind == "pulpf" ? make_pulp_fiction(options) : kind == "wpc" ? make_wpc_remake(options) : kind == "cc" ? make_cactus_canyon(options) : nullptr;
+	if (!machine) { std::fprintf(stderr, "usage: cgc-run pulpf|wpc|cc <set folder> [block=] [dumb=] [log=] [fram=] [seconds=] [level=] [dump=] [press=s:switch:ms[:gap:times]]\n"); return 2; }
 	plan p;
 	p.set = argv[2];
 	p.game = machine.get();
@@ -425,7 +426,7 @@ int main(int argc, char **argv)
 	cgc_run run = { b, memory, devices, game, [&](uint64_t now) {
 		for (; press_at < presses.size() && presses[press_at].at <= now && machine->press(presses[press_at].index, presses[press_at].closed); press_at++)
 			say("press: switch %d (%s) %s", presses[press_at].index, machine->switch_name(presses[press_at].index).c_str(), presses[press_at].closed ? "closed" : "open");
-	} };
+	}, dumb_fd };
 	if (error.empty()) {
 		say("start: the stage is made (%.0f ms)", double(mono() - g_t0) / 1e6);
 		cgc_devices::config cfg;
@@ -467,7 +468,7 @@ int main(int argc, char **argv)
 	std::vector<unsigned char> req_buf(std::max<size_t>(sizes.seccomp_notif, sizeof(seccomp_notif))), resp_buf(std::max<size_t>(sizes.seccomp_notif_resp, sizeof(seccomp_notif_resp)));
 	cgc_devices::handle handles[DEV_FDS];
 	int next_fd = 0;
-	struct waiting { uint64_t due, id; bool again; int32_t result; uint32_t fd, buf, len; };
+	struct waiting { uint64_t due, id; bool again; int32_t result; uint32_t fd, buf, len; bool reads; };
 	std::vector<waiting> waits;
 	uint64_t next_slow = 0, next_stats = 0, busy = 0, worst = 0, last_packet = 0, longest_gap = 0;
 	uint64_t packets = 0, calls = 0, slow_answers = 0;
@@ -495,10 +496,10 @@ int main(int argc, char **argv)
 			waiting w = waits[i];
 			if (w.due > now) { wake = std::min(wake, w.due); i++; continue; }
 			waits.erase(waits.begin() + long(i));
-			if (w.again) {                       // a write to /dev/dsp whose buffer was full
+			if (w.again) {                       // a write to /dev/dsp whose buffer was full, or a read of a picture's going up
 				uint64_t due = 0;
 				string note;
-				const int32_t r = devices.write(handles[w.fd - DEV_FD], w.buf, w.len, now, due, note);
+				const int32_t r = w.reads ? devices.read(handles[w.fd - DEV_FD], w.buf, w.len, now, due, note) : devices.write(handles[w.fd - DEV_FD], w.buf, w.len, now, due, note);
 				memory.flush();
 				if (!note.empty()) g_log.line(note);
 				if (r == cgc_devices::WAIT) { w.due = due; waits.push_back(w); wake = std::min(wake, due); continue; }
@@ -578,9 +579,9 @@ int main(int argc, char **argv)
 			if (nr == 54 && h.type == cgc_devices::kind::drm && r == 0) machine->after_ioctl(a1, a2);
 			if (!note.empty()) g_log.line(note);
 			calls++;
-			if (r == cgc_devices::WAIT) waits.push_back({ due, n.id, true, 0, a0, a1, a2 });
+			if (r == cgc_devices::WAIT) waits.push_back({ due, n.id, true, 0, a0, a1, a2, nr == 3 });
 			else if (nr == 3 && h.type == cgc_devices::kind::uio) {} // a wait for the PRU's interrupt: none comes
-			else if (due > now) waits.push_back({ due, n.id, false, r, 0, 0, 0 });
+			else if (due > now) waits.push_back({ due, n.id, false, r, 0, 0, 0, false });
 			else answer(n.id, r);
 			if (h.type == cgc_devices::kind::oss_dsp) take_audio();
 		}
@@ -594,7 +595,7 @@ int main(int argc, char **argv)
 		publish_fram();
 		if (!dump_path.empty()) {              // dump=<folder>: the program's own logs and its three pictures
 			std::error_code ec;
-			for (const char *n : { "z4.log", "score.log" }) fs::copy_file("/proc/" + std::to_string(game) + "/root/tmp/" + n, dump_path + "/" + n, fs::copy_options::overwrite_existing, ec);
+			for (const char *n : { "z4.log", "z5.log", "score.log" }) fs::copy_file("/proc/" + std::to_string(game) + "/root/tmp/" + n, dump_path + "/" + n, fs::copy_options::overwrite_existing, ec);
 			std::vector<uint8_t> picture(1280 * 768 * (b.picture.bpp == 32 ? 4 : 2));
 			for (int n = 1; n <= 3; n++)
 				if (pread(dumb_fd, picture.data(), picture.size(), off_t(n) << 24) == ssize_t(picture.size()))

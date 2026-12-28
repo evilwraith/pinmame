@@ -30,6 +30,7 @@ struct cgc_run
 	cgc_devices &devices;
 	pid_t game;
 	std::function<void (uint64_t now)> presses; // the switches the command line works, for a packet: they come to press()
+	int dumb;                 // the program's pictures, each buffer at its handle << 24
 };
 
 class cgc_game
@@ -63,3 +64,4 @@ public:
 // The machine's parameters, as the library gives them: "key=value"
 std::unique_ptr<cgc_game> make_pulp_fiction(const std::vector<std::string> &options);
 std::unique_ptr<cgc_game> make_wpc_remake(const std::vector<std::string> &options);
+std::unique_ptr<cgc_game> make_cactus_canyon(const std::vector<std::string> &options);
