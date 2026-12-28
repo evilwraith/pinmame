@@ -228,48 +228,75 @@ bool ProcBridge::LoadSettings(const std::string& gameDir, ProcSettings& out, std
    return true;
 }
 
-static const char kPackageEnd[] = "-gamecode.pkg";
-
-// The game of the first package (by name) in pinmame/roms, for a table that names none. Its folder gets the
-// package's name in capitals, as Spooky's own machine has it: tna-gamecode.pkg, TNA
-static std::string FirstPackageGame(const std::string& romsDir)
+static std::string Lower(std::string s)
 {
-   std::string first;
-   if (DIR* const d = opendir(romsDir.c_str())) {
-      while (const struct dirent* const e = readdir(d)) {
-         const std::string file = e->d_name;
-         const size_t end = sizeof(kPackageEnd) - 1;
-         if (file.size() > end && file[0] != '.' && file.compare(file.size() - end, end, kPackageEnd) == 0
-            && (first.empty() || file < first))
-            first = file;
-      }
-      closedir(d);
-      if (!first.empty())
-         first.resize(first.size() - (sizeof(kPackageEnd) - 1));
-   }
-   for (char& c : first)
-      c = (char)toupper((unsigned char)c);
-   return first;
+   for (char& c : s)
+      c = (char)tolower((unsigned char)c);
+   return s;
 }
 
-// gameName empty: becomes the first package's
-static std::string PackagePath(const std::string& procRoot, std::string& gameName, std::string& romsDir)
+// Is this file Spooky's package of a game, <game>-gamecode.pkg or <game>-gamecode-<version>.pkg? The game's part of
+// the name, in small letters, with `plain` for a name without a version; empty: it is something else
+static std::string PackageGame(const std::string& fileName, bool& plain)
+{
+   static const std::string mark = "-gamecode", end = ".pkg";
+   const std::string file = Lower(fileName);
+   const size_t at = file.find(mark);
+   if (at == std::string::npos || at == 0 || file[0] == '.' || file.size() < at + mark.size() + end.size()
+      || file.compare(file.size() - end.size(), end.size(), end) != 0)
+      return std::string();
+   const std::string version = file.substr(at + mark.size(), file.size() - end.size() - at - mark.size());
+   plain = version.empty();
+   return plain || version[0] == '-' ? file.substr(0, at) : std::string();
+}
+
+// The package of the game, or with an empty gameName the first game's (by name): gameName is then the name in
+// capitals, as Spooky's own machine has it for its folder: tna-gamecode.pkg, TNA. Of several versions the last by
+// name (they are dates), but one with no version goes first. spooky_pkg.py finds the same one
+static std::string FindPackage(const std::string& romsDir, std::string& gameName)
+{
+   std::string game = Lower(gameName), found;
+   bool foundPlain = false;
+   if (DIR* const d = opendir(romsDir.c_str())) {
+      while (const struct dirent* const e = readdir(d)) {
+         bool plain = false;
+         const std::string file = e->d_name, its = PackageGame(file, plain);
+         if (its.empty() || (!gameName.empty() && its != game))
+            continue;
+         if (gameName.empty() && !found.empty() && its != game) {
+            if (its > game)
+               continue;
+            found.clear();
+         }
+         if (found.empty() || plain > foundPlain || (plain == foundPlain && Lower(file) > Lower(found))) {
+            game = its;
+            found = file;
+            foundPlain = plain;
+         }
+      }
+      closedir(d);
+   }
+   if (gameName.empty()) {
+      gameName = game;
+      for (char& c : gameName)
+         c = (char)toupper((unsigned char)c);
+   }
+   return found.empty() ? found : romsDir + '/' + found;
+}
+
+// Where a game could come from. False: no game is named and there is no package. gameName empty: becomes the first
+// package's. pkg: the game's package, or empty
+static bool PackageSource(const std::string& procRoot, std::string& gameName, std::string& romsDir, std::string& pkg)
 {
    if (procRoot.empty() || gameName.find('/') != std::string::npos)
-      return std::string();
+      return false;
    std::string root = procRoot;
    while (root.size() > 1 && root.back() == '/')
       root.pop_back();
    const size_t slash = root.find_last_of('/');
    romsDir = (slash == std::string::npos ? std::string(".") : root.substr(0, slash)) + "/roms";
-   if (gameName.empty())
-      gameName = FirstPackageGame(romsDir);
-   if (gameName.empty())
-      return std::string();
-   std::string name = gameName;
-   for (char& c : name)
-      c = (char)tolower((unsigned char)c);
-   return romsDir + '/' + name + kPackageEnd;
+   pkg = FindPackage(romsDir, gameName);
+   return !gameName.empty();
 }
 
 static bool HasZip(const std::string& dir)
@@ -290,9 +317,8 @@ static bool HasZip(const std::string& dir)
 
 bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& name)
 {
-   std::string roms, gameName = name;
-   const std::string pkg = PackagePath(procRoot, gameName, roms);
-   return !pkg.empty() && !IsGameDir(GameDir(procRoot, gameName)) && (FileExists(pkg) || HasZip(roms) || HasZip(procRoot));
+   std::string roms, pkg, gameName = name;
+   return PackageSource(procRoot, gameName, roms, pkg) && !IsGameDir(GameDir(procRoot, gameName)) && (!pkg.empty() || HasZip(roms) || HasZip(procRoot));
 }
 
 // The helper is silent only while the drive takes what was written: far longer than that is a hang
@@ -300,8 +326,8 @@ static constexpr uint32_t kSetUpSilenceMs = 600000;
 
 bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name, const std::function<void(const char* text, float fraction)>& progress, std::string& error)
 {
-   std::string roms, gameName = name;
-   if (PackagePath(procRoot, gameName, roms).empty()) {
+   std::string roms, pkg, gameName = name;
+   if (!PackageSource(procRoot, gameName, roms, pkg)) {
       error = "no game was named, and there is no package";
       return false;
    }
