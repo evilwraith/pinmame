@@ -20,6 +20,7 @@ extern "C" {
 typedef int (*prop_spi_fn)(void *ctx, int cs, int sclk, int mosi);
 typedef int (*prop_spi_clock_fn)(void *ctx, int cs, int mosi, unsigned n); /* n edges of SCLK alone: as n calls of the above */
 typedef int (*prop_spi_peek_fn)(void *ctx, unsigned n); /* MISO after n further edges, the card untouched; -1 not known */
+typedef int (*prop_spi_bytes_fn)(void *ctx, uint8_t *v, int n); /* the next bytes read with MOSI high, without clocking: how many of n are known */
 typedef void (*prop_log_fn)(void *ctx, const char *msg);
 typedef void (*prop_tx_fn)(void *ctx, uint64_t pic_cycle, int level);
 typedef void (*prop_ctr_fn)(void *ctx, uint64_t t, int cog, int ctr, uint32_t ctr_reg, uint32_t frq);
@@ -47,6 +48,7 @@ typedef struct pinheck_prop {
 	prop_spi_fn sd;
 	prop_spi_clock_fn sd_clock;
 	prop_spi_peek_fn sd_peek;
+	prop_spi_bytes_fn sd_bytes;
 	void *sd_ctx;
 	prop_log_fn log;
 	void *log_ctx;
@@ -97,6 +99,7 @@ void prop_lazy_sync(pinheck_prop * const p);
 void prop_attach_sd(pinheck_prop * const p, prop_spi_fn fn, void *ctx);
 /* the same device for a run of clock edges (optional): the core then hands the SPI clock over in runs */
 void prop_attach_sd_clock(pinheck_prop * const p, prop_spi_clock_fn clock, prop_spi_peek_fn peek);
+void prop_attach_sd_bytes(pinheck_prop * const p, prop_spi_bytes_fn bytes); /* and whole bytes */
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx);
 void prop_set_tx(pinheck_prop * const p, prop_tx_fn fn, void *ctx);
 void prop_set_sound(pinheck_prop * const p, prop_ctr_fn ctr, prop_pins_fn pins, void *ctx);
@@ -104,8 +107,8 @@ void prop_set_pins(pinheck_prop * const p, prop_pins_fn fn, void *ctx);
 void prop_set_pins_mask(pinheck_prop * const p, uint32_t mask);
 void prop_set_pins_lazy(pinheck_prop * const p, prop_pins_fn fn, void *ctx, uint32_t mask);
 /* set before the Propeller runs: the pins clock and data may reach fn byte by byte instead of the prop_set_pins callback;
-   watch: every pin that device looks at. test: see p8x32a.h, lk_test */
-void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch, unsigned test);
+   watch: every pin that device looks at */
+void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch);
 void prop_reset(pinheck_prop * const p, uint64_t pic_cycle);
 void prop_pic_pins(pinheck_prop * const p, uint64_t pic_cycle, uint32_t pins);
 void prop_catch_up(pinheck_prop * const p, uint64_t pic_cycle);

@@ -219,12 +219,31 @@ int sd_peek(const sd_card *s, unsigned n)
 	return (s->dout >> (7 - s->obit - (int)f)) & 1;
 }
 
+int sd_peek_bytes(const sd_card *s, uint8_t *v, int n)
+{
+	int k;
+	if (s->cs || s->sclk || s->inbits || s->obit || s->ncmd || s->wstate || n < 1) return 0;
+	v[0] = (uint8_t)s->dout;
+	for (k = 1; k < n && s->opos + k - 1 < s->olen; k++) v[k] = s->out[s->opos + k - 1];
+	return k;
+}
+
 int sd_clock(sd_card *s, int cs, int mosi, unsigned n)
 {
 	int r = 1;
 	cs = cs != 0; mosi = mosi != 0;
 	while (n) {
 		unsigned up, dn, k = n;
+		if (n >= 16 && !cs && !s->cs && !s->sclk && !s->inbits && !s->obit) {
+			/* a whole byte */
+			s->in = mosi ? 0xFF : 0;
+			in_byte(s, s->in);
+			s->dout = pop(s);
+			s->risen = 0;
+			r = s->dout >> 7 & 1;
+			n -= 16;
+			continue;
+		}
 		/* up to the end of the byte in one go, that edge by itself */
 		if (!cs && !s->cs) {
 			const unsigned room = 2u * (7u - (s->inbits > s->obit ? s->inbits : (unsigned)s->obit));
