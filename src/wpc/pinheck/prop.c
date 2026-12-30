@@ -327,6 +327,27 @@ void prop_set_pins_lazy(pinheck_prop * const p, prop_pins_fn fn, void *ctx, uint
 	lazy_update(p);
 }
 
+static void link_out(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t to)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	p->link(p->link_ctx, t, v, from, to);
+}
+
+static void link_home(void *ctx, uint32_t out)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	p->po_out = (p->po_out & ~(p->chip.bus.link_clock | p->chip.bus.link_data)) | out;
+}
+
+void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch, unsigned test)
+{
+	p->link = fn;
+	p->link_ctx = ctx;
+	p->chip.bus.link = fn ? link_out : NULL;
+	p->chip.bus.link_home = fn ? link_home : NULL;
+	p8x32a_link(&p->chip, clock, data, watch, test);
+}
+
 void prop_set_sound(pinheck_prop * const p, prop_ctr_fn ctr, prop_pins_fn pins, void *ctx)
 {
 	p->snd_ctr = ctr;

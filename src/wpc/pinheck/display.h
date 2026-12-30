@@ -57,6 +57,8 @@ typedef struct display {
 
 void pinheck_display_init(display * const d, void *ctx, display_frame_fn on_frame, display_config_fn on_config, display_log_fn log);
 int pinheck_display_size(display * const d, int w, int h);
+/* byte v on the data pin, clocked as p8x32a.h's P8X32A_LINK_... say, t its start: the edges at times in (from, to] */
+void pinheck_display_link(display * const d, uint64_t t, uint8_t v, uint64_t from, uint64_t to);
 void pinheck_display_pins(display * const d, uint64_t t, uint32_t out, uint32_t dir);
 int pinheck_display_look(display_look * const look, const uint8_t * const cfg, int n);
 void pinheck_display_render(const display_look * const look, const uint8_t * const frame, int h, uint8_t * const rgb);

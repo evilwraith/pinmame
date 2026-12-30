@@ -24,6 +24,7 @@ typedef void (*prop_log_fn)(void *ctx, const char *msg);
 typedef void (*prop_tx_fn)(void *ctx, uint64_t pic_cycle, int level);
 typedef void (*prop_ctr_fn)(void *ctx, uint64_t t, int cog, int ctr, uint32_t ctr_reg, uint32_t frq);
 typedef void (*prop_pins_fn)(void *ctx, uint64_t prop_cycle, uint32_t out, uint32_t dir);
+typedef void (*prop_link_fn)(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t to); /* p8x32a_bus.link */
 typedef uint64_t (*prop_clock_fn)(void *ctx);
 
 typedef struct prop_edge { uint64_t pic, prop; uint32_t pins; } prop_edge; /* prop = pic in Propeller cycles */
@@ -58,6 +59,8 @@ typedef struct pinheck_prop {
 	prop_pins_fn pins;
 	void *pins_ctx;
 	uint32_t pins_mask; /* pins calls fn only on a change of these (default all) */
+	prop_link_fn link; /* bytes of a serial output, instead of its pin changes (prop_set_link) */
+	void *link_ctx;
 	prop_pins_fn pins_lazy; /* a lazy cog's pins (p8x32a.h), if they are all in lazy_mask */
 	void *pins_lazy_ctx;
 	uint32_t lazy_mask;
@@ -100,6 +103,9 @@ void prop_set_sound(pinheck_prop * const p, prop_ctr_fn ctr, prop_pins_fn pins, 
 void prop_set_pins(pinheck_prop * const p, prop_pins_fn fn, void *ctx);
 void prop_set_pins_mask(pinheck_prop * const p, uint32_t mask);
 void prop_set_pins_lazy(pinheck_prop * const p, prop_pins_fn fn, void *ctx, uint32_t mask);
+/* set before the Propeller runs: the pins clock and data may reach fn byte by byte instead of the prop_set_pins callback;
+   watch: every pin that device looks at. test: see p8x32a.h, lk_test */
+void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch, unsigned test);
 void prop_reset(pinheck_prop * const p, uint64_t pic_cycle);
 void prop_pic_pins(pinheck_prop * const p, uint64_t pic_cycle, uint32_t pins);
 void prop_catch_up(pinheck_prop * const p, uint64_t pic_cycle);

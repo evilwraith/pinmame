@@ -1,6 +1,7 @@
 // license:BSD-3-Clause
 
 #include "display.h"
+#include "../../cpu/p8x32a/p8x32a.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -77,6 +78,25 @@ void pinheck_display_pins(display * const d, uint64_t t, uint32_t out, uint32_t 
 			if (now & DISPLAY_P21) d->buf[i] |= (uint8_t)(0x80 >> (d->nbits & 7));
 		}
 		d->nbits++;
+	}
+}
+
+void pinheck_display_link(display * const d, uint64_t t, uint8_t v, uint64_t from, uint64_t to)
+{
+	int k;
+	if (from <= t && to >= t + P8X32A_LINK_LEN && !(d->nbits & 7) && !(d->level & (DISPLAY_P20 | DISPLAY_P22))) {
+		/* a whole byte, the chip selected */
+		const int i = d->nbits >> 3;
+		if (d->nbits == 0) d->mode = (d->level & DISPLAY_P17) != 0;
+		if (i < d->frame) d->buf[i] = v;
+		d->nbits += 8;
+		return;
+	}
+	for (k = 0; k < 8; k++) {
+		const uint64_t rise = t + P8X32A_LINK_RISE + 4 * (uint64_t)k;
+		const uint32_t lv = (d->level & (DISPLAY_P17 | DISPLAY_P20)) | ((v << k & 0x80) ? DISPLAY_P21 : 0);
+		if (rise > from && rise <= to) pinheck_display_pins(d, rise, lv | DISPLAY_P22, PINS);
+		if (rise + 2 > from && rise + 2 <= to) pinheck_display_pins(d, rise + 2, lv, PINS);
 	}
 }
 

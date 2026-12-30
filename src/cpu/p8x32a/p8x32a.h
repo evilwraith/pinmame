@@ -42,7 +42,20 @@ typedef struct p8x32a_bus {
 	int (*pins_peek)(void *ctx, unsigned n);
 	uint32_t clock_out, clock_in, clock_dev; /* clock_dev: every pin that device looks at or drives */
 	uint32_t const_in, const_val; /* inputs whose level from outside never changes, and that level */
+	/* optional: a serial output only one device watches (p8x32a.c, "byte sender"; p8x32a_link sets the pins). link: byte
+	   v's edges at times in (from, to], t being the slot of its hub read (P8X32A_LINK_...); link_home: the two pins as
+	   they stand when pins_out takes over again */
+	void (*link)(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t to);
+	void (*link_home)(void *ctx, uint32_t out);
+	uint32_t link_clock, link_data, link_watch; /* link_watch: every pin the device looks at */
 } p8x32a_bus;
+
+/* a byte of the byte sender, in clock cycles from the slot of its hub read: data goes low at ZERO; bit 7 is out at
+   DATA, bit 7 - k (k > 0) at RISE + 4 * k - 2; the clock rises at RISE + 4 * k and falls two cycles later */
+#define P8X32A_LINK_ZERO 5
+#define P8X32A_LINK_DATA 9
+#define P8X32A_LINK_RISE 19
+#define P8X32A_LINK_LEN  64
 
 typedef struct p8x32a_reg {
 	uint32_t prev, cur;
@@ -320,6 +333,14 @@ typedef struct p8x32a {
 	struct { p8x32a_sprow *row; uint16_t k; uint8_t prev, site; } sp_note[160]; /* slots a proof found, kept if it holds */
 	uint16_t sp_nnote;
 	void *sp_dump;              /* test: FILE the logs go to */
+	/* The byte sender (p8x32a.c): cog lk_cog is lk_n bytes past the state its registers hold; the last two bytes, the
+	   slot of the last one's hub read, and up to when its edges have gone to bus.link */
+	uint32_t lk_pins;           /* 0: none to look for */
+	uint8_t lk_on, lk_cog, lk_replay, lk_b, lk_b1;
+	uint32_t lk_n, lk_left;
+	uint64_t lk_t, lk_sent;
+	unsigned lk_test, lk_k;     /* test: at every lk_test-th event the cog is put back for no reason */
+	uint64_t lk_bytes, lk_homes;/* bytes sent; times the cog went back to the plain path */
 } p8x32a;
 
 void p8x32a_init(p8x32a *p, const p8x32a_bus *bus);
@@ -337,6 +358,9 @@ void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void
 void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h);
 void p8x32a_lazy_until(p8x32a *away, uint64_t t);
 void p8x32a_lazy_take(p8x32a *p, const p8x32a *away);
+/* bus.link's pins; test: see lk_test */
+void p8x32a_link(p8x32a *p, uint32_t clock, uint32_t data, uint32_t watch, unsigned test);
+void p8x32a_link_sync(p8x32a *p, int home); /* bus.link has every edge up to now; home: the cog is on the plain path too */
 void p8x32a_reset(p8x32a *p, uint64_t t);
 void p8x32a_run_until(p8x32a *p, uint64_t t);
 uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir);
