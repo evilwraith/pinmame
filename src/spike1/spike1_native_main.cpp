@@ -133,7 +133,7 @@ int main(int argc, char **argv)
 	double last_game = 0, last_self = self_cpu(), last_s = double(m.now_ns()) / 1e9;
 	uint64_t last_notifications = 0, last_frames = 0;
 	std::string reason;
-	int16_t audio[2 * 1024];
+	float audio[2 * 1024];
 	// the harness's own I/O every millisecond, as PinMAME's I/O timer does it
 	for (uint64_t t = m.now_ns(); t < end_ns && m.running(reason); t += 1000000) {
 		m.run_until(t);

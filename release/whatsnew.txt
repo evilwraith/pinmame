@@ -70,6 +70,7 @@ Added Recel System III emulation, every known game: Poker Plus, Fair Fight, Mr. 
 Fixed and extended Sleic emulation (Bike Race, Io Moon, Pin-Ball), including some i86 fixes
 Fixed and extended Cirsa Sport 2000, including more i86 fixes and i8256 emulation
 Fixed and extended Stargame Mephisto, dto.
+Fixed the flipper switches of Stargame Slalom Code 0.3 (start and coin 2 no longer act as the flipper buttons, tables set switches 87/88 directly, and the flipper coils are the CPU controlled solenoids 1 (left) and 9 (right) instead of 45-48)
 Fixed a potential small problem with Bally VideoPins sound emulation
 "Hardwired" flippers (relay-gated, not the newer generation CPU-controlled ones) of all machines/generations now follow the cabinet buttons within about 1 ms instead of once per MAME-frame,
  and so do the flipper switches the CPU reads on all machines (for hosts that employ TimeFence via VPinMAME & libPinMAME)
@@ -216,6 +217,9 @@ Replaced existing arm7/AT91 JIT compiler with a new asmjit-library based one, wh
 Slightly improve Splin (Belgium) bingo sets (via i86 fixes)
 Caveman should now work consistently (also via i86 fixes)
 Fixed missing score digits for Inder
+Alphanumeric games on legacy external DMDs (dmddevice.dll), in VPinMAME's DMD window and in libPinMAME's DMD frames
+ with corrected layouts: Hankin, Strike Zone, Spellbinder, Firepower's System 7 (sets with 6 digit displays), Bally prototypes, Mr. & Mrs. Pac-Man and Police Force,
+ and games with too few digits for a layout (single player games, Pennant Fever, Cue, ...) get none instead of scrambled ones. Colorizations made from earlier frame dumps will no longer match though!
 Fixed F-14 solenoid 10 declared as a GI relay
 Fixed the RollerCoaster Tycoon 7.02, Spanish set not working
 

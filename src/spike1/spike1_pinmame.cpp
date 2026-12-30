@@ -474,7 +474,7 @@ unsigned spike1_pinmame_audio_rate(void)
 	return d ? d->audio_rate() : 44100;
 }
 
-unsigned spike1_pinmame_audio(short *dst, unsigned frames)
+unsigned spike1_pinmame_audio(float *dst, unsigned frames)
 {
 	const auto guard = native_guard();
 	spike1_devices *d = devices();

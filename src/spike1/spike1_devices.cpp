@@ -5,6 +5,7 @@
 #include "spike1_devices.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -36,9 +37,15 @@ constexpr uint16_t ADC_THRESHOLD = 999, ADC_VALLEY = 849, ADC_HIGH = 2000;
 
 static uint16_t adc_sample(uint32_t phase)
 {
-	if (phase >= ADC_LOW_SAMPLES) return ADC_HIGH;
-	constexpr double pi = 3.1415926535897932384626433832795;
-	return uint16_t(ADC_THRESHOLD - (int)std::lround((float)ADC_VALLEY * std::sin(((float)phase + 0.5f) * (float)(pi / ADC_LOW_SAMPLES))));
+	// Pre-compute mapping once (the game reads ADC counts, so they stay integers)
+	static const std::array<uint16_t, ADC_LOW_SAMPLES> valley = [] {
+		constexpr float step = (float)(3.14159265358979323846 / ADC_LOW_SAMPLES);
+		std::array<uint16_t, ADC_LOW_SAMPLES> v {};
+		for (uint32_t i = 0; i < ADC_LOW_SAMPLES; i++)
+			v[i] = uint16_t(ADC_THRESHOLD - (int)std::lround((float)ADC_VALLEY * std::sin(((float)i + 0.5f) * step)));
+		return v;
+	}();
+	return phase < ADC_LOW_SAMPLES ? valley[phase] : ADC_HIGH;
 }
 
 // A board counts time in ticks at the rate its GetVersion reports; the game converts the times
@@ -72,10 +79,13 @@ constexpr uint16_t AUDIO_VOLUME_POT = 0x28, POT_FULL_SCALE = 0x80;
 // Behind the potentiometer the amplifier raises the level by a gain the game sets once, with ioctl
 // 0x3f00 [output, 0, 0, dB] (output 0 the main speakers, 1 the cabinet's, 2 the headphones; 20, 26,
 // 32 or 36 dB). It belongs to the volume: WWE has 20 dB and a factory volume of 40 (-7.7 dB), Game of
-// Thrones and Ghostbusters 26 dB with 20 (-16.6 dB) and 16 (-19.2 dB). The host's full scale stands
-// for the amplifier's rated output, 20 W into 4 ohms (Ghostbusters' manual), 12.6 V peak: 12 dB above
-// a DAC's usual 2.1 V rms - the board's DAC is not known. Louder is cut off there
-constexpr double AMP_GAIN_AT_POWER_UP_DB = 20.0, AMP_RATED_OUTPUT_DB = 12.0;
+// Thrones and Ghostbusters 26 dB with 20 (-16.6 dB) and 16 (-19.2 dB). The host's full scale (1.0)
+// stands for the amplifier's rated output, 20 W into 4 ohms (Ghostbusters' manual), 12.6 V peak: 12 dB
+// above a DAC's usual 2.1 V rms - the board's DAC is not known. Louder passes samples on unclipped (float):
+// PinMAME's own mixer only clips where the output is 16-bit
+constexpr float AMP_GAIN_AT_POWER_UP_DB = 20.f, AMP_RATED_OUTPUT_DB = 12.f;
+// The main speakers' gain in dB as a factor on the DAC's samples, 1.0 at the rated output
+static float amp_gain(const float db) { return std::pow(10.f, (db - AMP_RATED_OUTPUT_DB) / 20.f); }
 
 // The panel takes a four-bitplane frame per PWM pattern: 1+2+4+8 x 1.05 ms = 15.75 ms
 // (PinMAME's docs/dmd.md, Stern SPIKE 1)
@@ -177,6 +187,7 @@ void spike1_devices::start(const config &cfg)
 	m_lcd_image_id = 0;
 	m_insert_frames = 0;
 	m_insert_image.clear();
+	m_insert_rgb_frame = -1;
 	m_insert_backlight = 0;
 	m_fb_addr = m_fb_len = m_fb_yoffset = 0;
 	m_fb_frame_ns = 16666667;
@@ -198,13 +209,13 @@ void spike1_devices::start(const config &cfg)
 		std::memcpy(&m_lcd_image_id, head + 8, 4);
 		const uint32_t frames = head[1] | (head[2] << 8), width = head[3] | (head[4] << 8), height = head[5] | (head[6] << 8);
 		if (width == INSERT_HEIGHT && height == INSERT_WIDTH && head[7] == 16 &&
-		    head[0] + uint64_t(frames) * INSERT_WIDTH * INSERT_HEIGHT * 2 <= m_insert_image.size())
+		    head[0] + uint64_t(frames) * (INSERT_WIDTH * INSERT_HEIGHT * 2) <= m_insert_image.size())
 			m_insert_frames = frames;
 		SPIKE1_LOG("node bus: LCD insert image " + hex(m_lcd_image_id) + ", " + std::to_string(frames) + " frames of " +
 			std::to_string(width) + 'x' + std::to_string(height) + (m_insert_frames ? "" : " (not a layout the model shows)"));
 	}
 	m_audio_rate = 44100;
-	m_amp_gain_db = AMP_GAIN_AT_POWER_UP_DB;
+	m_amp_gain = amp_gain(AMP_GAIN_AT_POWER_UP_DB);
 	m_audio_until_ns = 0;
 	m_audio.clear();
 	m_eeproms.clear();
@@ -377,7 +388,7 @@ int32_t spike1_devices::ioctl(handle &h, uint32_t req, uint32_t arg, uint64_t no
 	if (h.type == kind::amp && req == 0x3f00) { // an output's gain: [output, 0, 0, dB], u32 each
 		uint32_t setup[4] = {};
 		if (!guest_read(arg, setup, sizeof(setup))) return -E_FAULT;
-		if (setup[0] == 0 && setup[3] <= 36) m_amp_gain_db = double(setup[3]);
+		if (setup[0] == 0 && setup[3] <= 36) m_amp_gain = amp_gain(float(setup[3]));
 		SPIKE1_DEBUG_ONLY(note = "amp: output " + std::to_string(setup[0]) + " gain " + std::to_string(setup[3]) + " dB";)
 		return 0;
 	}
@@ -1177,7 +1188,7 @@ void spike1_devices::elg_load_tables()
 		if (!table(map.c_str(), t) || t.size() != MAP_INPUTS * MAP_ENTRY + MAP_STATE_BYTES) continue;
 		std::vector<switch_info> found;
 		for (uint32_t position = 0; position < MAP_INPUTS; position++) {
-			const uint8_t *e = &t[position * MAP_ENTRY];
+			const uint8_t * const e = &t[position * MAP_ENTRY];
 			const uint32_t byte = uint32_t(e[0] | (e[1] << 8) | (e[2] << 16) | (uint32_t(e[3]) << 24)), mask = e[4];
 			if (!mask || (mask & (mask - 1)) || byte > 7) continue;
 			unsigned bit = 0;
@@ -1214,7 +1225,7 @@ void spike1_devices::elg_load_tables()
 // significant bit of a byte first. The game paces its frames itself
 int32_t spike1_devices::alnum_write(uint32_t buf, uint32_t len)
 {
-	const uint8_t *p = m_mem.host(buf, len, false);
+	const uint8_t * const p = m_mem.host(buf, len, false);
 	if (!p) return -E_FAULT;
 	constexpr uint32_t plane = ALNUM_FRAME_BYTES / 4;
 	for (uint32_t i = 0; i < ALNUM_CHARS * ALNUM_SEGMENTS; i++) {
@@ -1739,7 +1750,7 @@ void spike1_devices::motors_run(uint64_t now_ns)
 		const uint8_t node = uint8_t(it.first >> 8);
 		while (m.at_ns + MOTOR_TICK_NS <= now_ns) {
 			if (m.state == 1 && !m.duty && !m.timeout_left) { // nothing moves until a command
-				m.at_ns += (now_ns - m.at_ns) / MOTOR_TICK_NS * MOTOR_TICK_NS;
+				m.at_ns += (now_ns - m.at_ns) / MOTOR_TICK_NS * MOTOR_TICK_NS; // to the last whole tick: the tick grid stays in phase
 				m.last_raw = motor_pins(node, m);
 				break;
 			}
@@ -1865,7 +1876,7 @@ void spike1_devices::coil_fire(uint8_t node, const uint8_t *data, uint32_t len, 
 	// The short form, [coil] (the game's NODEBUS_CoilTrigger): the board fires the coil as its
 	// reflex (0x41) sets it, as if a trigger switch had closed - its first power for its first time,
 	// then its second power for its second time (none when that is 0). No title sends it in the
-	// harness; Spike 2's boards run it so (Rush's held gate)
+	// harness; SPIKE 2's boards run it so (Rush's held gate)
 	if (len == 1 && data[0] < COILS_PER_NODE && m_coil[node][data[0]].reflex_pulse_ms) {
 		const coil &c = m_coil[node][data[0]];
 		coil_pulse(node, data[0], c.reflex_power1, c.reflex_pulse_ms, c.reflex_hold_ms ? c.reflex_power2 : 0, c.reflex_hold_ms, now_ns);
@@ -2200,16 +2211,17 @@ const uint16_t *spike1_devices::insert_pixels(uint64_t now_ns)
 {
 	const int32_t f = insert_frame_index(now_ns);
 	if (f < 0) return nullptr;
-	const uint8_t *p = m_insert_image.data() + m_insert_image[0] + size_t(f) * INSERT_WIDTH * INSERT_HEIGHT * 2;
+	if (f == m_insert_rgb_frame) return m_insert_rgb.data(); // converted already
+	const uint8_t *const p = m_insert_image.data() + m_insert_image[0] + size_t(f) * (INSERT_WIDTH * INSERT_HEIGHT * 2);
 	// The file's frames are 128 wide and 160 high in the panel's scan order: the picture with rows
 	// and columns swapped (the Stern logo reads right only this way round)
-	m_insert_rgb.resize(INSERT_WIDTH * INSERT_HEIGHT);
 	for (uint32_t y = 0; y < INSERT_HEIGHT; y++)
 		for (uint32_t x = 0; x < INSERT_WIDTH; x++) {
-			const uint8_t *px = p + 2 * (x * INSERT_HEIGHT + y);
+			const uint8_t * const px = p + 2 * (x * INSERT_HEIGHT + y);
 			const uint16_t bgr = uint16_t((px[0] << 8) | px[1]); // red and blue swap places for RGB565
 			m_insert_rgb[y * INSERT_WIDTH + x] = uint16_t(((bgr & 0x1f) << 11) | (bgr & 0x07e0) | (bgr >> 11));
 		}
+	m_insert_rgb_frame = f;
 	return m_insert_rgb.data();
 }
 
@@ -2360,22 +2372,21 @@ int32_t spike1_devices::audio_write(uint32_t buf, uint32_t len, uint64_t now_ns,
 	const uint32_t frames = len / 4;
 	const uint8_t * const p = m_mem.host(buf, frames * 4, false);
 	if (frames && !p) return -E_FAULT;
-	double level[2] = { 1.0, 1.0 };
+	// The DAC's 16-bit samples through the volume potentiometer and the amplifier's gain, as float (1.0 at the rated output)
+	const float scale = m_amp_gain / 32768.f;
+	float level[2] = { scale, scale };
 	for (const auto &pot : m_digipots)
 		if (pot.slave == AUDIO_VOLUME_POT)
-			for (int c = 0; c < 2; c++) level[c] = double(std::min(pot.reg[c], POT_FULL_SCALE)) / POT_FULL_SCALE;
-	const double gain = std::pow(10.0, (m_amp_gain_db - AMP_RATED_OUTPUT_DB) / 20.0);
-	for (double &l : level) l *= gain;
-	//m_audio.reserve(m_audio.size() + frames*2);
+			for (int c = 0; c < 2; c++) level[c] = float(std::min(pot.reg[c], POT_FULL_SCALE)) * (scale / POT_FULL_SCALE);
 	for (uint32_t i = 0; i < frames * 2; i++)
-		m_audio.push_back(int16_t(std::clamp(double(int16_t(p[2 * i] | (p[2 * i + 1] << 8))) * level[i & 1], -32768.0, 32767.0)));
+		m_audio.push_back(float(int16_t(p[2 * i] | (p[2 * i + 1] << 8))) * level[i & 1]);
 	const size_t limit = size_t(m_audio_rate) * 2;
 	if (m_audio.size() > limit) m_audio.erase(m_audio.begin(), m_audio.begin() + (m_audio.size() - limit));
 	m_audio_until_ns = std::max(m_audio_until_ns, now_ns) + uint64_t(frames) * 1000000000ull / m_audio_rate;
 	return int32_t(len);
 }
 
-size_t spike1_devices::audio_take(int16_t *out, size_t frames)
+size_t spike1_devices::audio_take(float *out, size_t frames)
 {
 	const size_t n = std::min(frames, m_audio.size() / 2);
 	std::copy(m_audio.begin(), m_audio.begin() + n * 2, out);
