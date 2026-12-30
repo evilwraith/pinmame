@@ -43,10 +43,14 @@ typedef struct p8x32a_bus {
 	uint32_t clock_out, clock_in, clock_dev; /* clock_dev: every pin that device looks at or drives */
 	uint32_t const_in, const_val; /* inputs whose level from outside never changes, and that level */
 	/* optional: a serial output only one device watches (p8x32a.c, "byte sender"; p8x32a_link sets the pins). link: byte
-	   v's edges at times in (from, to], t being the slot of its hub read (P8X32A_LINK_...); link_home: the two pins as
-	   they stand when pins_out takes over again */
+	   v's edges at times in (from, to], t being the slot of its hub read (P8X32A_LINK_...) */
 	void (*link)(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t to);
-	void (*link_home)(void *ctx, uint32_t out);
+	/* optional: whole bytes from the clocked device (p8x32a.c, "byte reader"). clock_bytes: how many of the next n bytes
+	   it can tell without being clocked, into v (0 also when it is not between two bytes); clock_run: n changes of
+	   clock_out, which pins_out does not hear of */
+	int (*clock_bytes)(void *ctx, uint8_t *v, int n);
+	void (*clock_run)(void *ctx, unsigned n);
+	void (*pins_home)(void *ctx, uint32_t mask, uint32_t out); /* link's or clock_run's pins as they stand: pins_out takes over again */
 	uint32_t link_clock, link_data, link_watch; /* link_watch: every pin the device looks at */
 } p8x32a_bus;
 
@@ -245,6 +249,8 @@ typedef struct p8x32a_dec {
 	uint8_t kind, fl, cond, jh; /* jh: a hub op a block may end with */
 } p8x32a_dec;
 
+#define P8X32A_SR_BYTES 4   /* bytes the byte reader takes in one event */
+
 #define P8X32A_PA_READS 64 /* pin reads a cog may have made ahead */
 
 typedef struct p8x32a {
@@ -339,7 +345,13 @@ typedef struct p8x32a {
 	uint8_t lk_on, lk_cog, lk_replay, lk_b, lk_b1;
 	uint32_t lk_n, lk_left;
 	uint64_t lk_t, lk_sent;
-	unsigned lk_test, lk_k;     /* test: at every lk_test-th event the cog is put back for no reason */
+	/* The byte reader (p8x32a.c): cog sr_cog's turns of its loop from the one at sr_t, at cog address sr_a, sr_n bytes;
+	   the registers it changed, as they were; edges sent to bus.clock_run */
+	uint8_t sr_ok, sr_on, sr_cog, sr_n, sr_c, sr_b[P8X32A_SR_BYTES];
+	uint16_t sr_a, sr_end;
+	uint32_t sr_x, sr_y, sr_z, sr_sent;
+	uint64_t sr_t, sr_t1, sr_bytes; /* sr_t1: the first movi FRQA */
+	unsigned lk_test, lk_k;     /* test: at every lk_test-th event such a cog is put back for no reason */
 	uint64_t lk_bytes, lk_homes;/* bytes sent; times the cog went back to the plain path */
 } p8x32a;
 
@@ -358,9 +370,22 @@ void p8x32a_lazy_give(const p8x32a *p, p8x32a *away, const p8x32a_bus *bus, void
 void p8x32a_lazy_put(p8x32a *away, unsigned a, unsigned sz, uint32_t v, uint64_t h);
 void p8x32a_lazy_until(p8x32a *away, uint64_t t);
 void p8x32a_lazy_take(p8x32a *p, const p8x32a *away);
-/* bus.link's pins; test: see lk_test */
-void p8x32a_link(p8x32a *p, uint32_t clock, uint32_t data, uint32_t watch, unsigned test);
-void p8x32a_link_sync(p8x32a *p, int home); /* bus.link has every edge up to now; home: the cog is on the plain path too */
+void p8x32a_link(p8x32a *p, uint32_t clock, uint32_t data, uint32_t watch); /* bus.link's pins */
+void p8x32a_byte_reader(p8x32a *p, int on);
+
+/* A byte reader's loop may begin at cog address a: the address of its movi FRQA, #$40, or 0. The translator ends a block before it */
+#define P8X32A_SR_FIRST 0xA0FFF800u /* mov PHSA, #0 */
+static inline unsigned p8x32a_sr_at(const uint32_t *ram, unsigned a)
+{
+	uint32_t w;
+	if (a > 0x1DC || ram[a] != P8X32A_SR_FIRST) return 0;
+	w = ram[a + 1];
+	if (w == 0x58FFF440u) return a + 1;
+	return (w & 0xFFFC0000u) == 0xE87C0000u && (w & 511) <= 0x1DC && ram[w & 511] == 0x58FFF440u ? w & 511 : 0; /* tjnz flag, #b */
+}
+
+/* the devices have every edge up to now; home: the byte sender's and the byte reader's cogs are on the plain path too */
+void p8x32a_bytes_sync(p8x32a *p, int home);
 void p8x32a_reset(p8x32a *p, uint64_t t);
 void p8x32a_run_until(p8x32a *p, uint64_t t);
 uint32_t p8x32a_pins(p8x32a *p, uint64_t t, uint32_t *dir);

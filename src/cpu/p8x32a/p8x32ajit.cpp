@@ -1757,6 +1757,8 @@ extern "C" p8x32a_jblk *p8x32a_jit_build(void *jit, p8x32a_jblk *old, unsigned a
 		bool dyn = v != 0;
 		if ((v & ~P8X32A_JDYN) || !(op_ok(op_of(w)) || (op_of(w) <= 2 && !dyn))) break;
 		if (!dyn && !supported(w, outa)) break;
+		// the byte reader's loop (p8x32a.c) may begin here: a block of its own, so that run_local sees it
+		if (len && p8x32a_sr_at(ram, a + len)) break;
 		b->words[len] = w;
 		if (dyn) b->dyn |= 1u << len;
 		len++;

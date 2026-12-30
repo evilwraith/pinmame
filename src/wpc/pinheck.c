@@ -538,6 +538,7 @@ static int pinheck_blk_read(void *ctx, uint32_t lba, uint8_t *buf) { (void)ctx; 
 static int pinheck_spi(void *ctx, int cs, int sclk, int mosi) { (void)ctx; return sd_update(&card, cs, sclk, mosi); }
 static int pinheck_spi_clock(void *ctx, int cs, int mosi, unsigned n) { (void)ctx; return sd_clock(&card, cs, mosi, n); }
 static int pinheck_spi_peek(void *ctx, unsigned n) { (void)ctx; return sd_peek(&card, n); }
+static int pinheck_spi_bytes(void *ctx, uint8_t *v, int n) { (void)ctx; return sd_peek_bytes(&card, v, n); }
 static void pinheck_boot_tx(void *ctx, uint64_t t, int level) { (void)ctx; prop_pic_pins(&prop, t, level ? 1u << 24 : 0); }
 static void pinheck_prop_tx(void *ctx, uint64_t t, int level) { (void)ctx; boot_rx(&boot, t, level); }
 
@@ -730,6 +731,7 @@ static void pinheck_open_card(void)
 	sd_init(&card, &dev);
 	prop_attach_sd(&prop, pinheck_spi, NULL);
 	prop_attach_sd_clock(&prop, pinheck_spi_clock, pinheck_spi_peek);
+	prop_attach_sd_bytes(&prop, pinheck_spi_bytes);
 }
 
 #ifdef PINHECK_TEST_HOOKS
@@ -1036,7 +1038,7 @@ static void pinheck_disp_init(void)
 	prop_set_pins(&prop, pinheck_disp_pins, NULL);
 	prop_set_pins_mask(&prop, DISPLAY_P17 | DISPLAY_P20 | DISPLAY_P21 | DISPLAY_P22);
 	if (!pinheck_test_off("PINHECK_LINK"))
-		prop_set_link(&prop, pinheck_disp_link, NULL, DISPLAY_P22, DISPLAY_P21, DISPLAY_P17 | DISPLAY_P20 | DISPLAY_P21 | DISPLAY_P22, 0);
+		prop_set_link(&prop, pinheck_disp_link, NULL, DISPLAY_P22, DISPLAY_P21, DISPLAY_P17 | DISPLAY_P20 | DISPLAY_P21 | DISPLAY_P22);
 }
 
 static void pinheck_disp_reset(void)

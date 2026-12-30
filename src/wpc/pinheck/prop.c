@@ -289,6 +289,36 @@ void prop_attach_sd_clock(pinheck_prop * const p, prop_spi_clock_fn clock, prop_
 	p->chip.bus.clock_dev = PIN_DO | PIN_SCLK | PIN_DI | PIN_CS;
 }
 
+/* pins the chip moved past pins_out, as they stand */
+static void pins_home(void *ctx, uint32_t mask, uint32_t out)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	p->po_out = (p->po_out & ~mask) | out;
+}
+
+static int clock_bytes(void *ctx, uint8_t *v, int n)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	if (!p->po_ok || !(p->po_dir & PIN_CS) || (p->po_out & PIN_CS) || ((p->po_dir & PIN_DI) && !(p->po_out & PIN_DI))) return 0;
+	return p->sd_bytes(p->sd_ctx, v, n);
+}
+
+static void clock_run(void *ctx, unsigned n)
+{
+	pinheck_prop * const p = (pinheck_prop *)ctx;
+	p->sd_do = p->sd_clock(p->sd_ctx, 0, 1, n) != 0;
+}
+
+/* after prop_attach_sd_clock */
+void prop_attach_sd_bytes(pinheck_prop * const p, prop_spi_bytes_fn bytes)
+{
+	p->sd_bytes = bytes;
+	p->chip.bus.clock_bytes = clock_bytes;
+	p->chip.bus.clock_run = clock_run;
+	p->chip.bus.pins_home = pins_home;
+	p8x32a_byte_reader(&p->chip, 1);
+}
+
 void prop_set_log(pinheck_prop * const p, prop_log_fn fn, void *ctx)
 {
 	p->log = fn;
@@ -333,19 +363,14 @@ static void link_out(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t t
 	p->link(p->link_ctx, t, v, from, to);
 }
 
-static void link_home(void *ctx, uint32_t out)
-{
-	pinheck_prop * const p = (pinheck_prop *)ctx;
-	p->po_out = (p->po_out & ~(p->chip.bus.link_clock | p->chip.bus.link_data)) | out;
-}
 
-void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch, unsigned test)
+void prop_set_link(pinheck_prop * const p, prop_link_fn fn, void *ctx, uint32_t clock, uint32_t data, uint32_t watch)
 {
 	p->link = fn;
 	p->link_ctx = ctx;
 	p->chip.bus.link = fn ? link_out : NULL;
-	p->chip.bus.link_home = fn ? link_home : NULL;
-	p8x32a_link(&p->chip, clock, data, watch, test);
+	p->chip.bus.pins_home = pins_home;
+	p8x32a_link(&p->chip, clock, data, watch);
 }
 
 void prop_set_sound(pinheck_prop * const p, prop_ctr_fn ctr, prop_pins_fn pins, void *ctx)

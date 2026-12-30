@@ -32,6 +32,8 @@ int sd_update(sd_card *s, int cs, int sclk, int mosi);
 int sd_clock(sd_card *s, int cs, int mosi, unsigned n);
 /* MISO after n further edges without clocking the card; -1 if that takes the end of a byte */
 int sd_peek(const sd_card *s, unsigned n);
+/* the next bytes read with MOSI high, at most n, without clocking the card: how many are known; 0 if it is not between two bytes */
+int sd_peek_bytes(const sd_card *s, uint8_t *v, int n);
 
 #ifdef __cplusplus
 }
