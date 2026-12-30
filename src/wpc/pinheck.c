@@ -847,6 +847,12 @@ static void pinheck_disp_pins(void *ctx, uint64_t t, uint32_t out, uint32_t dir)
 	pinheck_display_pins(&disp, t, out, dir);
 }
 
+static void pinheck_disp_link(void *ctx, uint64_t t, uint8_t v, uint64_t from, uint64_t to)
+{
+	(void)ctx;
+	pinheck_display_link(&disp, t, v, from, to);
+}
+
 /* Raw DMD (dmdHub): the Propeller thread decodes subframes from the scan pins (P16-P20) into a ring that is
    handed to the core's PWM integration at each vblank */
 #define PINHECK_DMD_RING 64
@@ -1029,6 +1035,8 @@ static void pinheck_disp_init(void)
 	prop_set_pins_lazy(&prop, NULL, NULL, 0);
 	prop_set_pins(&prop, pinheck_disp_pins, NULL);
 	prop_set_pins_mask(&prop, DISPLAY_P17 | DISPLAY_P20 | DISPLAY_P21 | DISPLAY_P22);
+	if (!pinheck_test_off("PINHECK_LINK"))
+		prop_set_link(&prop, pinheck_disp_link, NULL, DISPLAY_P22, DISPLAY_P21, DISPLAY_P17 | DISPLAY_P20 | DISPLAY_P21 | DISPLAY_P22, 0);
 }
 
 static void pinheck_disp_reset(void)
