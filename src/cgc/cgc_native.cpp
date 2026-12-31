@@ -14,8 +14,10 @@
 #include "cgc_public.h"
 #include "cgc_native_public.h"
 #include "cgc_unpack.h"
+#include "cgc_installer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdarg>
@@ -84,6 +86,7 @@ machine g;
 string g_error; // why the last machine did not start, or stopped by itself (cgc_native_error)
 std::atomic<int> g_starting;       // the host's setup progress (cgc_native_loading): 1 unpacking, 2 starting
 std::atomic<uint32_t> g_unpacked, g_unpack_all; // MB
+std::atomic<bool> g_installer;     // what is unpacked is the maker's installer
 unsigned char g_wpc_matrix[8], g_wpc_system[2];  // the remakes' switches, kept for the next start
 unsigned char g_cc_contacts[CC_SWITCHES];         // Cactus Canyon's
 unsigned char g_totan_closed[TOTAN_SWITCHES];     // Arabian Nights'
@@ -412,10 +415,38 @@ int cgc_native_loading(char *text, unsigned size, float *fraction)
 	const uint32_t done = g_unpacked, all = g_unpack_all;
 	if (doing && text && size) {
 		text[0] = 0;
-		if (doing == 1) snprintf(text, size, "Unpacking the game's files (%u of %u MB)", done, all);
+		if (doing == 1) snprintf(text, size, g_installer ? "from the maker's installer (%u of %u MB)" : "Unpacking the game's files (%u of %u MB)", done, all);
 	}
 	if (doing && fraction) *fraction = doing == 1 && all ? float(done) / float(all) : -1.f;
 	return doing;
+}
+
+int cgc_native_has_installer(const char *set) { return cgc_has_installer(set); }
+
+int cgc_native_from_installer(const char *roms, const char *set, char *message, unsigned size)
+{
+	const auto tell = [&](const string &what) { snprintf(message, size, "%s", what.c_str()); return 1; };
+	string folder = roms, unknown, error;
+	while (folder.size() > 1 && folder.back() == '/') folder.pop_back();
+	const string found = cgc_find_installer(folder, set, unknown);
+	if (found.empty()) {
+		if (unknown.empty()) return 0;
+		return tell(unknown + " is not the installer this knows for " + set + " (another release, or a download that is not whole)");
+	}
+	g_unpacked = g_unpack_all = 0;
+	g_installer = true;
+	g_starting = 1;
+	const auto start = std::chrono::steady_clock::now();
+	const bool made = cgc_unpack_installer(found, set, folder + "/" + set, [](uint64_t n, uint64_t all) {
+		g_unpacked = uint32_t(n >> 20);
+		g_unpack_all = uint32_t(all >> 20);
+		return true;
+	}, error);
+	g_starting = 0;
+	g_installer = false;
+	if (!made) return tell(string(set) + " could not be made: " + error);
+	const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	return tell(string(set) + " made from " + found.substr(found.find_last_of('/') + 1) + " in " + std::to_string(int(took + 0.5)) + " s, which is not needed any more");
 }
 
 void pf_pinmame_lock(void) { g_switches.lock(); }

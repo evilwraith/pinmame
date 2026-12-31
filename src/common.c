@@ -15,6 +15,9 @@
 #if defined(PINMAME) && (HAS_PIC32MX)
 extern void pinheck_prepare_set(void); /* wpc/pinheck.h */
 #endif
+#if defined(PINMAME) && (HAS_CGC)
+extern void cgc_prepare_set(void); /* wpc/cgcpf.c */
+#endif
 #if defined(PINMAME) && (HAS_SPIKE1)
 #include "spike1/spike1_public.h"
 #endif
@@ -2040,6 +2043,10 @@ int rom_load(const struct RomModule *romp)
 #if defined(PINMAME) && (HAS_PIC32MX)
 	/* a PinHeck set can be made from Spooky's own download */
 	pinheck_prepare_set();
+#endif
+#if defined(PINMAME) && (HAS_CGC)
+	/* and Pulp Fiction's from Chicago Gaming's installer */
+	cgc_prepare_set();
 #endif
 
 	/* loop until we hit the end */

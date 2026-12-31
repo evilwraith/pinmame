@@ -45,6 +45,10 @@ own, and answers its devices with VPMU's board model:
   the helper answers), by `cgc_program.h`.
 - `cgc_cc_board.h`: VPMU's Cactus Canyon board, given whole packets. The library has a second one, which it gives
   the packets the helper's took: the lamps and coils a table sees are their on-times over the last 8 or 32.
+- `cgc_installer.{h,cpp}` and `cgc_installer_pf102.inc`: the set out of Chicago Gaming's own installer of Pulp Fiction 1.02
+  (`PFPInstall102.7z` in the ROM folder), made before the ROMs are loaded (`cgc_prepare_set` in `src/wpc/cgcpf.c`). The `.inc`
+  says which bytes of the installer's disk image are which file, with a CRC-32 each. The decoder is Igor Pavlov's LZMA SDK 24.09,
+  unchanged, in `ext/lzma` (public domain). The same files as the GameHost plugin's.
 - `cgc_run_totan.cpp` and `cgc_totan_board.cpp`: Arabian Nights' program is a 64-bit one, so it needs no change and no
   supervisor. Its boards, display and sound are a library in its own process, which stands where SDL's would, before
   the C library, and answers the calls the program makes; CMake builds it and `cgc-run` carries it. Its two files of

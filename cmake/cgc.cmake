@@ -25,9 +25,10 @@ function(pinmame_enable_cgc target)
       return()
    endif()
    if(NOT TARGET cgcgame)
-      add_library(cgcgame OBJECT ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_native.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_cc.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_unpack.cpp)
-      target_include_directories(cgcgame PRIVATE ${_PINMAME_CGC_LIST_DIR}/../ext/zlib)
-      set_target_properties(cgcgame PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+      add_library(cgcgame OBJECT ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_native.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_cc.cpp ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_unpack.cpp
+         ${_PINMAME_CGC_LIST_DIR}/../src/cgc/cgc_installer.cpp ${_PINMAME_CGC_LIST_DIR}/../ext/lzma/LzmaDec.c ${_PINMAME_CGC_LIST_DIR}/../ext/lzma/Lzma2Dec.c)
+      target_include_directories(cgcgame PRIVATE ${_PINMAME_CGC_LIST_DIR}/../ext/zlib ${_PINMAME_CGC_LIST_DIR}/../ext/lzma)
+      set_target_properties(cgcgame PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
    endif()
    target_sources(${target} PRIVATE
       ${_PINMAME_CGC_LIST_DIR}/../src/wpc/cgc.c

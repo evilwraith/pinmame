@@ -639,6 +639,21 @@ static int pf_find_set(char *path, int size)
   return 0;
 }
 
+/* Before the ROMs are loaded (common.c): a set that is on no ROM path is made from its maker's own installer, once.
+   Another set than those with an installer is left alone, and so is one without the file */
+void cgc_prepare_set(void)
+{
+  char path[1024], message[1200];
+  int i, n = osd_get_path_count(FILETYPE_ROM);
+  if (!cgc_native_has_installer(Machine->gamedrv->name) || pf_find_set(path, sizeof(path))) return;
+  for (i = 0; i < n; i++) {
+    if (osd_get_path_info(FILETYPE_ROM, i, "") != PATH_IS_DIRECTORY || !osd_get_full_path(FILETYPE_ROM, i, "", path, sizeof(path))) continue;
+    if (!cgc_native_from_installer(path, Machine->gamedrv->name, message, sizeof(message))) continue;
+    osd_display_loading_rom_message(message, NULL);
+    return;
+  }
+}
+
 /* The game's memory, for libpinmame's memory maps and PinmameReadMainCPUMemory: the game program's
    variables are in the subsystem's memory, not CPU 0's (core_readMemoryHook). 0x1000-0x101f is the
    game state the program keeps in a block that moves (src/cgc/cgc_pinmame.cpp) */
