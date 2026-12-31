@@ -37,6 +37,8 @@ const vfat_source *zipsrc_source(zipsrc *z);
 int zipsrc_make_set(zipsrc *set, zipsrc *card, const char *out_path, void (*progress)(void *ctx, uint64_t done, uint64_t total), void *ctx, char *error, unsigned error_size);
 /* 1 if it holds both of the card's media folders, DMD/ and SFX/ */
 int zipsrc_has_media(const zipsrc *z);
+/* 1 if it holds a file of that name, upper or lower case, at its root */
+int zipsrc_has_file(const zipsrc *z, const char *name);
 
 #ifdef __cplusplus
 }

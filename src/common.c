@@ -12,6 +12,9 @@
 #include "artwork.h"
 #include <stdarg.h>
 #include <ctype.h>
+#if defined(PINMAME) && (HAS_PIC32MX)
+extern void pinheck_prepare_set(void); /* wpc/pinheck.h */
+#endif
 #if defined(PINMAME) && (HAS_SPIKE1)
 #include "spike1/spike1_public.h"
 #endif
@@ -2033,6 +2036,11 @@ int rom_load(const struct RomModule *romp)
 
 	/* determine the correct biosset to load based on options.bios string */
 	system_bios = determine_bios_rom(Machine->gamedrv->bios);
+
+#if defined(PINMAME) && (HAS_PIC32MX)
+	/* a PinHeck set can be made from Spooky's own download */
+	pinheck_prepare_set();
+#endif
 
 	/* loop until we hit the end */
 	for (region = romp, regnum = 0; region; region = rom_next_region(region), regnum++)
