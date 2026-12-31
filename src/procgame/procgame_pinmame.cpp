@@ -6,11 +6,14 @@
 #include "procgame_public.h"
 #include "ProcBridge.h"
 #include "ProcNames.h"
+#include "ProcNumbers.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 
 static_assert(PROCGAME_LAMPS == PROC_LAMP_COUNT && PROCGAME_COILS == PROC_COIL_COUNT && PROCGAME_GI == PROC_GI_COUNT,
               "the contract's output counts are the shared block's");
@@ -30,6 +33,11 @@ unsigned char frame[PROC_HD_MAX_BYTES];
 // host's call from another thread never meets a bridge that is being made or taken down
 procgame::ProcNames names;
 std::atomic<int> namesState { PROCGAME_NAMES_NO_GAME };
+// The same game by VPMU's numbers, where it has them
+procgame::ProcNumbers numbers;
+std::atomic<bool> numbersSelected { false }, numbersRunning { false };
+std::mutex eventsMutex;
+std::deque<std::string> events; // procgame_screen_event
 
 void copy_text(const std::string &text, char *dst, unsigned size)
 {
@@ -61,7 +69,13 @@ extern "C" int procgame_set_up(const char *proc_dir, const char *name, void (*pr
 
 extern "C" void procgame_set_game_dir(const char *dir)
 {
-   gameDir = dir ? dir : "";
+   const std::string named = dir ? dir : "";
+   const bool american = !named.empty() && procgame::ProcBridge::IsAmericanPinball(named);
+   // Named again before each start: what a table has said since the first time stands
+   if (american && (named != gameDir || !numbersSelected))
+      numbers.AtRest(procgame::ProcBridge::IsGalacticTankForce(named));
+   numbersSelected = american;
+   gameDir = named;
 }
 
 extern "C" const char *procgame_game_dir(void)
@@ -84,18 +98,27 @@ extern "C" int procgame_start(const char *game_dir, unsigned timeout_ms, char *e
       return 0;
    }
    /* The game makes its name table before it reports ready: there now, or this game has none */
-   namesState = names.Attach() ? PROCGAME_NAMES_READY : PROCGAME_NAMES_NONE;
+   const bool attached = names.Attach();
+   if (attached && numbersSelected)
+      numbersRunning = numbers.Begin(names);
+   namesState = attached ? PROCGAME_NAMES_READY : PROCGAME_NAMES_NONE;
    return 1;
 }
 
 extern "C" void procgame_stop(void)
 {
+   numbersRunning = false;
+   numbers.End();
    if (bridge) {
       bridge->Stop();
       bridge.reset();
    }
    namesState = PROCGAME_NAMES_NO_GAME;
    names.Detach();
+   {
+      const std::lock_guard<std::mutex> lock(eventsMutex);
+      events.clear();
+   }
    procgame::ProcNames::RemoveStale(); /* a game that was killed leaves its block */
 }
 
@@ -106,6 +129,7 @@ extern "C" int procgame_running(char *reason, unsigned reason_size)
       if (alive && bridge->IsReady())
          return 1;
       stopped = alive ? "the game reported an error" : "the game process exited";
+      numbers.End(); // it drives nothing any more
    }
    copy_text(stopped.empty() ? "not started" : stopped, reason, reason_size);
    return 0;
@@ -289,4 +313,43 @@ extern "C" void procgame_pump_named_switches(void)
       return;
    for (const auto &sw : queued)
       bridge->SetSwitch(sw.first, sw.second);
+}
+
+// --- a game with VPMU's numbers ---------------------------------------------------------------------
+
+extern "C" int procgame_numbers_selected(void) { return numbersSelected ? 1 : 0; }
+extern "C" int procgame_numbers_running(void) { return numbersRunning ? 1 : 0; }
+extern "C" void procgame_set_levels(int mode) { numbers.SetLevels(mode); }
+extern "C" void procgame_set_number_switch(int number, int closed) { numbers.SetSwitch(number, closed != 0); }
+extern "C" int procgame_get_number_switch(int number) { return numbers.GetSwitch(number) ? 1 : 0; }
+extern "C" int procgame_get_number_solenoid(int number) { return numbers.GetSolenoid(number); }
+extern "C" int procgame_get_number_lamp(int number) { return numbers.GetLamp(number); }
+extern "C" int procgame_get_number_mech(int number) { return numbers.GetMech(number); }
+extern "C" int procgame_changed_number_solenoids(int *n, int *states, int max) { return n && states ? numbers.ChangedSolenoids(n, states, max) : 0; }
+extern "C" int procgame_changed_number_lamps(int *n, int *states, int max) { return n && states ? numbers.ChangedLamps(n, states, max) : 0; }
+
+extern "C" int procgame_screen_event(char *text, unsigned size)
+{
+   const std::lock_guard<std::mutex> lock(eventsMutex);
+   if (events.empty() || !text || !size)
+      return 0;
+   copy_text(events.front(), text, size);
+   events.pop_front();
+   return 1;
+}
+
+extern "C" void procgame_pump_screen_events(void)
+{
+   static std::vector<std::string> lines;
+   if (!bridge)
+      return;
+   lines.clear();
+   bridge->TakeScreenEvents(lines);
+   if (lines.empty())
+      return;
+   const std::lock_guard<std::mutex> lock(eventsMutex);
+   for (std::string &line : lines)
+      events.push_back(std::move(line));
+   while (events.size() > 1024)
+      events.pop_front();
 }

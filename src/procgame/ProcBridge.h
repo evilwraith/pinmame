@@ -56,6 +56,10 @@ public:
    // Is this directory itself a pyprocgame game?
    static bool IsGameDir(const std::string& dir);
    static std::string GameDir(const std::string& procRoot, const std::string& gameName);
+   // American Pinball's two: they speak VPMU's numbers beside their names (ProcNumbers.h), and draw and mix in a program
+   // of their maker's that the helper apav-run stands in for (StartScreen)
+   static bool IsAmericanPinball(const std::string& dir);
+   static bool IsGalacticTankForce(const std::string& dir);
 
    // A game that is not installed may lie beside its folder as its maker delivers it: Spooky's
    // <game>-gamecode.pkg in pinmame/roms, next to pinmame/proc (the game "TNA": tna-gamecode.pkg), or
@@ -136,6 +140,10 @@ public:
    // has produced nothing new, which is not an error.
    uint32_t ReadAudio(uint8_t* dst, uint32_t maxBytes);
 
+   // What an American Pinball game switches on and off on its screen by name, for tables with pictures of their own:
+   // whole lines "A <id> <0|1>" as apav-run says them, appended to out
+   void TakeScreenEvents(std::vector<std::string>& out);
+
    // Diagnostics only.
    uint32_t Heartbeat() const;
    // The VP switch numbers that changed since the last call, as text. Answers
@@ -151,6 +159,8 @@ private:
    bool MapShm();
    void UnmapShm();
    bool SpawnChild(const std::string& gameDir);
+   void StartScreen();
+   void StopScreen();
    static std::string FindHost(const std::string& gameDir);
    static std::string PythonFor(const std::string& gameDir, const std::string& host);
    static std::vector<std::string> ChildEnvironment();
@@ -163,6 +173,10 @@ private:
    std::string m_gameDir;
    int m_childPid = -1;
    GameHost::native::ChildLog m_log; // the game's procbridge_host.log
+   int m_screenPid = -1; // apav-run
+   int m_screenEvents = -1; // its --events pipe, our end
+   std::string m_screenLine; // of it, not whole yet
+   GameHost::native::ChildLog m_screenLog; // the game's apav-run.log
    std::string m_lastError;
 
    // The host's own copies. Poll() refreshes these; the Changed* getters diff

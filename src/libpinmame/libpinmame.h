@@ -702,6 +702,10 @@ PINMAMEAPI int PinmameGetProcGameFlippersEnabled();
 // line in the order they came, index = the display, value = the command; the text is that display's newest
 PINMAMEAPI int PinmameGetProcGameChangedDisplays(PinmameProcGameChange* const p_changes, const int maxChanges);
 PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char* const p_buffer, const int size);
+// American Pinball's games (Hot Wheels, Galactic Tank Force) also speak VPMU's numbers, so the ordinary calls (PinmameSetSwitch,
+// PinmameGetChangedLamps, ...) drive them too; switches may be set once PinmameSetProcGameDir has named the game. What such a
+// game shows on its screen by name comes here, a line at a time: "A <id> <0|1>". 1 when there was one
+PINMAMEAPI int PinmameGetProcGameScreenEvent(char* const p_buffer, const int size);
 
 // A Stern SPIKE 2 game, run by the "spike2" set as a native process beside the host (64-bit ARM Linux hosts that run
 // 32-bit ARM programs; src/spike2/spike2_public.h says what the directory holds and how the numbers run: switches

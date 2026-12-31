@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <strings.h>
 #include <sys/mman.h>
@@ -123,6 +124,10 @@ static bool IsPython3Framework(const std::string& dir)
    }
    return found;
 }
+
+bool ProcBridge::IsAmericanPinball(const std::string& dir) { return IsApDir(dir); }
+
+bool ProcBridge::IsGalacticTankForce(const std::string& dir) { return IsApDir(dir) && IsPython3Framework(dir); }
 
 bool ProcBridge::IsGameDir(const std::string& dir)
 {
@@ -691,6 +696,127 @@ std::string ProcBridge::PythonFor(const std::string& gameDir, const std::string&
    return "python3";
 }
 
+// The cores that are a tenth or more slower than the fastest one (an RK3588's A55), false where all are alike
+static bool SlowCores(cpu_set_t& slow)
+{
+   std::vector<long> top;
+   for (int core = 0; core < CPU_SETSIZE; core++) {
+      long khz = 0;
+      FILE* const f = fopen(("/sys/devices/system/cpu/cpu" + std::to_string(core) + "/cpufreq/cpuinfo_max_freq").c_str(), "r");
+      if (!f)
+         break;
+      if (fscanf(f, "%ld", &khz) != 1)
+         khz = 0;
+      fclose(f);
+      top.push_back(khz);
+   }
+   CPU_ZERO(&slow);
+   int count = 0;
+   for (size_t core = 0; core < top.size(); core++)
+      if (top[core] > 0 && top[core] * 10 < *std::max_element(top.begin(), top.end()) * 9) {
+         CPU_SET(core, &slow);
+         count++;
+      }
+   return count > 0 && count < (int)top.size();
+}
+
+// An American Pinball game asks a program of its maker's for its films, texts and sounds, over a socket, from its setup on.
+// The helper apav-run, beside this library, stands in for it: it writes the picture and the sound into the block, which this
+// kind of game's own process leaves alone. The game plays without it, dark and silent, so nothing here fails the start
+void ProcBridge::StartScreen()
+{
+   const std::string helper = EnvOr("VPX_PROC_SCREEN", (OwnLibraryDir() + "/apav-run").c_str());
+   if (access(helper.c_str(), X_OK) != 0) {
+      fprintf(stderr, "[procgame] %s is not there: the game runs with no picture and no sound\n", helper.c_str());
+      return;
+   }
+   int events[2] = { -1, -1 };
+   if (pipe2(events, O_CLOEXEC | O_NONBLOCK) != 0)
+      return;
+   const int logFd = m_screenLog.Open(m_gameDir + "/apav-run.log");
+   const std::string args[] = { helper, "--shm", m_shmName, "--game", m_gameDir, "--log", "-", "--events", "3" };
+   std::vector<char*> argv;
+   for (const std::string& a : args)
+      argv.push_back(const_cast<char*>(a.c_str()));
+   argv.push_back(nullptr);
+
+   const pid_t pid = fork();
+   if (pid == 0) {
+      // Async-signal-safe calls only, as in SpawnChild
+      setpgid(0, 0);
+      if (logFd >= 0) {
+         dup2(logFd, STDOUT_FILENO);
+         dup2(logFd, STDERR_FILENO);
+      }
+      if (events[1] == 3)
+         fcntl(3, F_SETFD, 0);
+      else
+         dup2(events[1], 3);
+      execv(argv[0], argv.data());
+      _exit(127);
+   }
+   m_screenLog.Started();
+   close(events[1]);
+   if (pid < 0) {
+      close(events[0]);
+      m_screenLog.Close();
+      return;
+   }
+   m_screenPid = (int)pid;
+   m_screenEvents = events[0];
+   m_screenLine.clear();
+   // It names its size when it listens, which the game must find
+   for (int i = 0; i < 1000; i++) {
+      if (__atomic_load_n(&m_pShm->hdWidth, __ATOMIC_ACQUIRE) != 0)
+         return;
+      int status = 0;
+      if (waitpid(m_screenPid, &status, WNOHANG) == m_screenPid) {
+         m_screenPid = -1;
+         break;
+      }
+      usleep(10 * 1000);
+   }
+   fprintf(stderr, "[procgame] apav-run did not start: the game runs with no picture and no sound (%s/apav-run.log)\n", m_gameDir.c_str());
+   StopScreen();
+}
+
+void ProcBridge::StopScreen()
+{
+   if (m_screenPid > 0) {
+      int status = 0;
+      bool gone = false;
+      kill(m_screenPid, SIGTERM);
+      for (int i = 0; i < 200 && !gone; i++) {
+         gone = waitpid(m_screenPid, &status, WNOHANG) == m_screenPid;
+         if (!gone)
+            usleep(10 * 1000);
+      }
+      if (!gone) {
+         kill(-m_screenPid, SIGKILL);
+         waitpid(m_screenPid, &status, 0);
+      }
+      m_screenPid = -1;
+   }
+   m_screenLog.Close();
+   if (m_screenEvents >= 0)
+      close(m_screenEvents);
+   m_screenEvents = -1;
+}
+
+void ProcBridge::TakeScreenEvents(std::vector<std::string>& out)
+{
+   if (m_screenEvents < 0)
+      return;
+   char text[4096];
+   ssize_t n;
+   while ((n = read(m_screenEvents, text, sizeof(text))) > 0)
+      m_screenLine.append(text, (size_t)n);
+   size_t at = 0;
+   for (size_t end; (end = m_screenLine.find('\n', at)) != std::string::npos; at = end + 1)
+      out.push_back(m_screenLine.substr(at, end - at));
+   m_screenLine.erase(0, at);
+}
+
 bool ProcBridge::SpawnChild(const std::string& gameDir)
 {
    // Where the host script lives and which interpreter runs it are settings,
@@ -704,7 +830,9 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
    // pyprocgame's run loop has no limiter and spins as fast as the CPU allows
    // (~20k iterations/s measured). The game only has to keep up with a 60 Hz
    // DMD, so cap it -- a whole core spent spinning is a core VPX does not get.
-   const std::string tickHz = EnvOr("VPX_PROC_TICK_HZ", "250");
+   // American Pinball's loops need no more than 120
+   const bool ap = IsApDir(gameDir);
+   const std::string tickHz = EnvOr("VPX_PROC_TICK_HZ", ap ? "120" : "250");
 
    // The child's stdout and stderr belong to VPX, which does not keep them --
    // so a Python traceback, or "sound disabled, SDL_mixer unavailable", goes
@@ -715,6 +843,12 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
 
    std::vector<std::string> envStrings = ChildEnvironment();
    std::vector<std::string> args;
+   if (ap)
+      envStrings.emplace_back("VPX_PROC_AP_NUMBERS=1"); // it says its numbers beside its names (ProcNumbers.h)
+   // Hot Wheels' process is content on the slow cores, and VPX's threads want the fast ones. Galactic Tank Force's loop
+   // needs two thirds of a fast one, so it stays where the scheduler puts it
+   cpu_set_t slow;
+   const bool toSlow = ap && !IsGalacticTankForce(gameDir) && SlowCores(slow);
    if (IsMpfDir(gameDir)) {
       const std::string py3 = MpfPythonDir(gameDir, host);
       AddMpfEnvironment(py3, envStrings);
@@ -763,6 +897,8 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
          dup2(logFd, STDOUT_FILENO);
          dup2(logFd, STDERR_FILENO);
       }
+      if (toSlow)
+         sched_setaffinity(0, sizeof(slow), &slow);
       execvpe(argv[0], argv.data(), envp.data());
       _exit(127);
    }
@@ -816,7 +952,10 @@ bool ProcBridge::Start(const std::string& gameDir)
    LoadPalette(gameDir);
    if (!MapShm())
       return false;
+   if (IsApDir(gameDir))
+      StartScreen();
    if (!SpawnChild(gameDir)) {
+      StopScreen();
       UnmapShm();
       return false;
    }
@@ -924,6 +1063,7 @@ void ProcBridge::Stop()
 {
    ReapChild();
    m_log.Close();
+   StopScreen(); // after the game, which talks to it until its end
    UnmapShm();
    m_haveState = false;
 }

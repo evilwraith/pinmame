@@ -218,6 +218,7 @@ static INTERRUPT_GEN(procgame_vblank)
 {
   char reason[128];
   if (locals.running) {
+    procgame_pump_screen_events();
     /* the sound stream at the game's rate */
     const unsigned rate = procgame_audio_rate();
     if (procgame_stream >= 0 && rate && rate != locals.audioRate) {

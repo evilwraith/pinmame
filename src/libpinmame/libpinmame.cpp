@@ -62,6 +62,9 @@ extern "C" {
 #include "spike2.h"
 }
 #endif
+#if HAS_PROCGAME
+#include "../procgame/procgame_public.h"
+#endif
 
 // Run state: 0 stopped, 2 starting (PinmameRun), 1 running (end of the core's machine init), 3 stopping (start of its
 // machine stop). The API only touches the emulation in state 1, under a shared lock of _stateMutex: the game thread
@@ -77,6 +80,11 @@ static inline bool IsEmulationRunning() { return _isRunning == 1; }
 // table sets its trough before it starts the machine, and they are handed to the game when it is alive
 static inline bool Spike2Runs() { return _isRunning == 1 && spike2_machine_running(); }
 static inline bool Spike2TakesSwitches() { return spike2_selected() && (_isRunning == 0 || strcmp(g_szGameName, "spike2") == 0); }
+#endif
+#if HAS_PROCGAME
+// A P-ROC game made for its own machine that speaks VPMU's numbers (src/procgame/ProcNumbers.h: American Pinball's): the same
+static inline bool ProcNumbersRun() { return _isRunning == 1 && procgame_numbers_running(); }
+static inline bool ProcNumbersTakeSwitches() { return procgame_numbers_selected() && (_isRunning == 0 || strcmp(g_szGameName, "procgame") == 0); }
 #endif
 static std::atomic<int> _timeToQuit = 0; // written by PinmameStop on the host thread, polled by the game thread
 static PinmameConfig* _p_Config = nullptr;
@@ -1909,6 +1917,10 @@ PINMAMEAPI int PinmameGetSwitch(const int swNo)
 	if (Spike2TakesSwitches())
 		return spike2_get_switch(swNo);
 #endif
+#if HAS_PROCGAME
+	if (ProcNumbersTakeSwitches())
+		return procgame_get_number_switch(swNo);
+#endif
 	return IsEmulationRunning() ? vp_getSwitch(swNo) : 0;
 }
 
@@ -1922,6 +1934,12 @@ PINMAMEAPI void PinmameSetSwitch(const int swNo, const int state)
 #if HAS_SPIKE2
 	if (Spike2TakesSwitches()) {
 		spike2_set_switch(swNo, state ? 1 : 0);
+		return;
+	}
+#endif
+#if HAS_PROCGAME
+	if (ProcNumbersTakeSwitches()) {
+		procgame_set_number_switch(swNo, state ? 1 : 0);
 		return;
 	}
 #endif
@@ -1942,6 +1960,13 @@ PINMAMEAPI void PinmameSetSwitches(const PinmameSwitchState* const p_states, con
 	if (Spike2TakesSwitches()) {
 		for (int i = 0; i < numSwitches; ++i)
 			spike2_set_switch(p_states[i].swNo, p_states[i].state ? 1 : 0);
+		return;
+	}
+#endif
+#if HAS_PROCGAME
+	if (ProcNumbersTakeSwitches()) {
+		for (int i = 0; i < numSwitches; ++i)
+			procgame_set_number_switch(p_states[i].swNo, p_states[i].state ? 1 : 0);
 		return;
 	}
 #endif
@@ -1971,6 +1996,10 @@ PINMAMEAPI void PinmameSetSolenoidMask(const int low, const uint32_t mask)
 #if HAS_SPIKE2
 	if (low == 2)
 		spike2_set_levels((int)mask); // the spike2 set's outputs are not PinMAME's arrays: it is told the mode
+#endif
+#if HAS_PROCGAME
+	if (low == 2)
+		procgame_set_levels((int)mask);
 #endif
 }
 
@@ -2021,6 +2050,10 @@ PINMAMEAPI int PinmameGetSolenoid(const int solNo)
 	if (Spike2Runs())
 		return spike2_get_solenoid(solNo);
 #endif
+#if HAS_PROCGAME
+	if (ProcNumbersRun())
+		return procgame_get_number_solenoid(solNo);
+#endif
 	if (!IsEmulationRunning() || solNo < 1 || solNo > CORE_MODOUT_SOL_MAX)
 		return 0;
 
@@ -2044,6 +2077,18 @@ PINMAMEAPI int PinmameGetChangedSolenoids(PinmameSolenoidState* const p_changedS
 	if (Spike2Runs()) {
 		int numbers[CORE_MODOUT_SOL_MAX], states[CORE_MODOUT_SOL_MAX];
 		const int count = spike2_changed_solenoids(numbers, states, CORE_MODOUT_SOL_MAX);
+		for (int i = 0; i < count; i++) {
+			p_changedStates[i].solNo = numbers[i];
+			p_changedStates[i].state = states[i];
+		}
+		return count;
+	}
+#endif
+
+#if HAS_PROCGAME
+	if (ProcNumbersRun()) {
+		int numbers[CORE_MODOUT_SOL_MAX], states[CORE_MODOUT_SOL_MAX];
+		const int count = procgame_changed_number_solenoids(numbers, states, CORE_MODOUT_SOL_MAX);
 		for (int i = 0; i < count; i++) {
 			p_changedStates[i].solNo = numbers[i];
 			p_changedStates[i].state = states[i];
@@ -2084,6 +2129,10 @@ PINMAMEAPI int PinmameGetLamp(const int lampNo)
 	if (Spike2Runs())
 		return spike2_get_lamp(lampNo);
 #endif
+#if HAS_PROCGAME
+	if (ProcNumbersRun())
+		return procgame_get_number_lamp(lampNo);
+#endif
 
 	core_update_pwm_lamps();
 
@@ -2104,6 +2153,18 @@ PINMAMEAPI int PinmameGetChangedLamps(PinmameLampState* const p_changedStates)
 	if (Spike2Runs()) {
 		static int numbers[CORE_MODOUT_LAMP_MAX], states[CORE_MODOUT_LAMP_MAX]; // one caller: the host's script thread
 		const int count = spike2_changed_lamps(numbers, states, CORE_MODOUT_LAMP_MAX);
+		for (int i = 0; i < count; i++) {
+			p_changedStates[i].lampNo = numbers[i];
+			p_changedStates[i].state = states[i];
+		}
+		return count;
+	}
+#endif
+
+#if HAS_PROCGAME
+	if (ProcNumbersRun()) {
+		static int numbers[CORE_MODOUT_LAMP_MAX], states[CORE_MODOUT_LAMP_MAX]; // one caller, as above
+		const int count = procgame_changed_number_lamps(numbers, states, CORE_MODOUT_LAMP_MAX);
 		for (int i = 0; i < count; i++) {
 			p_changedStates[i].lampNo = numbers[i];
 			p_changedStates[i].state = states[i];
@@ -2211,6 +2272,10 @@ PINMAMEAPI int PinmameGetMech(const int mechNo)
 #if HAS_SPIKE2
 	if (Spike2Runs())
 		return spike2_get_mech(mechNo);
+#endif
+#if HAS_PROCGAME
+	if (ProcNumbersRun())
+		return procgame_get_number_mech(mechNo);
 #endif
 	return IsEmulationRunning() ? vp_getMech(mechNo) : 0;
 }
@@ -4683,6 +4748,17 @@ PINMAMEAPI PINMAME_STATUS PinmameGetProcGameDisplayText(const int display, char*
 #else
 	(void)display;
 	return PINMAME_STATUS_GAME_NOT_FOUND;
+#endif
+}
+
+PINMAMEAPI int PinmameGetProcGameScreenEvent(char* const p_buffer, const int size)
+{
+	if (p_buffer && size > 0)
+		p_buffer[0] = 0;
+#if HAS_PROCGAME
+	return p_buffer && size > 0 ? procgame_screen_event(p_buffer, (unsigned)size) : 0;
+#else
+	return 0;
 #endif
 }
 

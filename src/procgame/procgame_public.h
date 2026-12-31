@@ -112,6 +112,28 @@ int procgame_changed_leds(int *pairs, int max_pairs);
 int procgame_changed_displays(int *pairs, int max_pairs);
 int procgame_display_text(int display, char *text, unsigned size);
 int procgame_flippers_enabled(void);
+/* A game that says VPMU's numbers beside its names (ProcNumbers.h: American Pinball's two) is one a table may drive by
+   numbers as well: switches 0-127, solenoids 1-66 (33 the flippers are enabled, 46 / 48 the right / left flipper), lamps from
+   1, three to an RGB light, mechs. They go past the core's matrices, so libpinmame passes its calls on to these.
+     selected   the game named by procgame_set_game_dir() is of that kind: its switches may be set before it is started,
+                which starts with its balls in the trough and the coin door shut unless told otherwise
+     running    it runs and has said its numbers
+   procgame_set_levels: PinMAME's SolMask(2): 1 solenoids as levels of 0 to 255, 2 lamps too */
+int procgame_numbers_selected(void);
+int procgame_numbers_running(void);
+void procgame_set_levels(int mode);
+void procgame_set_number_switch(int number, int closed);
+int procgame_get_number_switch(int number);
+int procgame_get_number_solenoid(int number);
+int procgame_get_number_lamp(int number);
+int procgame_get_number_mech(int number);
+int procgame_changed_number_solenoids(int *numbers, int *states, int max);
+int procgame_changed_number_lamps(int *numbers, int *states, int max);
+/* The next line of what such a game shows on its screen by name, "A <id> <0|1>": 1, or 0 when there is none. For tables with
+   pictures of their own; the newest 1024 are kept */
+int procgame_screen_event(char *text, unsigned size);
+/* src/wpc/procgame.c, once a frame: takes them from the helper */
+void procgame_pump_screen_events(void);
 /* src/wpc/procgame.c, on its own thread: the switches set above go to the game. A game with names
    takes no numbered switch */
 void procgame_pump_named_switches(void);
