@@ -76,7 +76,7 @@ typedef struct {
   int aligned;            /* the POSITION the look draws unshifted: the game's factory POSITION */
   int servoMin, servoMax; /* servo pulse widths in us drawn as servo levels 0 and 255 */
   int rgbInverted;        /* WS2801 lines inverted on the board; the driver supports 0 */
-  int inService;          /* PINHECK_INSERVICE seeds the update record (version: core.hw.gameSpecific1) */
+  int inService;          /* a first start seeds the update record (version: core.hw.gameSpecific1) */
   int dmdHub;             /* a raw 128 x 32 DMD scanned by a Propeller cog: hub address of its 4 bpp frame; 0: the display link */
   int bootHold;           /* ms the bootloader stand-in holds the PIC32 after a reset without a sign-on */
   int onbLed2;            /* 1: a third on-board WS2801 LED, on outputs 62-64 (the external chain's LED 0 then has none) */
@@ -96,6 +96,8 @@ extern int pinheck_servo(int servo);
 extern void pinheck_flash_hex(void);
 /* 1 while the first start puts a set's zip together, with the MB done and all there are (any thread) */
 extern int pinheck_setup_progress(unsigned *done, unsigned *total);
+/* from the ROM loader, before it looks for the set: makes it from the maker's download if that is what is there */
+extern void pinheck_prepare_set(void);
 extern MACHINE_DRIVER_EXTERN(PINHECK);
 extern MACHINE_DRIVER_EXTERN(PINHECKDMD);
 #define gl_mPINHECK PINHECK

@@ -163,6 +163,16 @@ static int same_name(const char *a, const char *b)
 	return !*a && !*b;
 }
 
+int zipsrc_has_file(const zipsrc *z, const char *name)
+{
+	int i;
+	for (i = 0; i < z->count; i++) if (same_name(z->e[i].name, name)) return 1;
+	return 0;
+}
+
+/* what a computer adds to a card or a zip by itself */
+static int is_clutter(const char *n) { return !strncmp(n, "System Volume Information/", 26) || !strncmp(n, "__MACOSX/", 9); }
+
 /* the fields a local and a central header share: version needed to the extra field's length */
 static uint8_t *put_common(uint8_t *p, const zipsrc_entry *e)
 {
@@ -202,6 +212,7 @@ int zipsrc_make_set(zipsrc *set, zipsrc *card, const char *out_path, void (*prog
 			const uint32_t size = e->ent.uncompressed_size;
 			uint8_t *data;
 			if (!len || e->name[len - 1] == '/') continue;
+			if (is_clutter(e->name)) { total -= size; continue; }
 			for (j = 0; j < n && !same_name(out[j]->name, e->name); j++) {}
 			if (j < n) { total -= size; continue; } /* the set's own file goes first */
 			if (n == 0xFFFE || pos + size + len + 30 > 0xF0000000u) { snprintf(error, error_size, "too much for one zip"); goto fail; }

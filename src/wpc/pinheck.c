@@ -615,14 +615,18 @@ static void pinheck_check_card(const vfat_source *s)
 	pinheck_warn(msg, 1);
 }
 
-/* A set as its owner gets it: the ROM files (<set>.zip or a folder) and, beside them, the SD card's contents under the
-   name Spooky gives the download. Nearly all in there is deflated, sounds of up to 47 MB, and a deflated file is
-   inflated whole when the machine first reads it. So the first start makes one zip of the two, everything stored, under
-   the set's name, and the two it was made from go once the new one has been read back. If it cannot be made the card is
-   read from its own zip */
+/* A set as its owner gets it: the SD card's contents under the name Spooky gives the download and, for America's Most
+   Haunted, whose download has no program in it, the ROM files beside it (<set>.zip or a folder). Nearly all in there is
+   deflated, sounds of up to 47 MB, and a deflated file is inflated whole when the machine first reads it. So the first
+   start makes one zip of what is there, everything stored, under the set's name, and what it was made from goes once the
+   new one has been read back. The ROM loader calls for it before it looks for the set (rom_load). If the set cannot be
+   made the card is read from its own zip */
 static const struct { const char *set, *card; } pinheck_cards[] = {
 	{ "amh_023", "AMH_SD_V023.zip" },
 	{ "amh_022", "AMH_SD.zip" },
+	{ "rzspook_026", "rzupdate_V26.zip" },
+	{ "dominos_006", "DOM_v6.zip" },
+	{ "jetsons_004", "Jetsons_Code.zip" },
 };
 static volatile unsigned setup_done, setup_total; /* MB; total 0: no set is being made */
 
@@ -654,9 +658,24 @@ static void pinheck_setup_step(void *ctx, uint64_t done, uint64_t total)
 	setup_total = (unsigned)(total >> 20) + 1;
 }
 
-/* 1: name (<set>.zip) is complete now; 0: it is not, and card is the SD card's zip in path *at (NULL: none there) */
-static int pinheck_make_set(const char *name, const char **card, int *at)
+/* the first of the set's ROM files that is in neither zip, NULL: all there. The Propeller's own ROM is not asked for: it
+   may come from the parent set */
+static const char *pinheck_missing_rom(const zipsrc *set, const zipsrc *sd)
 {
+	const struct RomModule *region, *rom;
+	for (region = Machine->gamedrv->rom; region; region = rom_next_region(region)) {
+		if (ROMREGION_GETTYPE(region) == PINHECK_BIOSREGION) continue;
+		for (rom = rom_first_file(region); rom; rom = rom_next_file(rom))
+			if (!(set && zipsrc_has_file(set, ROM_GETNAME(rom))) && !zipsrc_has_file(sd, ROM_GETNAME(rom))) return ROM_GETNAME(rom);
+	}
+	return NULL;
+}
+
+/* 1: name (<set>.zip) is complete, made now if make says so; 0: it is not, and card is the SD card's zip in path *at
+   (NULL: none there) */
+static int pinheck_make_set(const char *name, const char **card, int *at, int make)
+{
+	const char *missing;
 	const int n = osd_get_path_count(FILETYPE_ROM);
 	char partial[40], out[1024], final_path[1024], card_path[1024], error[512];
 	zipsrc set, sd;
@@ -679,9 +698,12 @@ static int pinheck_make_set(const char *name, const char **card, int *at)
 	if (!zipsrc_has_media(&sd)) {
 		pinheck_setup_say("%s has no DMD/ or no SFX/ folder: it is not the SD card's contents", *card);
 		*card = NULL;
+	} else if (!make) {
+	} else if (osd_get_path_info(FILETYPE_ROM, i, Machine->gamedrv->name) != PATH_IS_DIRECTORY && (missing = pinheck_missing_rom(have ? &set : NULL, &sd)) != NULL) {
+		pinheck_setup_say("%s cannot be made from %s alone: %s is missing", name, *card, missing);
 	} else if (osd_get_full_path(FILETYPE_ROM, i, partial, out, sizeof(out)) && osd_get_full_path(FILETYPE_ROM, i, name, final_path, sizeof(final_path))
 	           && osd_get_full_path(FILETYPE_ROM, i, *card, card_path, sizeof(card_path))) {
-		pinheck_setup_say("making %s from the set's ROM files and %s, once", name, *card);
+		pinheck_setup_say("making %s from %s%s, once", name, have ? "the set's ROM files and " : "", *card);
 		pinheck_setup_step(NULL, 0, 0);
 		ok = !zipsrc_make_set(have ? &set : NULL, &sd, out, pinheck_setup_step, NULL, error, sizeof(error));
 		setup_total = 0;
@@ -699,8 +721,17 @@ static int pinheck_make_set(const char *name, const char **card, int *at)
 		return 0;
 	}
 	remove(card_path);
-	pinheck_setup_say("%s made from the set's ROM files and %s", name, *card);
+	pinheck_setup_say("%s made from %s%s", name, have ? "the set's ROM files and " : "", *card);
 	return 1;
+}
+
+void pinheck_prepare_set(void)
+{
+	char name[32];
+	const char *card;
+	int at;
+	sprintf(name, "%.16s.zip", Machine->gamedrv->name);
+	pinheck_make_set(name, &card, &at, 1);
 }
 
 static void pinheck_open_card(void)
@@ -711,7 +742,7 @@ static void pinheck_open_card(void)
 	sd_blockdev dev;
 
 	sprintf(name, "%.16s.zip", Machine->gamedrv->name);
-	if (!pinheck_make_set(name, &card_zip, &at) && card_zip && zipsrc_open(&zip, FILETYPE_ROM, at, card_zip, PINHECK_ZIP_CACHE) == 0)
+	if (!pinheck_make_set(name, &card_zip, &at, 0) && card_zip && zipsrc_open(&zip, FILETYPE_ROM, at, card_zip, PINHECK_ZIP_CACHE) == 0)
 		locals.have_zip = 1;
 	/* probe first: openzip reports a missing file (a message box in VPinMAME) */
 	for (i = 0; i < n && !locals.have_zip; i++)
@@ -734,8 +765,8 @@ static void pinheck_open_card(void)
 	prop_attach_sd_bytes(&prop, pinheck_spi_bytes);
 }
 
-#ifdef PINHECK_TEST_HOOKS
-/* test hook PINHECK_INSERVICE: the Propeller EEPROM's in-service record, skipping the first-start setup */
+/* The Propeller EEPROM's in-service record: the factory leaves it there. Without it the program takes the card for an
+   update, writes and checks the flash for three minutes and then asks for a restart */
 static void pinheck_in_service(uint8_t *mem, uint32_t version)
 {
 	const uint32_t w0 = version << 24 | 0xBAFAu, w1 = 0xABBA0002u;
@@ -745,7 +776,6 @@ static void pinheck_in_service(uint8_t *mem, uint32_t version)
 		mem[0x8004 + i] = (uint8_t)(w1 >> (8 * i));
 	}
 }
-#endif
 
 static int64_t pinheck_local_now(void)
 {
@@ -1128,6 +1158,26 @@ static prop_gov gov;
 
 static double pinheck_host_s(void) { return (double)osd_cycles() / (double)osd_cycles_per_second(); }
 
+/* A first start on empty settings (pinheck_in_service): Rob Zombie and Domino's write their factory settings, show "System
+   has been updated, please restart your machine" and blink the whole lamp matrix until somebody does. Nobody is there to
+   switch the machine off and on, so it is reset. Not 0: armed, and one more than the changes between all lamps on and
+   all off seen */
+static int first_start;
+
+static void pinheck_first_start(void)
+{
+	int i, on = 0, off = 0;
+	for (i = 0; i < 8; i++) {
+		on += coreGlobals.lampMatrix[i] == 0xFF;
+		off += coreGlobals.lampMatrix[i] == 0;
+	}
+	if ((first_start & 1) ? on != 8 : off != 8) return;
+	if (++first_start < 5) return;
+	first_start = 0;
+	logerror("pinheck: first start, the settings are written: restarting the machine\n");
+	machine_reset();
+}
+
 static INTERRUPT_GEN(pinheck_vblank)
 {
 #ifdef PINHECK_TEST_HOOKS
@@ -1135,6 +1185,7 @@ static INTERRUPT_GEN(pinheck_vblank)
 #endif
 	if (!locals.idle) prop_governor(&prop, &gov, pinheck_host_s(), timer_get_time());
 	if (!locals.idle) pinheck_brd_vblank();
+	if (!locals.idle && first_start) pinheck_first_start();
 	if (!locals.idle && dmd_on) pinheck_dmd_vblank();
 	/* flippers enabled: games that name their flipper coils (FLIP_SOL) report those instead, see pinheck_brd_sols */
 	core_updateSw(1);
@@ -1420,10 +1471,10 @@ static NVRAM_HANDLER(pinheck)
 	prop_sync(&prop);
 	core_nvram(file, read_or_write, u13mem, sizeof(u13mem), 0xFF);
 	core_nvram(file, read_or_write, propmem + 0x8000, sizeof(propmem) - 0x8000, 0xFF);
-#ifdef PINHECK_TEST_HOOKS
-	if (!read_or_write && !file && pinheck_test_on("PINHECK_INSERVICE") && pinheck_game()->inService)
-		pinheck_in_service(propmem, core_gameData->hw.gameSpecific1);
-#endif
+	if (read_or_write) return;
+	/* a machine's first start; test hook PINHECK_INSERVICE=0: with the update */
+	first_start = !file && pinheck_game()->inService && !pinheck_test_off("PINHECK_INSERVICE");
+	if (first_start) pinheck_in_service(propmem, core_gameData->hw.gameSpecific1);
 }
 
 static MACHINE_STOP(pinheck)

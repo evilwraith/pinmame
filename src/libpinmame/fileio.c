@@ -6,6 +6,9 @@
 //
 //============================================================
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dladdr */
+#endif
 #if defined(_WIN32) || defined(_WIN64)
 // standard windows headers
 #ifndef WIN32_LEAN_AND_MEAN
@@ -38,6 +41,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <stddef.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -345,6 +350,36 @@ out_of_memory:
 
 
 //============================================================
+//	library_roms - the folder "roms" beside the library, for
+//	ROMs that may be handed out with it (the Propeller's,
+//	pinheck.zip); "": there is none
+//============================================================
+
+static const char *library_roms(void)
+{
+	static char dir[1024];
+#if !defined(_WIN32) && !defined(_WIN64)
+	static int known;
+	if (!known)
+	{
+		Dl_info info;
+		struct stat st;
+		const char *slash;
+		known = 1;
+		if (dladdr((void *)&pathlist, &info) && info.dli_fname && (slash = strrchr(info.dli_fname, '/')) != NULL && slash - info.dli_fname < (ptrdiff_t)sizeof(dir) - 6)
+		{
+			sprintf(dir, "%.*s/roms", (int)(slash - info.dli_fname), info.dli_fname);
+			if (stat(dir, &st) || !S_ISDIR(st.st_mode))
+				dir[0] = 0;
+		}
+	}
+#endif
+	return dir;
+}
+
+
+
+//============================================================
 //	expand_pathlist
 //============================================================
 
@@ -399,6 +434,14 @@ static void expand_pathlist(struct pathdata *list)
 		token = strchr(rawpath, ';');
 		if (!token)
 			token = rawpath + strlen(rawpath);
+	}
+
+	// the ROMs that come with the library are looked for last
+	if (list == &pathlist[FILETYPE_ROM] && *library_roms())
+	{
+		list->path = realloc((void *)list->path, (list->pathcount + 1) * sizeof(char *));
+		if (!list->path || !(list->path[list->pathcount++] = strdup(library_roms())))
+			goto out_of_memory;
 	}
 
 	// when finished, reset the path info, so that future INI parsing will
