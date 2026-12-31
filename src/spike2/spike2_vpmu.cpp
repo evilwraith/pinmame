@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 
-/* PinMAME spike2 subsystem - VPMU's device model in the helper. See spike2_vpmu.h and vpmu/UPSTREAM.md.
+/* GameHost, SPIKE 2 - VPMU's device model in the helper. See spike2_vpmu.h and vpmu/UPSTREAM.md.
    This file and VPMU's two sources are compiled with -Dspike2_devices=spike2_vpmu_devices
    -Dspike2_memory=spike2_vpmu_memory: this fork's own model has a class of the first name. */
 
@@ -171,16 +171,16 @@ struct spike2_vpmu::impl
 spike2_vpmu::spike2_vpmu() : m(new impl) {}
 spike2_vpmu::~spike2_vpmu() { delete m; }
 
-bool spike2_vpmu::start(const std::string &game, const std::string &folder, uint32_t fitted, std::function<void(const std::string &)> log, std::string &why)
+bool spike2_vpmu::start(const std::string &game, const std::string &folder, uint32_t fitted, const std::string &cabinet, std::function<void(const std::string &)> log, std::string &why)
 {
 	spike2_devices::config cfg;
 	if (!m->mem.load(game, cfg.data_lo, cfg.data_hi, cfg.text_lo, cfg.text_hi, why)) return false;
 	m->log = std::move(log);
 	cfg.log = [this](const std::string &s) { if (m->log) m->log(s); };
 	cfg.fitted_boards = fitted;
-	// a blank store gets an identity record, model 999 (the game's own build), as PAD's shim and this
-	// fork's own model write it
-	cfg.cabinet_model = "999";
+	// a blank store gets an identity record: model 999 (the game's own build), as PAD's shim and this
+	// fork's own model write it, or an edition's own code
+	cfg.cabinet_model = cabinet;
 	cfg.game_files = [folder]() {
 		std::vector<std::string> names;
 		if (DIR *d = opendir(folder.c_str())) {

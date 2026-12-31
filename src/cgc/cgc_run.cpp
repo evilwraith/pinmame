@@ -63,7 +63,7 @@ namespace {
 
 constexpr int DEV_FD = 1000, DEV_FDS = 16;         // under FD_SETSIZE
 constexpr uint64_t PHYS_SIZE = 1ull << 32;         // /dev/mem: every register the program maps is plain memory
-constexpr size_t COPY_LIMIT = 2u << 20;            // larger files of the set are bound, not copied
+constexpr size_t COPY_LIMIT = 2u << 20;            // larger files of the set are bound, not copied, but for programs and libraries
 
 volatile sig_atomic_t g_stop = 0;
 uint64_t g_t0;
@@ -268,6 +268,15 @@ int listen_on(int port)
 	return ok ? s : -1;
 }
 
+bool is_elf(const string &path)
+{
+	char magic[4] = {};
+	const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	const bool elf = fd >= 0 && read(fd, magic, sizeof(magic)) == 4 && std::memcmp(magic, "\177ELF", 4) == 0;
+	if (fd >= 0) close(fd);
+	return elf;
+}
+
 [[noreturn]] void child(const plan &p)
 {
 	const auto fail = [](const string &what) { dprintf(2, "cgc-run: %s: %s\n", what.c_str(), std::strerror(errno)); _exit(111); };
@@ -312,7 +321,7 @@ int listen_on(int port)
 		}
 		fs::create_directories(fs::path(to).parent_path(), ec);
 		if (from.substr(root.size()) == program) { put(to, p.program.data(), p.program.size(), 0755); continue; }
-		if (it->file_size() <= COPY_LIMIT) {
+		if (it->file_size() <= COPY_LIMIT || is_elf(from)) { // an ordinary cabinet's drive is noexec: a library maps from memory only
 			std::vector<uint8_t> data;
 			if (!read_file(from, data)) fail(from);
 			put(to, data.data(), data.size(), 0755);

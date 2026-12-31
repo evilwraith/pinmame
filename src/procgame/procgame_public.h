@@ -23,11 +23,14 @@ extern "C" {
 #define PROCGAME_COILS    64 /* solenoid numbers 0-63 */
 #define PROCGAME_GI        5
 /* The largest display a game may have: a SkeletonGame game draws at the size its config.yaml asks
-   for (Gremlins 271x148, Evil Dead 520x290, Rick and Morty 1280x720), a pyprocgame game 128x32 */
-#define PROCGAME_MAX_WIDTH  1280
+   for (Gremlins 271x148, Evil Dead 520x290, Rick and Morty 1280x720), a pyprocgame game 128x32,
+   Fathom Revisited's three LCDs side by side 1920x360. A side at most, and the bytes of a picture */
+#define PROCGAME_MAX_WIDTH  1920
 #define PROCGAME_MAX_HEIGHT 720
+#define PROCGAME_MAX_BYTES  (1280 * 720 * 3)
 
-/* 1 if dir holds a game: a config.yaml, or a config/machine.yaml */
+/* 1 if dir holds a game (ProcBridge::IsGameDir: pyprocgame's, SkeletonGame's, the Mission Pinball Framework's or
+   American Pinball's layout) */
 int procgame_is_game_dir(const char *dir);
 
 /* The game named name is not in proc_dir but may lie beside it as its maker's package or in a zip

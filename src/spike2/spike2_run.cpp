@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 
-/* spike2-run - the helper process of PinMAME's spike2 set: it runs one Stern SPIKE 2 title.
+/* spike2-run - the helper process of GameHost's SPIKE 2 machines: it runs one Stern SPIKE 2 title.
 
        spike2-run <title> <dir> <stage dir> [nopcm] [set=<name>] [model=bus[,changed]] [shim=<file>|none] [sound=card] [video=card] [pcmout=<file>] [seconds=<n>]
 
@@ -29,10 +29,10 @@
    the game reads the bus with a 0.3 s tty time-out, so every frame to a board that is not there costs
    0.3 s, and it sends 3,150 of them at start (4kp, 2026-12-05). seconds=<n> ends the run by itself.
 
-   Started by src/spike2/spike2_bridge.cpp from beside libpinmame, as the user the host runs as, and stopped
+   Started by src/spike2/Spike2Machine.cpp from beside the plugin, as the user the host runs as, and stopped
    with SIGTERM. A process of its own, so that the game is stopped, its machine's data saved and the stage
    removed also when the host dies (it is sent SIGTERM then). <dir> is the title's place
-   (spike2_public.h); everything Stern's stays there:
+   (Spike2Sets.h); everything Stern's stays there:
 
        <title>/                 the card's title tree, as it is
        stage-os.tar             the card's OS partition + PAD's shims + per-title tables (dump/tables/<title>/)
@@ -120,10 +120,13 @@ static string g_title, g_base, g_stage;
 // <dir>/<set>.conf (optional), the saved data as <dir>/../nvram/<set>.tar beside the other machines'
 // NVRAM, and the logs in <dir>/../spike2-log/. <title> stays the folder's name on the card.
 static string g_set;
+// "files=<name>": the set whose files this one runs on, when it has none of its own (an edition of a machine whose
+// card is another's: the saved data and the logs are its own); "cabinet=<code>": the model code a blank store gets
+static string g_files, g_cabinet = "999";
 static string Up(const string& p) { const size_t i = p.find_last_of('/'); return i == string::npos || i == 0 ? string(".") : p.substr(0, i); }
-static string TreePath() { return g_base + '/' + (g_set.empty() ? g_title : g_set); }
-static string OsTarPath() { return g_set.empty() ? g_base + "/stage-os.tar" : g_base + '/' + g_set + ".os.tar"; }
-static string ConfPath() { return g_base + '/' + (g_set.empty() ? g_title : g_set) + ".conf"; }
+static string TreePath() { return g_base + '/' + (g_set.empty() ? g_title : g_files); }
+static string OsTarPath() { return g_set.empty() ? g_base + "/stage-os.tar" : g_base + '/' + g_files + ".os.tar"; }
+static string ConfPath() { return g_base + '/' + (g_set.empty() ? g_title : g_files) + ".conf"; }
 static string SavedPath() { return g_set.empty() ? g_base + "/data/" + g_title + ".tar" : Up(g_base) + "/nvram/" + g_set + ".tar"; }
 static string LogDir() { return g_set.empty() ? g_base + "/log" : Up(g_base) + "/spike2-log"; }
 static const string& LogName() { return g_set.empty() ? g_title : g_set; }
@@ -1098,7 +1101,7 @@ static std::vector<VpmuMech> ReadVpmuMechs(std::vector<unsigned>& boardOwned)
    std::vector<VpmuMech> out;
    if (g_set.empty())
       return out;
-   std::ifstream f(g_base + "/" + g_set + ".padmap");
+   std::ifstream f(g_base + "/" + g_files + ".padmap");
    string line;
    while (std::getline(f, line)) {
       unsigned n = 0, node = 0, k = 0, open = 0, closed = 0;
@@ -2324,7 +2327,13 @@ int main(int argc, char** argv)
          seconds = atof(argv[i] + 8);
       if (!strncmp(argv[i], "set=", 4))
          g_set = argv[i] + 4;
+      if (!strncmp(argv[i], "files=", 6))
+         g_files = argv[i] + 6;
+      if (!strncmp(argv[i], "cabinet=", 8))
+         g_cabinet = argv[i] + 8;
    }
+   if (g_files.empty())
+      g_files = g_set;
    const auto env = [](const char* name) { const char* const v = getenv(name); return string(v ? v : ""); };
    g_lcd = env("S2_LCD_OUTPUT");
    g_cart = env("S2_CART_DIR");
@@ -2511,7 +2520,7 @@ int main(int argc, char** argv)
          static spike2_vpmu vpmu;
          string why;
          g_busMaster = master;
-         if (vpmu.start(TreePath() + "/game", TreePath(), g_fitted, [](const string& s) { Log("VPMU's model: %s", s.c_str()); }, why)) {
+         if (vpmu.start(TreePath() + "/game", TreePath(), g_fitted, g_cabinet, [](const string& s) { Log("VPMU's model: %s", s.c_str()); }, why)) {
             g_vpmuModel = &vpmu;
             dev.published().set_vpmu_boards();
             // this model's mechanisms stand still: the boards' are VPMU's

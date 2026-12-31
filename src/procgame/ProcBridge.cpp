@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -90,19 +91,54 @@ std::string ProcBridge::GameDir(const std::string& procRoot, const std::string& 
    return dir;
 }
 
+// A machine on the Mission Pinball Framework (runtime/procbridge/mpf_game.py): its config names the format's version
+// on the first line
+static bool IsMpfDir(const std::string& dir)
+{
+   static const char kMark[] = "#config_version=";
+   char line[sizeof(kMark)] = { 0 };
+   if (FILE* f = fopen((dir + "/config/config.yaml").c_str(), "r")) {
+      if (!fgets(line, sizeof(line), f))
+         line[0] = 0;
+      fclose(f);
+   }
+   return strcmp(line, kMark) == 0;
+}
+
+// American Pinball's game code as its package unpacks: the launcher beside the framework and the library that talks to its display program
+static bool IsApDir(const std::string& dir)
+{
+   return FileExists(dir + "/launcher.py") && DirExists(dir + "/ApiLib") && DirExists(dir + "/procgame");
+}
+
+// Whose framework is written for Python 3 (Galactic Tank Force; Hot Wheels' is not): it imports by relative names
+static bool IsPython3Framework(const std::string& dir)
+{
+   bool found = false;
+   if (FILE* f = fopen((dir + "/procgame/game/skeletongame.py").c_str(), "r")) {
+      char line[256];
+      for (int n = 0; n < 100 && !found && fgets(line, sizeof(line), f); n++)
+         found = strncmp(line, "from . import ", 14) == 0;
+      fclose(f);
+   }
+   return found;
+}
+
 bool ProcBridge::IsGameDir(const std::string& dir)
 {
-   // A directory is a game if it holds a config the host can load. Two layouts
-   // exist in the wild and neither is more correct than the other:
+   // A directory is a game if it holds a config the host can load. Four layouts
+   // exist in the wild and none is more correct than the others:
    //
    //   config.yaml at the root      pyprocgame's own convention -- CCCforVP
    //   config/machine.yaml          Dutch Pinball's BOP 2.0 and its framework
+   //   config/config.yaml           the Mission Pinball Framework -- Fathom Revisited
+   //   config/<title>.yaml          American Pinball, beside its launcher.py and ApiLib
    //
    // Testing only the first made this check CCC-shaped, and BOP was rejected
    // with "no P-ROC game installed" when the directory was plainly there.
    if (dir.empty() || !DirExists(dir))
       return false;
-   return FileExists(dir + "/config.yaml") || FileExists(dir + "/config/machine.yaml");
+   return FileExists(dir + "/config.yaml") || FileExists(dir + "/config/machine.yaml") || IsMpfDir(dir) || IsApDir(dir);
 }
 
 bool ProcBridge::GameInstalled(const std::string& procRoot, const std::string& gameName)
@@ -235,7 +271,8 @@ static std::string Lower(std::string s)
    return s;
 }
 
-// Is this file Spooky's package of a game, <game>-gamecode.pkg or <game>-gamecode-<version>.pkg? The game's part of
+// Is this file a maker's package of a game, <game>-gamecode.pkg or <game>-gamecode-<version>.pkg (Spooky; American Pinball
+// has an underscore before the version)? The game's part of
 // the name, in small letters, with `plain` for a name without a version; empty: it is something else
 static std::string PackageGame(const std::string& fileName, bool& plain)
 {
@@ -247,7 +284,7 @@ static std::string PackageGame(const std::string& fileName, bool& plain)
       return std::string();
    const std::string version = file.substr(at + mark.size(), file.size() - end.size() - at - mark.size());
    plain = version.empty();
-   return plain || version[0] == '-' ? file.substr(0, at) : std::string();
+   return plain || version[0] == '-' || version[0] == '_' ? file.substr(0, at) : std::string();
 }
 
 // The package of the game, or with an empty gameName the first game's (by name): gameName is then the name in
@@ -324,7 +361,7 @@ bool ProcBridge::PackageWaiting(const std::string& procRoot, const std::string& 
 // The helper is silent only while the drive takes what was written: far longer than that is a hang
 static constexpr uint32_t kSetUpSilenceMs = 600000;
 
-bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name, const std::function<void(const char* text, float fraction)>& progress, std::string& error)
+bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name, const std::function<void(const char* text, float fraction)>& progress, std::string& error, const std::atomic<bool>* cancel)
 {
    std::string roms, pkg, gameName = name;
    if (!PackageSource(procRoot, gameName, roms, pkg)) {
@@ -372,6 +409,11 @@ bool ProcBridge::SetUpGame(const std::string& procRoot, const std::string& name,
    bool nothing = false;
    uint32_t silent = 0;
    for (;;) {
+      if (cancel != nullptr && *cancel) { // what is unpacked so far is no game yet: the next start begins again
+         kill(pid, SIGKILL);
+         why = "stopped";
+         break;
+      }
       if (progress && !text.empty()) // not before the helper has found something to unpack
          progress(text.c_str(), fraction);
       struct pollfd pfd = { fds[0], POLLIN, 0 };
@@ -575,6 +617,51 @@ std::vector<std::string> ProcBridge::ChildEnvironment()
    return envStrings;
 }
 
+// The Python 3 that games on the Mission Pinball Framework run on (tools/mpf_runtime.sh): beside the host script, or
+// beside the games, since it is a fifth of a cart and one table's. Empty: neither
+static std::string MpfPythonDir(const std::string& gameDir, const std::string& host)
+{
+   for (const std::string& file : { host, gameDir }) {
+      const size_t slash = file.find_last_of('/');
+      const std::string py3 = (slash == std::string::npos ? std::string(".") : file.substr(0, slash)) + "/py3";
+      if (FileExists(py3 + "/bin/python3"))
+         return py3;
+   }
+   return std::string();
+}
+
+// Such a game draws with the GPU, so it needs what every other child is kept from (ChildEnvironment): the GPU
+// userspace VPX itself runs on, which a cart has beside VPX, and never the system's. Elsewhere, no names: its media
+// process then takes the desktop's EGL.
+static void AddMpfEnvironment(const std::string& py3, std::vector<std::string>& env)
+{
+   std::string libs;
+   if (!py3.empty()) {
+      libs = py3 + "/solib";
+      env.push_back("VPX_PROC_MCAUDIO=" + libs + "/libmcaudio.so");
+      env.push_back("VPX_PROC_EGLNOWHERE=" + libs + "/libeglnowhere.so");
+   }
+   char exe[4096];
+   const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+   if (n > 0) {
+      const std::string path(exe, (size_t)n), dir = path.substr(0, path.find_last_of('/'));
+      if (FileExists(dir + "/libEGL.so.1")) {
+         libs += (libs.empty() ? "" : ":") + dir;
+         env.push_back("VPX_PROC_EGL=" + dir + "/libEGL.so.1");
+      }
+   }
+   if (!libs.empty())
+      env.push_back("LD_LIBRARY_PATH=" + libs);
+   env.push_back("PYTHONNOUSERSITE=1");
+}
+
+// May nothing be started from the drive this folder is on? The USB drive of an ordinary cabinet is mounted so
+static bool IsNoExec(const std::string& dir)
+{
+   struct statvfs v;
+   return statvfs(dir.c_str(), &v) == 0 && (v.f_flag & ST_NOEXEC) != 0;
+}
+
 // The interpreter for a game. A port (skeleton/port.py, port.sh) says so on its config.yaml's
 // first line and runs on the system's python3. Anything else is a game as it was distributed --
 // pyprocgame and SkeletonGame were Python 2 frameworks -- and runs on the Python 2.7 the runtime
@@ -584,6 +671,10 @@ std::string ProcBridge::PythonFor(const std::string& gameDir, const std::string&
    const std::string forced = EnvOr("VPX_PROC_PYTHON", "");
    if (!forced.empty())
       return forced;
+   if (IsMpfDir(gameDir)) {
+      const std::string py3 = MpfPythonDir(gameDir, host);
+      return py3.empty() ? "python3" : py3 + "/bin/python3";
+   }
    bool ported = false;
    if (FILE* f = fopen((gameDir + "/config.yaml").c_str(), "r")) {
       char line[256] = { 0 };
@@ -591,7 +682,7 @@ std::string ProcBridge::PythonFor(const std::string& gameDir, const std::string&
          ported = strstr(line, "Rewritten by backport/proc/") != nullptr;
       fclose(f);
    }
-   if (!ported) {
+   if (!ported && !IsPython3Framework(gameDir)) {
       const size_t slash = host.find_last_of('/');
       const std::string py27 = (slash == std::string::npos ? std::string(".") : host.substr(0, slash)) + "/py27/bin/python2.7";
       if (FileExists(py27))
@@ -617,10 +708,39 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
 
    // The child's stdout and stderr belong to VPX, which does not keep them --
    // so a Python traceback, or "sound disabled, SDL_mixer unavailable", goes
-   // nowhere. Give it its own log beside the game.
-   const std::string logPath = gameDir + "/procbridge_host.log";
+   // nowhere. Give it its own log beside the game: its output, through a pipe,
+   // because the loop that prints also feeds the sound and must not wait for
+   // the drive the log is on (ChildLog.h). "--log -" tells it that.
+   const int logFd = m_log.Open(gameDir + "/procbridge_host.log");
 
    std::vector<std::string> envStrings = ChildEnvironment();
+   std::vector<std::string> args;
+   if (IsMpfDir(gameDir)) {
+      const std::string py3 = MpfPythonDir(gameDir, host);
+      AddMpfEnvironment(py3, envStrings);
+      if (!py3.empty() && IsNoExec(py3)) {
+         // Another interpreter, one that may run, puts this one in memory first. The library path is for the
+         // game: the folder it names cannot be loaded from yet
+         const std::string dir = host.substr(0, host.find_last_of('/')), py27 = dir + "/py27/bin/python2.7";
+         std::string libs;
+         for (size_t i = 0; i < envStrings.size(); i++)
+            if (envStrings[i].compare(0, 16, "LD_LIBRARY_PATH=") == 0) {
+               libs = envStrings[i].substr(16);
+               envStrings.erase(envStrings.begin() + (std::ptrdiff_t)i--);
+            }
+         args = { FileExists(py27) ? py27 : std::string("python3"), dir + "/procbridge/exec_stage.py", py3, libs };
+      }
+   }
+   for (const std::string& a : { python, host, std::string("--tree"), gameDir, std::string("--shm"), m_shmName, std::string("--tick-hz"), tickHz })
+      args.push_back(a);
+   if (logFd >= 0) {
+      args.push_back("--log");
+      args.push_back("-");
+   }
+   std::vector<char*> argv;
+   for (std::string& a : args)
+      argv.push_back(const_cast<char*>(a.c_str()));
+   argv.push_back(nullptr);
    std::vector<char*> envp;
    envp.reserve(envStrings.size() + 1);
    for (std::string& s : envStrings)
@@ -630,6 +750,7 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
    const pid_t pid = fork();
    if (pid < 0) {
       m_lastError = std::string("fork failed: ") + strerror(errno);
+      m_log.Close();
       return false;
    }
 
@@ -638,20 +759,27 @@ bool ProcBridge::SpawnChild(const std::string& gameDir)
       // other threads might hold at fork time, so this is execvp and little
       // else. If exec fails there is nothing sensible to report: _exit.
       setpgid(0, 0);   // so Stop() can kill the whole group, not just python
-      const char* argv[] = {
-         python.c_str(), host.c_str(),
-         "--tree", gameDir.c_str(),
-         "--shm", m_shmName.c_str(),
-         "--tick-hz", tickHz.c_str(),
-         "--log", logPath.c_str(),
-         nullptr
-      };
-      execvpe(python.c_str(), (char* const*)argv, envp.data());
+      if (logFd >= 0) {
+         dup2(logFd, STDOUT_FILENO);
+         dup2(logFd, STDERR_FILENO);
+      }
+      execvpe(argv[0], argv.data(), envp.data());
       _exit(127);
    }
 
+   m_log.Started();
    m_childPid = (int)pid;
    return true;
+}
+
+// The game did not get as far as being ready: its last words are in the log once it is gone and the log is written
+void ProcBridge::EndedEarly(const char* what)
+{
+   ReapChild();
+   m_log.Close();
+   m_lastError = what;
+   if (const std::string why = LastPythonError(m_gameDir); !why.empty())
+      m_lastError += ": " + why;
 }
 
 void ProcBridge::LoadPalette(const std::string& gameDir)
@@ -705,11 +833,17 @@ bool ProcBridge::WaitReady(uint32_t timeoutMs)
 
    // The only wait in this class, and it runs once, at table load, behind the
    // loading screen -- never on a frame.
-   for (uint32_t waited = 0; waited < timeoutMs; waited += 10) {
+   // A game that loads for longer than the timeout says that it is still at it with its heartbeat, though not for
+   // ever: one that hangs can still beat
+   constexpr uint32_t kLongestLoadMs = 180 * 1000;
+   uint32_t beat = m_pShm->heartbeat;
+   for (uint32_t waited = 0, all = 0; waited < timeoutMs && all < std::max(timeoutMs, kLongestLoadMs); waited += 10, all += 10) {
+      if (const uint32_t now = m_pShm->heartbeat; now != beat) {
+         beat = now;
+         waited = 0;
+      }
       if (m_pShm->gameError) {
-         m_lastError = "the game reported an error during setup";
-         if (const std::string why = LastPythonError(m_gameDir); !why.empty())
-            m_lastError += ": " + why;
+         EndedEarly("the game reported an error during setup");
          return false;
       }
       if (m_pShm->gameReady) {
@@ -719,9 +853,7 @@ bool ProcBridge::WaitReady(uint32_t timeoutMs)
          return true;
       }
       if (!ChildAlive()) {
-         m_lastError = "the game process exited before the game was ready";
-         if (const std::string why = LastPythonError(m_gameDir); !why.empty())
-            m_lastError += ": " + why;
+         EndedEarly("the game process exited before the game was ready");
          return false;
       }
       usleep(10 * 1000);
@@ -733,6 +865,11 @@ bool ProcBridge::WaitReady(uint32_t timeoutMs)
 bool ProcBridge::IsReady() const
 {
    return m_pShm && m_pShm->gameReady && !m_pShm->gameError;
+}
+
+bool ProcBridge::HasFailed() const
+{
+   return m_pShm && m_pShm->gameError != 0;
 }
 
 bool ProcBridge::ChildAlive()
@@ -786,6 +923,7 @@ void ProcBridge::ReapChild()
 void ProcBridge::Stop()
 {
    ReapChild();
+   m_log.Close();
    UnmapShm();
    m_haveState = false;
 }
@@ -1004,7 +1142,7 @@ bool ProcBridge::CopyHdFrame(uint8_t* dst)
 
    const uint32_t w = m_pShm->hdWidth;
    const uint32_t h = m_pShm->hdHeight;
-   if (w == 0 || h == 0 || w > PROC_HD_MAX_WIDTH || h > PROC_HD_MAX_HEIGHT)
+   if (w == 0 || h == 0 || (uint64_t)w * h * 3u > PROC_HD_MAX_BYTES) // any shape the block has room for
       return false;
    memcpy(dst, (const void*)m_pShm->hd, (size_t)w * h * 3u);
 

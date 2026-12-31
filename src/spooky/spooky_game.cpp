@@ -4,6 +4,7 @@
 
 #include "spooky_public.h"
 #include "SpookyShm.h"
+#include "../procgame/native/ChildLog.h"
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +46,7 @@ std::string s_shmPath;
 pid_t s_pid = -1;
 int s_status = 0;
 std::atomic<bool> s_loading { false };
+GameHost::native::ChildLog s_log; // standin.log: written behind the game, which does not wait for the drive it is on
 
 // the outputs as spooky_game_frame took them, and what it takes them into
 struct Outputs {
@@ -75,8 +77,10 @@ std::string LibraryDir()
    return slash == std::string::npos ? "." : path.substr(0, slash);
 }
 
+// once the process is gone, or never came
 void Release()
 {
+   s_log.Close();
    SpookyShm* const shm = s_shm.exchange(nullptr);
    if (shm) {
       // a table's thread may still be in a getter: the pages go, their address stays readable
@@ -189,8 +193,7 @@ bool Spawn(const spooky_start_info& info, std::string& error)
       envp.push_back(e.data());
    envp.push_back(nullptr);
 
-   const std::string log = std::string(info.state) + "/standin.log";
-   const int out = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+   const int out = s_log.Open(std::string(info.state) + "/standin.log");
    const int nothing = open("/dev/null", O_RDWR | O_CLOEXEC);
    const long top = std::min<long>(sysconf(_SC_OPEN_MAX), 4096);
 
@@ -209,8 +212,7 @@ bool Spawn(const spooky_start_info& info, std::string& error)
       execve(argv[0], argv.data(), envp.data());
       _exit(127);
    }
-   if (out >= 0)
-      close(out);
+   s_log.Started();
    if (nothing >= 0)
       close(nothing);
    if (pid < 0) {

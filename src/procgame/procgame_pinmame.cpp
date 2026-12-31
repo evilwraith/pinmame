@@ -14,7 +14,7 @@
 
 static_assert(PROCGAME_LAMPS == PROC_LAMP_COUNT && PROCGAME_COILS == PROC_COIL_COUNT && PROCGAME_GI == PROC_GI_COUNT,
               "the contract's output counts are the shared block's");
-static_assert(PROCGAME_MAX_WIDTH == PROC_HD_MAX_WIDTH && PROCGAME_MAX_HEIGHT == PROC_HD_MAX_HEIGHT,
+static_assert(PROCGAME_MAX_BYTES == PROC_HD_MAX_BYTES,
               "the contract's display limit is the shared block's");
 
 namespace {

@@ -100,6 +100,8 @@ static struct {
   int listed;               /* the device list is written (PINMAME_DEVICES) */
   unsigned audioRate;
   UINT32 segMs;             /* the looks at the displays so far, one a millisecond */
+  UINT32 flipOff[2];        /* left, right: the look at which its power coil was last on */
+  UINT8 flipPower[2];       /* left, right: neither its hold coil nor the time for one has passed since */
   struct {
     UINT16 now, before;     /* a display digit's segments, and what it showed before them */
     UINT32 since, beforeMs; /* when it changed, and how long it had shown the ones before */
@@ -248,6 +250,19 @@ static void pf_coils(UINT8 *sol)
   sol[64] = (UINT8)pf_bit(image + 15, 1);                                     /* MOTOR 1 */
 }
 
+/* The game switches a flipper's power coil off 1 to 2 ms before its hold coil on. A flipper takes no notice of that; a
+   table that is told of it lets it fall and lifts it again. (VPMU's finding) */
+#define PF_FLIP_GAP 2
+static int pf_flipper(int side, int power, int hold)
+{
+  if (power) {
+    locals.flipOff[side] = locals.segMs;
+    locals.flipPower[side] = 1;
+  } else if (hold || locals.segMs - locals.flipOff[side] > PF_FLIP_GAP)
+    locals.flipPower[side] = 0;
+  return hold || locals.flipPower[side];
+}
+
 static void pf_sync_switches_coils(void)
 {
   UINT32 sols = 0;
@@ -260,8 +275,8 @@ static void pf_sync_switches_coils(void)
   }
   coreGlobals.solenoids = coreGlobals.pulsedSolState = sols;
   coreGlobals.solenoids2 &= ~(UINT32)(CORE_LLFLIPSOLBITS | CORE_LRFLIPSOLBITS);
-  if (locals.sol[31] || locals.sol[32]) coreGlobals.solenoids2 |= CORE_LLFLIPSOLBITS;
-  if (locals.sol[29] || locals.sol[30]) coreGlobals.solenoids2 |= CORE_LRFLIPSOLBITS;
+  if (pf_flipper(0, locals.sol[31], locals.sol[32])) coreGlobals.solenoids2 |= CORE_LLFLIPSOLBITS;
+  if (pf_flipper(1, locals.sol[29], locals.sol[30])) coreGlobals.solenoids2 |= CORE_LRFLIPSOLBITS;
 }
 
 static void pf_sync_segments(void);

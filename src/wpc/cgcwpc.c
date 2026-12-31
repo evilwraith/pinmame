@@ -217,13 +217,14 @@ static void wr_sync_outputs(void)
     core_write_pwm_output(CORE_MODOUT_SOL0 + 33 - 1, 4, solFlip >> 4);
     locals.solFlip = solFlip;
   }
-  coreGlobals.solenoids2 = (coreGlobals.solenoids2 & 0xffffff00) | solFlip;
   /* GameOn and J111 (29-31): the GI register's top bits, the fast flip byte (wpc.c) */
   if (wr_read(wr_cur->cpuMemory + 0x3fe6, &gi, 1) && (wr_cur->fastFlip == 0 || wr_read(wr_cur->cpuMemory + wr_cur->fastFlip, &ff, 1))) {
     const UINT8 gpio = (UINT8)(((gi >> 5) & 3) | (wr_cur->fastFlip ? (ff > 0) << 2 : (gi >> 5) & 4));
     if (gpio != locals.gpio) core_write_pwm_output(CORE_MODOUT_SOL0 + 29 - 1, 3, gpio);
     locals.gpio = gpio;
   }
+  /* GameOn at once, not once a frame: a table's flippers wait for it */
+  coreGlobals.solenoids2 = (coreGlobals.solenoids2 & ~0x07ffu) | ((UINT32)locals.gpio << 8) | solFlip;
   if (wr_cur->saucer) wr_sync_saucer();
   /* the lamp matrix, a column a millisecond as the ROM strobes it (emumm keeps each column's rows) */
   core_write_pwm_output_lamp_matrix(CORE_MODOUT_LAMP0, (UINT8)(1u << locals.strobe), e[1 + locals.strobe], 8);
@@ -231,7 +232,7 @@ static void wr_sync_outputs(void)
 }
 
 /* Once a frame, as wpc.c's interface update: the smoothed solenoids every 4 frames, the lamps every 2,
-   GameOn, the GI */
+   the GI */
 #define WR_SOLSMOOTH 4
 #define WR_LAMPSMOOTH 2
 static void wr_sync_frame(void)
@@ -243,7 +244,6 @@ static void wr_sync_frame(void)
     coreGlobals.solenoids = ((UINT32)locals.solAcc[0] << 24) | ((UINT32)locals.solAcc[2] << 16) | ((UINT32)locals.solAcc[3] << 8) | locals.solAcc[1];
     memcpy(locals.solAcc, locals.sol, 4);
   }
-  coreGlobals.solenoids2 = (coreGlobals.solenoids2 & ~0x0700u) | ((UINT32)locals.gpio << 8);
   if (locals.frames % WR_LAMPSMOOTH == 0) {
     if (!(options.usemodsol & (CORE_MODOUT_ENABLE_PHYSOUT_LAMPS | CORE_MODOUT_FORCE_ON))) {
       /* the binary lamps: each column as emumm keeps it */

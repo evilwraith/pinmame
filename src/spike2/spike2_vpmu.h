@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 
-/* PinMAME spike2 subsystem - VPMU's device model in the helper (spike2-run model=vpmu).
+/* GameHost, SPIKE 2 - VPMU's device model in the helper (spike2-run model=vpmu).
 
    src/spike2/vpmu holds the device model of the VPMU project as it is: the SPIKE 2 node boards from their
    firmware. This is what stands between it and the helper: the game's memory (the game runs natively here,
@@ -22,8 +22,9 @@ public:
 	~spike2_vpmu();
 
 	// game: the title's program file; folder: the title's folder, for the boards' firmware files (their
-	// versions); fitted: the node addresses of the optional boards that are there, a bit each
-	bool start(const std::string &game, const std::string &folder, uint32_t fitted, std::function<void(const std::string &)> log, std::string &why);
+	// versions); fitted: the node addresses of the optional boards that are there, a bit each;
+	// cabinet: the model code a blank store's identity record gets
+	bool start(const std::string &game, const std::string &folder, uint32_t fitted, const std::string &cabinet, std::function<void(const std::string &)> log, std::string &why);
 
 	// A write of the game's to the node bus, its buffer still in the game (thread tid): the call's result
 	long bus_write(int tid, uint32_t buf, uint32_t len, uint64_t now_ns);

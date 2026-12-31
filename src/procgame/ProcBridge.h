@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <functional>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "ProcShm.h"
+#include "native/ChildLog.h"
 
 namespace procgame {
 
@@ -67,7 +69,8 @@ public:
    // error, and nothing made; error is empty when no zip there is this game (a ROM set is a zip too), and
    // progress was not called then. For table load, behind a loading screen
    static bool PackageWaiting(const std::string& procRoot, const std::string& gameName);
-   static bool SetUpGame(const std::string& procRoot, const std::string& gameName, const std::function<void(const char* text, float fraction)>& progress, std::string& error);
+   static bool SetUpGame(const std::string& procRoot, const std::string& gameName, const std::function<void(const char* text, float fraction)>& progress, std::string& error,
+      const std::atomic<bool>* cancel = nullptr);
 
    // The game's operator settings, as horseyhorsey's VPROC bridge returned them
    // from Controller.GetSettings: config/game_default_settings.yaml, overlaid
@@ -86,6 +89,7 @@ public:
 
    bool IsStarted() const { return m_pShm != nullptr; }
    bool IsReady() const;
+   bool HasFailed() const; // the game reported an error while it was setting up
    bool ChildAlive();
 
    const std::string& LastError() const { return m_lastError; }
@@ -151,12 +155,14 @@ private:
    static std::string PythonFor(const std::string& gameDir, const std::string& host);
    static std::vector<std::string> ChildEnvironment();
    void ReapChild();
+   void EndedEarly(const char* what);
 
    ProcShm* m_pShm = nullptr;
    int m_shmFd = -1;
    std::string m_shmName;
    std::string m_gameDir;
    int m_childPid = -1;
+   GameHost::native::ChildLog m_log; // the game's procbridge_host.log
    std::string m_lastError;
 
    // The host's own copies. Poll() refreshes these; the Changed* getters diff

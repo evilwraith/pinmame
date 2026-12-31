@@ -253,7 +253,7 @@ static int procgame_getSol(int solNo)
 /-------------------------------------------------*/
 static PINMAME_VIDEO_UPDATE(procgame_video)
 {
-  static UINT8 rgb[PROCGAME_MAX_WIDTH * PROCGAME_MAX_HEIGHT * 3];
+  static UINT8 rgb[PROCGAME_MAX_BYTES];
   const unsigned w = locals.width < (unsigned)layout->length ? locals.width : (unsigned)layout->length;
   const unsigned h = locals.height < (unsigned)layout->start ? locals.height : (unsigned)layout->start;
   unsigned x, y;
@@ -384,8 +384,8 @@ static MACHINE_INIT(procgame)
 
   procgame_startError[0] = 0;
   if (!procgame_is_game_dir(dir)) {
-    snprintf(procgame_startError, sizeof(procgame_startError), "'%s' holds no game (no config.yaml or config/machine.yaml)", dir);
-    logerror("P-ROC game: '%s' holds no game (no config.yaml or config/machine.yaml)\n", dir);
+    snprintf(procgame_startError, sizeof(procgame_startError), "'%s' holds no game", dir);
+    logerror("P-ROC game: '%s' holds no game\n", dir);
     usrintf_showmessage_secs(30, "P-ROC game: '%s' holds no game", dir);
     return;
   }

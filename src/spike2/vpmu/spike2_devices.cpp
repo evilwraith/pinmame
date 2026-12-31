@@ -141,8 +141,10 @@ void spike2_devices::start(const config &cfg)
 		m_regfiles.push_back(r);
 	}
 
+	m_read_mem = m_cfg.tables_memory;
 	if (!find_tables()) log("devices: the title's node tables were not found; no boards answer");
 	load_device_table();
+	m_read_mem = nullptr;
 	// the boards that answer the poll: the title's, but the CPU board (the bridge itself), and the
 	// optional ones unless asked for
 	m_nb_nodes.clear();
@@ -198,7 +200,7 @@ std::string spike2_devices::guest_name(uint32_t list)
 {
 	std::string s;
 	const uint32_t p = list ? guest_u32(list) : 0;
-	if (!p || !m_mem.read_string(p, s, 64)) return std::string();
+	if (!p || !read_mem().read_string(p, s, 64)) return std::string();
 	for (char c : s) if (uint8_t(c) < 0x20 || uint8_t(c) > 0x7e) return std::string();
 	while (!s.empty() && s.back() == ' ') s.pop_back();
 	return s;
@@ -317,7 +319,7 @@ bool spike2_devices::find_tables()
 			uint32_t k[5] = {};
 			entry(*kinds, b.kind, k, 5);
 			b.kind_id = k[1];
-			if (k[2]) m_mem.read_string(k[2], b.firmware, 32);
+			if (k[2]) read_mem().read_string(k[2], b.firmware, 32);
 		}
 		m_boards.push_back(b);
 	}
@@ -872,6 +874,10 @@ int32_t spike2_devices::i2c_transfer(uint16_t slave, bool read, uint8_t *p, uint
 		if (read && slave == 0x50 && !m_cabinet_checked && e->pointer < CABINET_END) {
 			m_cabinet_checked = true;
 			provision_cabinet_record(*e);
+		}
+		if (read && slave == 0x50 && !m_edition_checked && e->pointer < EDITION_AT + EDITION_SIZE && e->pointer + len > EDITION_AT) {
+			m_edition_checked = true;
+			provision_edition_record(*e);
 		}
 		const uint32_t at = read || len < 2 ? e->pointer : ((uint32_t(p[0]) << 8) | p[1]) % size;
 		if (read) {
@@ -1691,6 +1697,37 @@ void spike2_devices::provision_cabinet_record(eeprom &e)
 		put(4 + 4 * i, uint32_t(b[i]) * r);
 	}
 	log("devices: the cabinet's identity record written (EEPROM 0x50 at 0): model " + m_cfg.cabinet_model + ", 60 Hz, serial 1");
+}
+
+// Batman 66's edition record, EEPROM 0x50 at 0x1e4, 16 bytes, as 1.14.0 reads it (0x2b52ac) and
+// writes it (0x2b5a7c; our analysis of its program, 2026-12-28): the SLE's type (u32: 30 or 50),
+// year (u32), unique id (u32), edition number (u16) and a check, the complement of the sum of the
+// first 14 bytes (u16). An SLE's personality file names its unit (sle_type, sle_year, sle_unique_id)
+// and the program keeps that here; with no such file it reads this record (0xa7eec). The unit picks
+// the SLE's first-name callout (0x1c7994: type 30 for 1986-2016, 50 for 1966-2016; many units have
+// none), which the adjustment SLE Custom Speech replaces with one of 58 names; with no unit, type
+// and year stay -1 and the program says no name at all. A blank record on an SLE (its model code:
+// Batman 66's I3, I4 or 0B) gets a unit of type 50, year 1966 and id 31, one without a name of its
+// own, and number 0 (the program then calls itself BATMAN SLE, with no "#nnn"): SLE Custom Speech
+// then picks the name. Any other model's record stays as it is
+void spike2_devices::provision_edition_record(eeprom &e)
+{
+	const std::string &m = m_cfg.cabinet_model;
+	if (m != "I3" && m != "I4" && m != "0B") return;
+	if (e.data.size() < EDITION_AT + EDITION_SIZE) return;
+	for (uint32_t i = EDITION_AT; i < EDITION_AT + EDITION_SIZE; i++)
+		if (e.data[i] != 0xff) return; // the machine has one
+	uint8_t b[EDITION_SIZE] = {};
+	auto put = [&](uint32_t at, uint32_t w) { for (int k = 0; k < 4; k++) b[at + k] = uint8_t(w >> (8 * k)); };
+	put(0, 50);   // type
+	put(4, 1966); // year
+	put(8, 31);   // unique id: year - 1935 for type 50
+	uint16_t sum = 0; // the edition number (bytes 12-13) stays 0
+	for (int i = 0; i < 14; i++) sum = uint16_t(sum + b[i]);
+	b[14] = uint8_t(~sum);
+	b[15] = uint8_t(uint16_t(~sum) >> 8);
+	std::memcpy(e.data.data() + EDITION_AT, b, sizeof(b));
+	log("devices: the SLE's edition record written (EEPROM 0x50 at " + hex(EDITION_AT) + "): type 50, year 1966, unit 31, number 0");
 }
 
 // The program's own key derivation and decrypt, by what they do: a SHA256_Update of 16 bytes at a

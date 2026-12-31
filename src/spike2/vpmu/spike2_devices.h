@@ -49,6 +49,9 @@ public:
 		uint64_t wall_base_ns = 0;   // host wall clock at start, for the RTC
 		// The program's writable data, where its tables are (they are found by structure)
 		uint32_t data_lo = 0, data_hi = 0;
+		// ... in this memory when the program running is not the game: one that chooses the code, which
+		// runs before the game and reads the game's boards (null: the running program's memory)
+		spike2_memory *tables_memory = nullptr;
 		// The title's files beside the game program (the node firmware): their names
 		std::function<std::vector<std::string> ()> game_files;
 		// One of them, whole, by name
@@ -62,7 +65,8 @@ public:
 		// (Dungeons & Dragons LE's dragon steppers, node 10)
 		uint32_t fitted_boards = 0;
 		// The model code the cabinet's identity record (EEPROM 0x50, bytes 0-51) names when it is blank
-		// - Batman 66's "I0" for an LE (provision_cabinet_record); empty: it stays blank
+		// - Batman 66's "I0" for an LE (provision_cabinet_record), "I3" for its SLE (which also gets a
+		// blank edition record filled: provision_edition_record); empty: it stays blank
 		std::string cabinet_model;
 		// The manual's coil numbers by name, for a program with no table of them (an older version:
 		// its parent set's, so a table made for the parent runs it); a program with the table keeps
@@ -608,6 +612,9 @@ private:
 	static constexpr uint32_t CABINET_END = 52; // the cabinet's identity record, EEPROM 0x50 at 0
 	bool m_cabinet_checked = false;
 	void provision_cabinet_record(eeprom &e);
+	static constexpr uint32_t EDITION_AT = 0x1e4, EDITION_SIZE = 16; // Batman 66's edition record, EEPROM 0x50
+	bool m_edition_checked = false;
+	void provision_edition_record(eeprom &e);
 	bool m_factory_checked = false;
 	void provision_factory_config(eeprom &e);
 	bool find_factory_constants(uint8_t key_constant[16], uint8_t iv[16]);
@@ -623,7 +630,10 @@ private:
 	void node_bus_frame(const uint8_t *frame, uint32_t len, uint64_t now_ns, std::string &note);
 	void node_bus_bridge(const uint8_t *msg, uint32_t len, uint64_t now_ns, std::string &note);
 	void node_bus_reply(const uint8_t *data, uint32_t len, uint8_t status = 0);
-	bool guest_read(uint32_t addr, void *dst, uint32_t len) { return m_mem.read(addr, dst, len); }
-	uint32_t guest_u32(uint32_t addr) { uint32_t v = 0; m_mem.read32(addr, v); return v; }
+	// where guest_read, guest_u32 and guest_name look: config::tables_memory while the tables are read
+	spike2_memory *m_read_mem = nullptr;
+	spike2_memory &read_mem() { return m_read_mem ? *m_read_mem : m_mem; }
+	bool guest_read(uint32_t addr, void *dst, uint32_t len) { return read_mem().read(addr, dst, len); }
+	uint32_t guest_u32(uint32_t addr) { uint32_t v = 0; read_mem().read32(addr, v); return v; }
 	std::string guest_name(uint32_t list); // the English name of a name list: [u32 -> string] x languages
 };

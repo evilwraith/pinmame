@@ -199,8 +199,32 @@ bool SetLayout(const string& dir, const string& map)
    return !map.empty() && access((dir + '/' + map + ".os.tar").c_str(), R_OK) == 0 && stat((dir + '/' + map).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// Some machines share a card and differ in what the machine's own memory says it is: Batman 66's Super LE is the LE's
+// card byte for byte (VPMU's bm66_114s, 1.4.6). Such an edition is a set of its own by name, with saved data, logs and
+// memory map of its own, that runs on the other set's files; a blank store gets its model code.
+struct Edition { const char *set, *files, *cabinet, *description; };
+constexpr Edition kEditions[] = {
+   { "bm66_114s", "bm66_114h", "I3", "Batman 66 Super LE 1.14.0" },
+};
+const Edition* EditionOf(const string& set)
+{
+   for (const Edition& e : kEditions)
+      if (set == e.set)
+         return &e;
+   return nullptr;
+}
+
+// The name a map's files go by in the folder: its own, but for an edition
+string FilesOf(const string& dir, const string& map)
+{
+   const Edition* const e = EditionOf(map);
+   return e && !SetLayout(dir, map) && SetLayout(dir, e->files) ? string(e->files) : map;
+}
+bool HasSet(const string& dir, const string& map) { return SetLayout(dir, FilesOf(dir, map)); }
+string MapPath(const string& dir, const string& map) { return dir + '/' + FilesOf(dir, map) + ".padmap"; }
+
 // Where a map's title tree is
-string TreeDir(const string& dir, const string& map, const string& title) { return dir + '/' + (SetLayout(dir, map) ? map : title); }
+string TreeDir(const string& dir, const string& map, const string& title) { return dir + '/' + (HasSet(dir, map) ? FilesOf(dir, map) : title); }
 
 // The one title a directory holds: a <map>.padmap whose title has its tree beside it. "" for none or several.
 string OnlyMap(const string& dir, int* count)
@@ -242,7 +266,7 @@ bool PadLookup(const string& dir, const string& name, PadTable& out)
 {
    out = PadTable();
    const string helper = NativeHelper(); // the set layout is the native helper's only
-   if (name.empty() || name.find('/') != string::npos || helper.empty() || SetLayout(dir, name))
+   if (name.empty() || name.find('/') != string::npos || helper.empty() || HasSet(dir, name))
       return false;
    for (const string& path : { dir + '/' + name + ".padmap", helper.substr(0, helper.find_last_of('/')) + "/spike2/padmaps/" + name + ".padmap" })
       if (access(path.c_str(), R_OK) == 0) {
@@ -604,10 +628,21 @@ Helper Spawn(const string& title, const string& dir, const string& stage, const 
    // fork and exec only async-signal-safe calls are allowed.
    // "nopcm": the helper leaves the game's PCM pipe alone, AudioThread() below is its reader
    const char* const argvScript[] = { "python3", script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", nullptr };
-   const string setArg = "set=" + set; // the set layout is the native helper's only
-   const char* const argvNative[] = { script.c_str(), title.c_str(), dir.c_str(), stage.c_str(), "nopcm", set.empty() ? nullptr : setArg.c_str(), nullptr };
+   std::vector<string> nativeArgs { script, title, dir, stage, "nopcm" };
+   const string files = FilesOf(dir, set);
+   if (!set.empty()) { // the set layout is the native helper's only
+      nativeArgs.push_back("set=" + set);
+      if (files != set)
+         nativeArgs.push_back("files=" + files);
+      if (const Edition* const e = EditionOf(set))
+         nativeArgs.push_back(string("cabinet=") + e->cabinet);
+   }
+   std::vector<const char*> argvNative;
+   for (const string& a : nativeArgs)
+      argvNative.push_back(a.c_str());
+   argvNative.push_back(nullptr);
    const char* const program = native.empty() ? "/usr/bin/python3" : script.c_str();
-   const char* const* const argv = native.empty() ? argvScript : argvNative;
+   const char* const* const argv = native.empty() ? argvScript : argvNative.data();
    // The machine's LCD: PAD's GL host draws it as a client of the compositor the host runs under. The
    // helper starts it and needs to know where: the panel, the compositor's socket and the only GPU
    // userspace a process may load on these cabinets. They travel under S2_ names because the helper
@@ -647,7 +682,7 @@ Helper Spawn(const string& title, const string& dir, const string& stage, const 
       const string memmaps = (cut == string::npos ? string(".") : dir.substr(0, cut)) + "/memmaps";
       char note[700];
       const int64_t t0 = NowMs();
-      const int made = spike2_write_memmaps((dir + '/' + set + "/game").c_str(), memmaps.c_str(), set.c_str(), note, sizeof(note));
+      const int made = spike2_write_memmaps((dir + '/' + files + "/game").c_str(), memmaps.c_str(), set.c_str(), note, sizeof(note));
       if (made > 0)
          LOGI("%s (%lld ms)", note, (long long)(NowMs() - t0));
       else if (note[0])
@@ -685,6 +720,22 @@ void StopPrestarted(const char* why)
    LOGI("stopping the game started ahead (pid %d): %s", (int)g.pre.pid, why);
    Reap(g.pre.pid);
    g.pre = Helper();
+}
+
+// The same, for a start that follows at once: the helper that goes removes its stage last, which is the next one's too
+void ReplacePrestarted(const char* why)
+{
+   const pid_t pid = g.pre.pid;
+   StopPrestarted(why);
+   const int64_t from = NowMs();
+   while (pid > 0 && NowMs() - from < 15000) {
+      ReapEnded();
+      if (std::find(s_ending.begin(), s_ending.end(), pid) == s_ending.end()) {
+         LOGI("it ended after %.1f s", (double)(NowMs() - from) / 1000.0);
+         return;
+      }
+      usleep(20000);
+   }
 }
 
 string StageDir() { return g.setup.stage.empty() ? string("/tmp/s2stage") : g.setup.stage; }
@@ -1368,7 +1419,7 @@ int spike2_find_game(const char* table_dir, const char* map_name, char* dir_out,
    bool set = false;
    PadTable pad;
    if (!map.empty())
-      set = (access((roms + '/' + map + ".padmap").c_str(), R_OK) == 0 && SetLayout(roms, map))
+      set = (access(MapPath(roms, map).c_str(), R_OK) == 0 && HasSet(roms, map))
          || (CardWaits(roms) && !NativeHelper().empty()) // its card waits to be set up
          || PadLookup(roms, map, pad);                   // PAD's name for a title: spike2_start() says so when the set is another
    else if (DIR* const d = opendir(roms.c_str())) {
@@ -1419,8 +1470,8 @@ int spike2_prestart(void)
          return 0;
       }
    }
-   const string title = MapGame(dir + '/' + map + ".padmap", map);
-   g.pre = Spawn(title, dir, StageDir(), SetLayout(dir, map) ? map : string());
+   const string title = MapGame(MapPath(dir, map), map);
+   g.pre = Spawn(title, dir, StageDir(), HasSet(dir, map) ? map : string());
    if (g.pre.pid <= 0)
       return 0;
    LOGI("game %s started ahead of the machine", title.c_str());
@@ -1451,7 +1502,7 @@ int spike2_start(char* error, unsigned error_size)
    // the host starts games ahead, here otherwise). The host sees a machine that is still starting.
    {
       int titles = 0;
-      const bool haveSet = !map.empty() ? SetLayout(dir, map) : !OnlyMap(dir, &titles).empty();
+      const bool haveSet = !map.empty() ? HasSet(dir, map) : !OnlyMap(dir, &titles).empty();
       if (!haveSet && g.setupPid <= 0 && CardWaits(dir))
          StartSetup(dir);
       const string why = FinishSetup(dir);
@@ -1471,8 +1522,8 @@ int spike2_start(char* error, unsigned error_size)
       }
    }
    struct stat st;
-   string set = SetLayout(dir, map) ? map : string();
-   string mapPath = dir + '/' + map + ".padmap", setMap;
+   string set = HasSet(dir, map) ? map : string();
+   string mapPath = MapPath(dir, map), setMap;
    PadTable pad;
    if (set.empty() && (stat(TreeDir(dir, map, MapGame(mapPath, map)).c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) && PadLookup(dir, map, pad)) {
       if (pad.map.empty() || pad.set.empty()) {
@@ -1517,7 +1568,7 @@ int spike2_start(char* error, unsigned error_size)
    }
    g.stage = StageDir();
    if (g.pre.pid > 0 && (g.pre.title != g.title || g.pre.dir != dir || g.pre.set != set || g.pre.stage != g.stage))
-      StopPrestarted("the table runs another title");
+      ReplacePrestarted("the table runs another title");
    Helper h;
    if (g.pre.pid > 0) {
       h = g.pre;
@@ -1766,14 +1817,14 @@ int spike2_known_set(const char* name, char* description, unsigned size)
    if (!g.selected || map.empty() || map.find('/') != string::npos)
       return 0;
    const string& dir = g.setup.dir;
-   const string path = dir + '/' + map + ".padmap";
-   if (!SetLayout(dir, map) && (g.setupPid > 0 || CardWaits(dir))) {
+   const string path = MapPath(dir, map);
+   if (!HasSet(dir, map) && (g.setupPid > 0 || CardWaits(dir))) {
       // the set's card is in the folder and is set up when the machine starts: which set it is shows then
       if (description && size)
          snprintf(description, size, "Stern SPIKE 2 game, set %s (from the card image in the folder)", map.c_str());
       return 1;
    }
-   if (access(path.c_str(), R_OK) != 0 || !SetLayout(dir, map))
+   if (access(path.c_str(), R_OK) != 0 || !HasSet(dir, map))
       return 0;
    if (description && size)
       snprintf(description, size, "Stern SPIKE 2 game, set %s (%s)", map.c_str(), MapGame(path, map).c_str());

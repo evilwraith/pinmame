@@ -23,7 +23,7 @@ static constexpr size_t kEventsAt = kLedsAt + kLedMax * 3, kEdgesAt = kEventsAt 
 static constexpr size_t kSize = kEdgesAt + kCoilMax;
 static constexpr size_t kSeq = 12, kNamesLen = 16, kFlags = 26, kEvWrite = 32, kEvRead = 36;
 // Rows kept for a reader that does not come: the newest stay
-static constexpr size_t kDisplayLinesMax = 256, kEventsKept = 256;
+static constexpr size_t kDisplayLinesMax = 256, kEventsKept = 1024; // (a game with numbers says one line for each of its items before it is ready)
 
 static uint32_t U32(const uint8_t* p)
 {

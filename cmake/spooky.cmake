@@ -18,6 +18,8 @@ endif()
 
 set(_PINMAME_SPOOKY_LIST_DIR ${CMAKE_CURRENT_LIST_DIR})
 
+include(${CMAKE_CURRENT_LIST_DIR}/procgame.cmake) # pinmame_enable_childlog
+
 # Attach the Spooky subsystem to a pinmame target. No-op unless PINMAME_SPOOKY is ON.
 function(pinmame_enable_spooky target)
    if(NOT PINMAME_SPOOKY)
@@ -36,5 +38,6 @@ function(pinmame_enable_spooky target)
       $<TARGET_OBJECTS:spookygame>
    )
    target_compile_definitions(${target} PRIVATE HAS_SPOOKY=1)
+   pinmame_enable_childlog(${target})
    target_link_libraries(${target} PRIVATE dl)
 endfunction()

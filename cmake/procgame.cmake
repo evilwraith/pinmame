@@ -23,6 +23,21 @@ endif()
 
 set(_PINMAME_PROCGAME_LIST_DIR ${CMAKE_CURRENT_LIST_DIR})
 
+# What a game's process prints, to a file, without the game waiting for the drive the file is on. The Spooky subsystem
+# (cmake/spooky.cmake) uses it too, so it is an object library of its own, added to a target once
+function(pinmame_enable_childlog target)
+   if(NOT TARGET pinmame-childlog)
+      add_library(pinmame-childlog OBJECT ${_PINMAME_PROCGAME_LIST_DIR}/../src/procgame/native/ChildLog.cpp)
+      set_target_properties(pinmame-childlog PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+   endif()
+   get_target_property(_has ${target} PINMAME_CHILDLOG)
+   if(NOT _has)
+      target_sources(${target} PRIVATE $<TARGET_OBJECTS:pinmame-childlog>)
+      target_link_libraries(${target} PRIVATE pthread)
+      set_target_properties(${target} PROPERTIES PINMAME_CHILDLOG ON)
+   endif()
+endfunction()
+
 function(_pinmame_procgame_add_library reference_target)
    add_library(procgame OBJECT
       ${_PINMAME_PROCGAME_LIST_DIR}/../src/procgame/ProcBridge.cpp
@@ -55,6 +70,7 @@ function(pinmame_enable_procgame target)
       $<TARGET_OBJECTS:procgame>
    )
    target_compile_definitions(${target} PRIVATE HAS_PROCGAME=1)
+   pinmame_enable_childlog(${target})
    if(NOT APPLE)
       target_link_libraries(${target} PRIVATE rt dl)
    endif()

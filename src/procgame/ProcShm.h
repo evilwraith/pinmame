@@ -27,6 +27,8 @@
 // that ship one, 1280x720 for Spooky's Rick and Morty -- rather than
 // pyprocgame's 128x32 nibbles. The picture is the block's last member: shm.py
 // also serves a host built when this was 640x360, at a fraction of the size.
+// The two numbers are the room there is, not a limit on either side: The Big
+// Lebowski's picture is 1360x510.
 #define PROC_HD_MAX_WIDTH   1280
 #define PROC_HD_MAX_HEIGHT  720
 #define PROC_HD_MAX_BYTES   (PROC_HD_MAX_WIDTH * PROC_HD_MAX_HEIGHT * 3)
