@@ -265,7 +265,7 @@ static int pf_flipper(int side, int power, int hold)
 
 static void pf_sync_switches_coils(void)
 {
-  UINT32 sols = 0;
+  UINT32 sols = 0, flips = 0;
   int i, n;
   for (i = 0; i < PF_SWITCHES; i++) pf_look_switch(i, 1);
   pf_coils(locals.sol);
@@ -274,9 +274,10 @@ static void pf_sync_switches_coils(void)
     if (locals.sol[n] && n <= 32) sols |= CORE_SOLBIT(n);
   }
   coreGlobals.solenoids = coreGlobals.pulsedSolState = sols;
-  coreGlobals.solenoids2 &= ~(UINT32)(CORE_LLFLIPSOLBITS | CORE_LRFLIPSOLBITS);
-  if (pf_flipper(0, locals.sol[31], locals.sol[32])) coreGlobals.solenoids2 |= CORE_LLFLIPSOLBITS;
-  if (pf_flipper(1, locals.sol[29], locals.sol[30])) coreGlobals.solenoids2 |= CORE_LRFLIPSOLBITS;
+  if (pf_flipper(0, locals.sol[31], locals.sol[32])) flips |= CORE_LLFLIPSOLBITS;
+  if (pf_flipper(1, locals.sol[29], locals.sol[30])) flips |= CORE_LRFLIPSOLBITS;
+  /* in one write: a host's thread reads it at any moment (pf_getSol) */
+  coreGlobals.solenoids2 = (coreGlobals.solenoids2 & ~(UINT32)(CORE_LLFLIPSOLBITS | CORE_LRFLIPSOLBITS)) | flips;
 }
 
 static void pf_sync_segments(void);
@@ -528,6 +529,12 @@ static int pf_getSol(int solNo)
   UINT8 sol[CORE_MAXSOL + 1];
   if (solNo < 1 || solNo > CORE_MAXSOL || !locals.running) return 0;
   pf_coils(sol);
+  /* 45-48, the flippers as a table's script is told them (sLLFlipper, sLRFlipper): the core asks the driver for these
+     too. On while either of the flipper's coils is, and over the gap between them (pf_flipper) */
+  if (solNo >= sLRFlipPow && solNo <= sLLFlip) {
+    const int first = solNo >= sLLFlipPow ? 31 : 29;
+    return sol[first] || sol[first + 1] || ((coreGlobals.solenoids2 >> (solNo - sLRFlipPow)) & 1) ? 255 : 0;
+  }
   return sol[solNo] ? 255 : 0;
 }
 static int pf_getMech(int mechNo) { return mechNo == 0 ? locals.mech : 0; }
