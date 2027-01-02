@@ -1332,6 +1332,27 @@ static int pinheck_readMemory(UINT32 address, UINT8 *buffer, int size)
 	return size;
 }
 
+/* A host's write (a memory map's editor): to that RAM, or to the two EEPROMs at their places in the .nv file. The
+   program reads its settings from them at power-up only, so one for now and for later goes to both. CPU thread */
+static int pinheck_writeMemory(UINT32 address, const UINT8 *data, int size)
+{
+	const UINT32 offset = address & 0x1FFFFFFFu, segment = address & 0xE0000000u, prop_at = sizeof(u13mem) + 46;
+	UINT8 *to = NULL;
+	if (size <= 0 || locals.idle) return 0;
+	if (segment == 0x80000000u || segment == 0xA0000000u) {
+		if (offset < PIC32MX_RAM_SIZE && PIC32MX_RAM_SIZE - offset >= (UINT32)size) to = pic32cpu_soc()->ram + offset;
+	}
+	else if (address < sizeof(u13mem)) {
+		if (sizeof(u13mem) - address >= (UINT32)size) to = u13mem + address;
+	}
+	else if (address >= prop_at && address - prop_at < sizeof(propmem) - 0x8000) {
+		if (sizeof(propmem) - 0x8000 - (address - prop_at) >= (UINT32)size) to = propmem + 0x8000 + (address - prop_at);
+	}
+	if (to == NULL) return 0;
+	memcpy(to, data, (size_t)size);
+	return size;
+}
+
 static MACHINE_INIT(pinheck)
 {
 	pic32mx_board board = { NULL, pinheck_port_write, pinheck_port_read, PINHECK_UART_TX, pinheck_i2c_pins, pinheck_unmapped, pinheck_exception, pinheck_hold, pinheck_port_settle };
@@ -1429,6 +1450,7 @@ static MACHINE_INIT(pinheck)
 	prop_set_clock(&prop, pinheck_pic_now, NULL);
 	memset(&gov, 0, sizeof(gov));
 	core_readMemoryHook = pinheck_readMemory;
+	core_writeMemoryHook = pinheck_writeMemory;
 	/* test hooks PINHECK_THREADS=0: no worker thread; PINHECK_THREAD_FLIP: the governor tries both modes */
 	if (!pinheck_test_off("PINHECK_THREADS"))
 		prop_gov_start(&prop, &gov, pinheck_host_s(), pinheck_test_on("PINHECK_THREAD_FLIP"));
@@ -1483,6 +1505,7 @@ static NVRAM_HANDLER(pinheck)
 static MACHINE_STOP(pinheck)
 {
 	core_readMemoryHook = NULL;
+	core_writeMemoryHook = NULL;
 	if (!locals.idle) boot_stop(&boot);
 	prop_stop_thread(&prop);
 	prop_lazy_stop(&prop);
