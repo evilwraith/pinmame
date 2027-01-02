@@ -242,7 +242,7 @@ static sim_tSimData dominosSimData = {
 };
 
 static core_tLCDLayout dominos_disp[] = {
-  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO, (genf *)pinheck_video, NULL}, {0}
+  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO | CORE_VIDEO_DMD, (genf *)pinheck_video, NULL}, {0}
 };
 
 static pinheck_tGameData dominosGameData = {

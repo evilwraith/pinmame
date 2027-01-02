@@ -258,7 +258,7 @@ static sim_tSimData rzspookSimData = {
 };
 
 static core_tLCDLayout rzspook_disp[] = {
-  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO, (genf *)pinheck_video, NULL}, {0}
+  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO | CORE_VIDEO_DMD, (genf *)pinheck_video, NULL}, {0}
 };
 
 /* factory POSITION 460 (the Propeller's defaults); servo levels 0-255 = 0-180 degrees (0.544-2.4 ms).

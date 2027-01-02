@@ -228,7 +228,7 @@ static sim_tSimData jetsonsSimData = {
 };
 
 static core_tLCDLayout jetsons_disp[] = {
-  {0, 0, PINHECK_VIDEO_H64, PINHECK_VIDEO_W, CORE_VIDEO, (genf *)pinheck_video, NULL}, {0}
+  {0, 0, PINHECK_VIDEO_H64, PINHECK_VIDEO_W, CORE_VIDEO | CORE_VIDEO_DMD, (genf *)pinheck_video, NULL}, {0}
 };
 
 /* the 128x64 module, factory POSITION 55; servo levels 0-255 = 0-180 degrees (0.544-2.4 ms) */

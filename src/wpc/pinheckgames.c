@@ -6,7 +6,7 @@
 #include "pinheck.h"
 
 static core_tLCDLayout pinheck_disp[] = {
-  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO, (genf *)pinheck_video, NULL}, {0}
+  {0, 0, PINHECK_VIDEO_H, PINHECK_VIDEO_W, CORE_VIDEO | CORE_VIDEO_DMD, (genf *)pinheck_video, NULL}, {0}
 };
 
 /* data: the game's width, height, aligned, servoMin, servoMax, rgbInverted, inService, dmdHub, bootHold (pinheck_tGameData) */
