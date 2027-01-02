@@ -10,9 +10,9 @@
 #define PINHECK_BIOSREGION REGION_USER2
 #define PINHECK_HEXREGION  REGION_USER3 /* a PIC32 image as Intel HEX, converted into PINHECK_CPUREGION */
 
-/* drawn 2x2 per dot in PinMAME and VPinMAME; libpinmame hosts get the panel as sent */
+/* drawn 2x2 per dot in PinMAME and VPinMAME; libpinmame hosts get the module's dots drawn out (pinheck_display_cells) */
 #ifdef LIBPINMAME
-#define PINHECK_VIDEO_SCALE 1
+#define PINHECK_VIDEO_SCALE 10 /* DISPLAY_CELL */
 #else
 #define PINHECK_VIDEO_SCALE 2
 #endif

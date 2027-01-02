@@ -29,6 +29,8 @@ extern "C" {
 #define DISPLAY_SQUARE   1
 #define DISPLAY_HIGHREZ  2
 #define DISPLAY_ALIGNED  340 /* the POSITION drawn unshifted */
+#define DISPLAY_CELL     10  /* pixels across and down one dot in pinheck_display_cells' picture */
+#define DISPLAY_CELLS_W  (DISPLAY_CELL * DISPLAY_W)
 
 typedef struct display_look {
 	int shape;      /* PIXEL SHAPE: DISPLAY_ROUND, DISPLAY_SQUARE or DISPLAY_HIGHREZ */
@@ -62,6 +64,14 @@ void pinheck_display_link(display * const d, uint64_t t, uint8_t v, uint64_t fro
 void pinheck_display_pins(display * const d, uint64_t t, uint32_t out, uint32_t dir);
 int pinheck_display_look(display_look * const look, const uint8_t * const cfg, int n);
 void pinheck_display_render(const display_look * const look, const uint8_t * const frame, int h, uint8_t * const rgb);
+
+/* the same look with each dot drawn as the module shows it, DISPLAY_CELL pixels a dot, in 15-bit colour (0rrrrrgggggbbbbb) */
+typedef struct display_cells {
+	display_look look; /* what px was made for */
+	int made;
+	uint16_t px[256][DISPLAY_CELL][DISPLAY_CELL];
+} display_cells;
+void pinheck_display_cells(display_cells * const c, const display_look * const look, const uint8_t * const frame, int h, uint16_t ** const line, int left, int top);
 
 #ifdef __cplusplus
 }

@@ -824,10 +824,12 @@ static int disp_cfg_n;
 static FILE *disp_log;
 static int disp_opened;
 #endif
-static UINT32 disp_rgb32[256];
-static UINT16 disp_rgb15[256];
 static display_look disp_look;
+#ifdef LIBPINMAME
+static display_cells disp_cells;
+#else
 static uint8_t disp_img[DISPLAY_LOOK_MAX];
+#endif
 static int disp_dirty;
 
 #ifdef PINHECK_TEST_HOOKS
@@ -850,8 +852,10 @@ static void pinheck_disp_frame_log(const uint8_t *frame, size_t n, uint64_t t)
 static void pinheck_disp_frame(void *ctx, const uint8_t *frame, uint64_t t)
 {
 	(void)ctx; (void)t;
-	memcpy(disp_shown, frame, (size_t)disp.frame);
-	disp_dirty = 1;
+	if (memcmp(disp_shown, frame, (size_t)disp.frame)) {
+		memcpy(disp_shown, frame, (size_t)disp.frame);
+		disp_dirty = 1;
+	}
 #ifdef PINHECK_TEST_HOOKS
 	if (disp_log) pinheck_disp_frame_log(frame, (size_t)disp.frame, t);
 #endif
@@ -1032,12 +1036,6 @@ static void pinheck_dmd_stop(void)
 
 static void pinheck_disp_init(void)
 {
-	int v;
-	for (v = 0; v < 256; v++) {
-		const int r = ((v >> 5) & 7) * 255 / 7, g = ((v >> 2) & 7) * 255 / 7, b = (v & 3) * 255 / 3;
-		disp_rgb32[v] = MAKE_RGB(r, g, b);
-		disp_rgb15[v] = (UINT16)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-	}
 #ifdef PINHECK_TEST_HOOKS
 	{
 		const char *path = pinheck_env("PINHECK_FRAME_LOG");
@@ -1103,16 +1101,26 @@ static void pinheck_disp_stop(void)
 PINMAME_VIDEO_UPDATE(pinheck_video)
 {
 	const int x0 = layout->left, y0 = layout->top, h = (int)(disp.frame / DISPLAY_W);
-	int y;
 	prop_sync(&prop);
 	(void)cliprect;
-#if !defined(LIBPINMAME) && PINHECK_VIDEO_SCALE == 2
-	/* the module's look; from its config packet (libpinmame: below). Jetsons sends its 128x64 module fixed settings
+#ifdef LIBPINMAME
+	/* the module's look from its config packet, dot by dot; a picture that did not change is neither drawn nor copied.
+	   The screen is VIDEO_RGB_DIRECT at 15 bits, which hosts get as 5.6.5 */
+	if (!disp_dirty) {
+		core_video_unchanged();
+		return;
+	}
+	disp_dirty = 0;
+	if (bitmap->depth == 32 || bitmap->width < x0 + DISPLAY_CELLS_W || bitmap->height < y0 + h * DISPLAY_CELL) return;
+	pinheck_display_cells(&disp_cells, &disp_look, disp_shown, h, (uint16_t **)bitmap->line, x0, y0);
+#else
+	/* the module's look; from its config packet. Jetsons sends its 128x64 module fixed settings
 	   (round dots, full brightness, factory POSITION), BUT no bar brightness, which keeps it default/guessed (firmware (not dumped yet) would decide what the real value is) */
 	if (disp_dirty) pinheck_display_render(&disp_look, disp_shown, h, disp_img);
 	disp_dirty = 0;
 	const int miny = MIN(2 * h, bitmap->height - y0);
 	const int minx = MIN(DISPLAY_LOOK_W, bitmap->width - x0);
+	int y;
 	for (y = 0; y < miny; y++) {
 		const uint8_t * __restrict p = disp_img + y * (DISPLAY_LOOK_W * 3);
 		int x;
@@ -1124,25 +1132,6 @@ PINMAME_VIDEO_UPDATE(pinheck_video)
 			UINT16 * const __restrict line = (UINT16 *)bitmap->line[y0 + y] + x0;
 			for (x = 0; x < minx; x++,p+=3)
 				line[x] = (UINT16)(((p[0] >> 3) << 10) | ((p[1] >> 3) << 5) | (p[2] >> 3));
-		}
-	}
-#else
-	/* the raw pixels, without the module's look.
-	   TODO: decide whether libpinmame keeps leaving the look (PIXEL SHAPE, BRIGHTNESS, POSITION, BAR BRIGHT) to the
-	   host, or respects the display config, e.g. applying BRIGHTNESS and POSITION or passing the settings with the frame */
-	const int miny = MIN(h * PINHECK_VIDEO_SCALE, bitmap->height - y0);
-	const int minx = MIN(DISPLAY_W * PINHECK_VIDEO_SCALE, bitmap->width - x0);
-	for (y = 0; y < miny; y++) {
-		const int py = (y / PINHECK_VIDEO_SCALE) * DISPLAY_W;
-		int x;
-		if (bitmap->depth == 32) {
-			UINT32 * const __restrict line = (UINT32 *)bitmap->line[y0 + y] + x0;
-			for (x = 0; x < minx; x++)
-				line[x] = disp_rgb32[disp_shown[py + x / PINHECK_VIDEO_SCALE]];
-		} else {
-			UINT16 * const __restrict line = (UINT16 *)bitmap->line[y0 + y] + x0;
-			for (x = 0; x < minx; x++)
-				line[x] = disp_rgb15[disp_shown[py + x / PINHECK_VIDEO_SCALE]];
 		}
 	}
 #endif
@@ -1531,10 +1520,18 @@ MACHINE_DRIVER_START(PINHECK)
 	MDRV_SOUND_ADD(CUSTOM, pinheck_sndInt)
 	MDRV_SOUND_ATTRIBUTES(SOUND_SUPPORTS_STEREO)
 	MDRV_VIDEO_ATTRIBUTES(VIDEO_TYPE_RASTER | VIDEO_RGB_DIRECT)
+#ifdef LIBPINMAME
+	MDRV_SCREEN_SIZE(PINHECK_VIDEO_W, PINHECK_VIDEO_H64 + CORE_STATUSROWS)
+	MDRV_VISIBLE_AREA(0, PINHECK_VIDEO_W - 1, 0, PINHECK_VIDEO_H64 + CORE_STATUSROWS - 1)
+#endif
 MACHINE_DRIVER_END
 
 /* raw DMD (dmdHub): the core draws it with its palette pens */
 MACHINE_DRIVER_START(PINHECKDMD)
 	MDRV_IMPORT_FROM(PINHECK)
 	MDRV_VIDEO_ATTRIBUTES(VIDEO_TYPE_RASTER)
+#ifdef LIBPINMAME
+	MDRV_SCREEN_SIZE(CORE_SCREENX, CORE_SCREENY)
+	MDRV_VISIBLE_AREA(0, CORE_SCREENX - 1, 0, CORE_SCREENY - 1)
+#endif
 MACHINE_DRIVER_END

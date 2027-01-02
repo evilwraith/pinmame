@@ -143,7 +143,7 @@ static void add_dot(const uint8_t * const f, int h, int x, int y, int * const c)
 }
 
 /* Scale2x: sub-pixel (sx, sy) of dot (x, y), neighbours clamped at the edges.
-   TODO: find out what the module's HIGH REZ really does (photos, videos or its firmware); Scale2x is a stand-in */
+   A stand-in for HIGH REZ at 2 x 2 pixels per dot. A photo of a machine shows what the module does, see cell_level() */
 static uint8_t scale2x(const uint8_t * const f, int h, int x, int y, int sx, int sy)
 {
 	uint8_t p = f[y * DISPLAY_W + x];
@@ -183,5 +183,57 @@ void pinheck_display_render(const display_look * const look, const uint8_t * con
 			}
 			for (k = 0; k < 3; k++) *out++ = (uint8_t)(c[k] * look->brightness / 255);
 		}
+	}
+}
+
+/* How much of its colour pixel (x, y) of a dot's cell shows, 0-255.
+   HIGH REZ: a photo of a Rob Zombie with code 26, its boot text, has four square dots with dark gaps where the frame has
+   one, diagonal strokes included: twice the dots, not smoothed. Round dots: photos too, their gaps are not resolved well
+   enough to read BAR BRIGHT's effect, here the gaps' level out of 255. Square dots: no photo, a guess */
+static int cell_level(const display_look * const look, int x, int y)
+{
+	const int half = DISPLAY_CELL / 2;
+	int in = 0, k;
+	if (look->shape == DISPLAY_HIGHREZ) return x % half < half - 1 && y % half < half - 1 ? 255 : 0;
+	if (look->shape == DISPLAY_SQUARE) return x < DISPLAY_CELL - 1 && y < DISPLAY_CELL - 1 ? 255 : 0;
+	for (k = 0; k < 64; k++) { /* 8 x 8 points in the pixel against a circle of 0.44 of the cell, in 1/16 pixels */
+		const int dx = 16 * x + 2 * (k & 7) + 1 - 8 * DISPLAY_CELL, dy = 16 * y + 2 * (k >> 3) + 1 - 8 * DISPLAY_CELL;
+		in += dx * dx + dy * dy <= 50 * DISPLAY_CELL * DISPLAY_CELL;
+	}
+	return (in * 255 + (64 - in) * look->bar) / 64;
+}
+
+/* frame (128 x h RGB332) -> DISPLAY_CELLS_W x h * DISPLAY_CELL pixels at (left, top) of line */
+void pinheck_display_cells(display_cells * const c, const display_look * const look, const uint8_t * const frame, int h, uint16_t ** const line, int left, int top)
+{
+	const int rows = h * DISPLAY_CELL;
+	int dy = (look->position - DISPLAY_ALIGNED) * DISPLAY_CELL, x, y;
+
+	if (!c->made || memcmp(&c->look, look, sizeof(*look))) {
+		int v;
+		for (y = 0; y < DISPLAY_CELL; y++)
+			for (x = 0; x < DISPLAY_CELL; x++) {
+				const int level = cell_level(look, x, y) * look->brightness / 255;
+				for (v = 0; v < 256; v++) {
+					int rgb[3];
+					rgb332((uint8_t)v, rgb);
+					c->px[v][y][x] = (uint16_t)((rgb[0] * level / 255) >> 3 << 10 | (rgb[1] * level / 255) >> 3 << 5 | (rgb[2] * level / 255) >> 3);
+				}
+			}
+		c->look = *look;
+		c->made = 1;
+	}
+	dy = dy >= 0 ? dy / 8 : -((7 - dy) / 8); /* POSITION moves a dot's height in 8 steps, as in pinheck_display_render */
+	for (y = 0; y < rows; y++) {
+		uint16_t *out = line[top + y] + left;
+		const int from = y - dy;
+		const uint8_t *dot;
+		if ((unsigned int)from >= (unsigned int)rows) {
+			memset(out, 0, DISPLAY_CELLS_W * sizeof(*out));
+			continue;
+		}
+		dot = frame + (from / DISPLAY_CELL) * DISPLAY_W;
+		for (x = 0; x < DISPLAY_W; x++, out += DISPLAY_CELL)
+			memcpy(out, c->px[dot[x]][from % DISPLAY_CELL], DISPLAY_CELL * sizeof(*out));
 	}
 }
