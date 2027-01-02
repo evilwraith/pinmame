@@ -361,7 +361,7 @@ INLINE int core_video_key(UINT32 *last, UINT32 key) { if (*last == key + 1) { co
 #define CORE_CUSTLAMPCOL   CORE_STDLAMPCOLS /* first custom lamp column */
 #define CORE_MAXPORTS                     8 /* Maximum input ports */
 #define CORE_MAXGI                        5 /* Maximum GI strings */
-#define CORE_MAXNVRAM                131118 /* Maximum number of NVRAM bytes, only used for get_ChangedNVRAM so far */
+#define CORE_MAXNVRAM                229468 /* Maximum number of NVRAM bytes a host gets: the largest .nv file, PinHeck's (two EEPROMs) */
 #define CORE_SEGCOUNT                   128 /* Maximum number of alpha numeric display (16 segments each) */
 
 /*-- create a custom switch number --*/

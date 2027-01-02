@@ -1330,6 +1330,19 @@ static struct CustomSound_interface pinheck_sndInt = { pinheck_sh_start, pinheck
 static void *lazy_jit; /* the translator of the display scan cog's own chip (prop_lazy_start) */
 #endif
 
+/* The game program runs in the PIC32's own memory, so CPU 0's bus holds nothing a host could read
+   (core_readMemoryHook). Its RAM is what a memory map's addresses name, at 0xA0000000 as the program
+   uses it or at 0x80000000. A plain copy out of the array: the PIC32 stores to it from its own thread,
+   through the translator as well, so bytes of different ages can meet in a long read */
+static int pinheck_readMemory(UINT32 address, UINT8 *buffer, int size)
+{
+	const UINT32 offset = address & 0x1FFFFFFFu, segment = address & 0xE0000000u;
+	if (size <= 0 || locals.idle || (segment != 0x80000000u && segment != 0xA0000000u)) return 0;
+	if (offset >= PIC32MX_RAM_SIZE || PIC32MX_RAM_SIZE - offset < (UINT32)size) return 0;
+	memcpy(buffer, pic32cpu_soc()->ram + offset, (size_t)size);
+	return size;
+}
+
 static MACHINE_INIT(pinheck)
 {
 	pic32mx_board board = { NULL, pinheck_port_write, pinheck_port_read, PINHECK_UART_TX, pinheck_i2c_pins, pinheck_unmapped, pinheck_exception, pinheck_hold, pinheck_port_settle };
@@ -1426,6 +1439,7 @@ static MACHINE_INIT(pinheck)
 	pic32cpu_set_board(&board);
 	prop_set_clock(&prop, pinheck_pic_now, NULL);
 	memset(&gov, 0, sizeof(gov));
+	core_readMemoryHook = pinheck_readMemory;
 	/* test hooks PINHECK_THREADS=0: no worker thread; PINHECK_THREAD_FLIP: the governor tries both modes */
 	if (!pinheck_test_off("PINHECK_THREADS"))
 		prop_gov_start(&prop, &gov, pinheck_host_s(), pinheck_test_on("PINHECK_THREAD_FLIP"));
@@ -1479,6 +1493,7 @@ static NVRAM_HANDLER(pinheck)
 
 static MACHINE_STOP(pinheck)
 {
+	core_readMemoryHook = NULL;
 	if (!locals.idle) boot_stop(&boot);
 	prop_stop_thread(&prop);
 	prop_lazy_stop(&prop);
